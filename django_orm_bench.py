@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""
+django_orm_bench.py - where does Django spend time turning SQL rows into model instances?
+
+Layers measured (per workload), cheapest to most expensive:
+
+  raw_cursor    execute the compiled SQL, fetchall(). No converters, no ORM objects.
+  values_list   + Django's per-column converters (datetime/decimal/uuid/json parsing), tuples out.
+  values        + dict per row.
+  list_qs       full pipeline: list(qs). The number you care about.
+  iterator      list(qs.iterator(chunk_size=2000)).
+
+Hydration-only (rows pre-fetched once, so the DB and converters are out of the picture):
+
+  from_db_loop  [Model.from_db(db, names, row) for row in rows]  -> stock Model.__init__ + _state
+  fast_new_loop PROTOTYPE ceiling: Model.__new__ + __dict__.update + _state. Skips __init__,
+                pre_init/post_init signals and from_db overrides. This is an UPPER BOUND on what a
+                "fast path" can win, not a safe drop-in (see the caveats printed with results).
+
+If dj_mint is installed:
+  rust_hydrate_loop hydration only, in Rust (pre-fetched rows, post-converter).
+  fast_iter_py    end to end, Python seam (converters kept, hydration replaced).
+  fast_iter_rust  end to end, Rust seam (converters kept, hydration replaced).
+  rust_fetch_loop end to end, raw driver rows -> Rust decode + hydrate (converters skipped).
+
+If --djox is passed (needs the djox package):
+  djox_list       list(qs.using('djox')) on a second db alias with djox's engine.
+
+Typical use
+-----------
+  pip install django
+  python django_orm_bench.py                       # SQLite in-memory, built-in models
+  python django_orm_bench.py --rows 50000 --json before.json
+  # ...apply your patch / swap in your Rust backend (e.g. djox), then:
+  python django_orm_bench.py --rows 50000 --json after.json
+  python django_orm_bench.py --compare before.json after.json
+
+Your own models / database (the numbers that actually matter):
+  python django_orm_bench.py --settings myproj.settings --model shop.Order --rows 20000
+
+Postgres for the built-in models:
+  python django_orm_bench.py --db-url postgres://user:pw@localhost:5432/benchdb
+  (needs psycopg; the script creates and drops its own tables)
+
+Profile one variant:
+  python django_orm_bench.py --profile wide/list_qs
+"""
+import argparse
+import cProfile
+import gc
+import io
+import json
+import os
+import platform
+import pstats
+import statistics
+import sys
+import time
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from urllib.parse import urlparse
+
+BASELINE = "list_qs"
+VARIANT_ORDER = [
+    "raw_cursor",
+    "values_list",
+    "values",
+    "values_list_fast",
+    "values_fast",
+    "list_qs",
+    "iterator",
+    "from_db_loop",
+    "fast_new_loop",
+    "rust_hydrate_loop",
+    "rust_fetch_loop",
+    "fast_iter_py",
+    "fast_iter_rust",
+    "djox_list",
+]
+
+
+# --------------------------------------------------------------------------- setup
+
+
+def setup_django(args):
+    import django
+    from django.conf import settings
+
+    if args.settings:
+        os.environ["DJANGO_SETTINGS_MODULE"] = args.settings
+        sys.path.insert(0, os.getcwd())
+        django.setup()
+        return
+
+    databases = {}
+    if args.db_url:
+        u = urlparse(args.db_url)
+        db = {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": u.path.lstrip("/"),
+            "USER": u.username or "",
+            "PASSWORD": u.password or "",
+            "HOST": u.hostname or "",
+            "PORT": str(u.port or ""),
+        }
+        databases["default"] = db
+        if args.djox:
+            databases["djox"] = {**db, "ENGINE": "djox.backends.postgresql"}
+    else:
+        name = ":memory:"
+        if args.djox:
+            # djox runs on its own connections; an in-memory DB wouldn't be shared.
+            import tempfile
+
+            name = os.path.join(tempfile.mkdtemp(prefix="orm_bench_"), "bench.sqlite3")
+        databases["default"] = {"ENGINE": "django.db.backends.sqlite3", "NAME": name}
+        if args.djox:
+            databases["djox"] = {**databases["default"], "ENGINE": "djox.backends.sqlite3"}
+
+    settings.configure(
+        DATABASES=databases,
+        INSTALLED_APPS=["djox"] if args.djox else [],
+        USE_TZ=True,
+        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+        SECRET_KEY="bench",
+    )
+    django.setup()
+
+
+def build_models():
+    from django.db import models
+
+    class Author(models.Model):
+        name = models.CharField(max_length=100)
+
+        class Meta:
+            app_label = "orm_bench"
+
+    class Narrow(models.Model):
+        a = models.IntegerField()
+        b = models.CharField(max_length=20)
+
+        class Meta:
+            app_label = "orm_bench"
+
+    class Wide(models.Model):
+        author = models.ForeignKey(Author, on_delete=models.CASCADE)
+        title = models.CharField(max_length=100)
+        slug = models.CharField(max_length=50)
+        body = models.TextField()
+        views = models.IntegerField()
+        score = models.FloatField()
+        price = models.DecimalField(max_digits=10, decimal_places=2)
+        active = models.BooleanField()
+        created = models.DateTimeField()
+        published = models.DateField()
+        token = models.UUIDField()
+        data = models.JSONField()
+
+        class Meta:
+            app_label = "orm_bench"
+
+    return Author, Narrow, Wide
+
+
+def seed(connection, Author, Narrow, Wide, n):
+    with connection.schema_editor() as ed:
+        for m in (Author, Narrow, Wide):
+            ed.create_model(m)
+
+    authors = Author.objects.bulk_create([Author(name=f"author {i}") for i in range(50)])
+    Narrow.objects.bulk_create([Narrow(a=i, b=f"row {i}") for i in range(n)], batch_size=2000)
+    base = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    Wide.objects.bulk_create(
+        [
+            Wide(
+                author=authors[i % len(authors)],
+                title=f"title {i}",
+                slug=f"slug-{i}",
+                body="lorem ipsum " * 8,
+                views=i,
+                score=i / 7,
+                price=Decimal(i % 1000) / 10,
+                active=bool(i % 2),
+                created=base + timedelta(seconds=i),
+                published=date(2024, 1, 1) + timedelta(days=i % 365),
+                token=uuid.UUID(int=i + 1),
+                data={"i": i, "tags": ["a", "b"]},
+            )
+            for i in range(n)
+        ],
+        batch_size=1000,
+    )
+
+
+def teardown(connection, Author, Narrow, Wide):
+    with connection.schema_editor() as ed:
+        for m in (Wide, Narrow, Author):
+            ed.delete_model(m)
+
+
+# ------------------------------------------------------------------- variants
+
+
+def concrete_attnames(model):
+    return [f.attname for f in model._meta.concrete_fields]
+
+
+def make_variants(model, n, db, select_related=None):
+    """Return {variant_name: zero-arg callable} for one workload."""
+    from django.db import connections
+    from django.db.models.base import ModelState
+
+    attnames = concrete_attnames(model)
+
+    def qs():
+        q = model._default_manager.using(db).order_by("pk")
+        if select_related:
+            q = q.select_related(*select_related)
+        return q
+
+    def sliced(q):
+        return q[:n]
+
+    # Fetch once, outside timing, for the hydration-only loops. Uses the
+    # values_list path so Django's converters have already been applied.
+    rows = list(sliced(model._default_manager.using(db).order_by("pk").values_list(*attnames)))
+    conn = connections[db]
+
+    def raw_cursor():
+        sql, params = sliced(qs().values_list(*attnames)).query.sql_with_params()
+        with conn.cursor() as c:
+            c.execute(sql, params)
+            return c.fetchall()
+
+    def values_list():
+        return list(sliced(qs().values_list(*attnames)))
+
+    def values():
+        return list(sliced(qs().values(*attnames)))
+
+    def list_qs():
+        return list(sliced(qs()))
+
+    def iterator():
+        return list(sliced(qs()).iterator(chunk_size=2000))
+
+    def from_db_loop():
+        from_db = model.from_db
+        return [from_db(db, attnames, r) for r in rows]
+
+    def fast_new_loop():
+        new = model.__new__
+        out = []
+        append = out.append
+        for r in rows:
+            obj = new(model)
+            d = obj.__dict__
+            d.update(zip(attnames, r))
+            st = ModelState()
+            st.adding = False
+            st.db = db
+            d["_state"] = st
+            append(obj)
+        return out
+
+    variants_extra = {}
+    try:
+        import dj_mint
+    except ImportError:
+        dj_mint = None
+    if dj_mint is not None:
+        reason = dj_mint.ineligible_reason(qs(), allow_select_related=bool(select_related))
+        if reason:
+            print(f"note: dj_mint fast path not eligible for {model.__name__}: {reason}")
+        else:
+
+            fetch_mode = qs()._fetch_mode
+
+            def rust_hydrate_loop():
+                return dj_mint.hydrate_rows(model, rows, db, attnames, fetch_mode=fetch_mode)
+
+            def end_to_end(iterable_cls):
+                def run():
+                    q = sliced(qs())
+                    q._iterable_class = iterable_cls
+                    return list(q)
+
+                return run
+
+            if select_related:
+                variants_extra = {
+                    "fast_iter_rust": end_to_end(dj_mint.HydrateOnlyModelIterable),
+                    "rust_fetch_loop": end_to_end(dj_mint.MintModelIterable),
+                }
+            else:
+
+                def values_list_fast():
+                    q = sliced(qs().values_list(*attnames))
+                    q._iterable_class = dj_mint.MintValuesListIterable
+                    return list(q)
+
+                def values_fast():
+                    q = sliced(qs().values(*attnames))
+                    q._iterable_class = dj_mint.MintValuesIterable
+                    return list(q)
+
+                variants_extra = {
+                    "values_list_fast": values_list_fast,
+                    "values_fast": values_fast,
+                    "rust_hydrate_loop": rust_hydrate_loop,
+                    "fast_iter_py": end_to_end(dj_mint.HydrateOnlyPyModelIterable),
+                    "fast_iter_rust": end_to_end(dj_mint.HydrateOnlyModelIterable),
+                    "rust_fetch_loop": end_to_end(dj_mint.MintModelIterable),
+                }
+
+    variants = {
+        "raw_cursor": raw_cursor,
+        "values_list": values_list,
+        "values": values,
+        "list_qs": list_qs,
+        "iterator": iterator,
+    }
+    if "djox" in connections:
+
+        def djox_list():
+            q = sliced(model._default_manager.using("djox").order_by("pk"))
+            if select_related:
+                q = q.select_related(*select_related)
+            return list(q)
+
+        variants["djox_list"] = djox_list
+    if not select_related:  # the hydration-only loops don't model related-object construction
+        variants["from_db_loop"] = from_db_loop
+        variants["fast_new_loop"] = fast_new_loop
+    variants.update(variants_extra)
+    return variants, attnames, rows
+
+
+def check_correctness(model, variants, attnames):
+    """The fast prototype must produce the same field values as the stock path."""
+    a = variants["from_db_loop"]()
+    b = variants["fast_new_loop"]()
+    assert len(a) == len(b)
+    for x, y in zip(a, b):
+        for k in attnames:
+            assert x.__dict__[k] == y.__dict__[k], f"mismatch on {k}"
+    return len(a)
+
+
+def _same_instance(a, b, name, seen):
+    """Structural equality for a model instance, following fields_cache."""
+    assert type(b) is type(a), f"{name}: {type(b)} vs {type(a)}"
+    da = {k: v for k, v in a.__dict__.items() if k != "_state"}
+    db_ = {k: v for k, v in b.__dict__.items() if k != "_state"}
+    assert da == db_, f"{name}: field values differ"
+    sa = {k: v for k, v in a._state.__dict__.items() if k != "fields_cache"}
+    sb = {k: v for k, v in b._state.__dict__.items() if k != "fields_cache"}
+    assert sa == sb, f"{name}: _state differs: {sa} vs {sb}"
+    ca, cb = a._state.fields_cache, b._state.fields_cache
+    assert set(ca) == set(cb), f"{name}: cache keys {set(ca)} vs {set(cb)}"
+    for k in ca:
+        va, vb = ca[k], cb[k]
+        if (id(a), id(va)) in seen:
+            continue
+        seen.add((id(a), id(va)))
+        if va is None:
+            assert vb is None, f"{name}: cache[{k}] None mismatch"
+        else:
+            _same_instance(va, vb, name, seen)
+
+
+def check_fast_variants(model, variants):
+    """Every dj_mint variant must produce instances indistinguishable from stock ones."""
+    stock = variants["list_qs"]()
+    checked = []
+    for name in ("rust_hydrate_loop", "fast_iter_py", "fast_iter_rust", "rust_fetch_loop"):
+        if name not in variants:
+            continue
+        got = variants[name]()
+        assert len(got) == len(stock), f"{name}: {len(got)} rows vs {len(stock)}"
+        for a, b in zip(stock, got):
+            _same_instance(a, b, name, set())
+        checked.append(name)
+    for name, stock_name in (("values_list_fast", "values_list"), ("values_fast", "values")):
+        if name not in variants or stock_name not in variants:
+            continue
+        assert variants[name]() == variants[stock_name](), f"{name}: output differs"
+        checked.append(name)
+    return checked
+
+
+def check_query_count(variants, db):
+    from django.db import connections
+    from django.test.utils import CaptureQueriesContext
+
+    with CaptureQueriesContext(connections[db]) as ctx:
+        variants["list_qs"]()
+    return len(ctx.captured_queries)
+
+
+# -------------------------------------------------------------------- timing
+
+
+def time_it(fn, repeats, warmup, no_gc):
+    for _ in range(warmup):
+        fn()
+    times = []
+    for _ in range(repeats):
+        gc.collect()
+        if no_gc:
+            gc.disable()
+        t0 = time.perf_counter()
+        fn()
+        dt = time.perf_counter() - t0
+        if no_gc:
+            gc.enable()
+        times.append(dt)
+    return times
+
+
+def summarize(times, n):
+    med = statistics.median(times)
+    mad = statistics.median([abs(t - med) for t in times])
+    return {
+        "min_ms": min(times) * 1e3,
+        "median_ms": med * 1e3,
+        "mad_ms": mad * 1e3,
+        "us_per_row": med / n * 1e6,
+        "repeats": len(times),
+        "rows": n,
+    }
+
+
+def print_table(workload, res):
+    base = res.get(BASELINE)
+    print(f"\n== {workload} ({next(iter(res.values()))['rows']} rows) ==")
+    print(f"{'variant':<15}{'median ms':>11}{'min ms':>10}{'us/row':>9}{'vs list_qs':>12}")
+    for v in VARIANT_ORDER:
+        if v not in res:
+            continue
+        r = res[v]
+        ratio = f"{base['median_ms'] / r['median_ms']:.2f}x" if base else "-"
+        print(f"{v:<15}{r['median_ms']:>11.2f}{r['min_ms']:>10.2f}{r['us_per_row']:>9.2f}{ratio:>12}")
+
+
+def print_attribution(res):
+    """Rough split of list_qs. Layers overlap in code, so treat as indicative."""
+    need = ("raw_cursor", "values_list", "list_qs")
+    if not all(k in res for k in need):
+        return
+    total = res["list_qs"]["median_ms"]
+    db = res["raw_cursor"]["median_ms"]
+    conv = max(res["values_list"]["median_ms"] - db, 0)
+    hyd = max(total - res["values_list"]["median_ms"], 0)
+    print(
+        f"  attribution of list_qs (by subtraction, approximate): driver+SQL {db / total:.0%}, "
+        f"column converters {conv / total:.0%}, ModelIterable + row->model {hyd / total:.0%}"
+    )
+    if "fast_iter_rust" in res and "fast_iter_py" in res:
+        t, py, rs = res["list_qs"]["median_ms"], res["fast_iter_py"]["median_ms"], res["fast_iter_rust"]["median_ms"]
+        print(
+            f"  end to end list(qs): stock {t:.2f} ms -> python seam {py:.2f} ms ({t / py:.2f}x) "
+            f"-> rust seam {rs:.2f} ms ({t / rs:.2f}x); rust vs python seam {py / rs:.2f}x"
+        )
+    if "rust_fetch_loop" in res and "fast_iter_rust" in res:
+        keep, skip = res["fast_iter_rust"]["median_ms"], res["rust_fetch_loop"]["median_ms"]
+        print(
+            f"  converter headroom: rust seam w/ converters {keep:.2f} ms -> "
+            f"raw fetch + rust decode {skip:.2f} ms ({keep / skip:.2f}x; vs list_qs {total / skip:.2f}x)"
+        )
+    if "from_db_loop" in res and "fast_new_loop" in res:
+        stock, fast = res["from_db_loop"]["median_ms"], res["fast_new_loop"]["median_ms"]
+        print(
+            f"  hydration only: stock {stock:.2f} ms vs prototype {fast:.2f} ms "
+            f"({stock / fast:.2f}x); that alone is ~{(stock - fast) / total:.0%} of list_qs "
+            f"(ModelIterable's own loop overhead is extra headroom)"
+        )
+
+
+# ------------------------------------------------------------------- compare
+
+
+def compare(a_path, b_path, threshold):
+    """A change is only called real if it beats BOTH the in-run noise (MAD) and a minimum effect size
+    measured on best-of-N. Run each side 2-3 times, alternating, and keep the best file for each side:
+    run-to-run drift on a busy machine is larger than the in-run spread."""
+    a, b = json.load(open(a_path)), json.load(open(b_path))
+    print(f"before: Django {a['meta']['django']} / {a['meta']['vendor']} / {a['meta']['label']}")
+    print(f"after : Django {b['meta']['django']} / {b['meta']['vendor']} / {b['meta']['label']}")
+    if a["meta"]["rows"] != b["meta"]["rows"] or a["meta"]["vendor"] != b["meta"]["vendor"]:
+        print("WARNING: rows or database differ between runs; ratios are not comparable.")
+    print(f"(effect threshold: {threshold:.0%} on min time)")
+    print(f"\n{'workload/variant':<30}{'before ms':>10}{'after ms':>10}{'speedup':>9}  verdict")
+    for key in sorted(a["results"]):
+        if key not in b["results"]:
+            continue
+        x, y = a["results"][key], b["results"][key]
+        sp = x["median_ms"] / y["median_ms"]
+        noise = 2 * (x["mad_ms"] + y["mad_ms"])
+        rel_min = (x["min_ms"] - y["min_ms"]) / x["min_ms"]
+        real = abs(x["median_ms"] - y["median_ms"]) > noise and abs(rel_min) > threshold
+        verdict = "within noise" if not real else ("FASTER" if rel_min > 0 else "SLOWER")
+        print(f"{key:<30}{x['median_ms']:>10.2f}{y['median_ms']:>10.2f}{sp:>8.2f}x  {verdict}")
+
+
+# ---------------------------------------------------------------------- main
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--rows", type=int, default=10000)
+    p.add_argument("--repeats", type=int, default=15)
+    p.add_argument("--warmup", type=int, default=3)
+    p.add_argument("--no-gc", action="store_true", help="disable the GC while timing (isolates pure CPU cost)")
+    p.add_argument("--settings", help="your Django settings module (use your own database)")
+    p.add_argument("--model", help="app_label.Model to benchmark from your own database (needs --settings)")
+    p.add_argument("--db-url", help="postgres://user:pw@host:port/db for the built-in models")
+    p.add_argument("--djox", action="store_true", help="also run the workloads through djox (adds a 'djox' db alias)")
+    p.add_argument("--json", help="write results to this file")
+    p.add_argument("--label", default="", help="free-text label stored in the JSON (e.g. 'patched')")
+    p.add_argument("--profile", help="workload/variant to cProfile, e.g. wide/list_qs")
+    p.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"))
+    p.add_argument("--threshold", type=float, default=0.10, help="minimum relative change to call real in --compare")
+    args = p.parse_args()
+
+    if args.compare:
+        compare(*args.compare, args.threshold)
+        return
+    if args.model and not args.settings:
+        p.error("--model requires --settings")
+
+    setup_django(args)
+    from django.db import connection
+
+    workloads = {}
+    built = None
+    if args.model:
+        from django.apps import apps
+
+        model = apps.get_model(args.model)
+        workloads[f"custom:{args.model}"] = (model, None)
+    else:
+        built = build_models()
+        Author, Narrow, Wide = built
+        if args.djox:
+            # djox's AppConfig.ready() ran at django.setup(), before these models
+            # existed, so switch them over by hand.
+            from djox.install import use_djox
+
+            for m in built:
+                use_djox(m)
+        seed(connection, *built, args.rows)
+        workloads = {
+            "narrow": (Narrow, None),
+            "wide": (Wide, None),
+            "wide+select_related": (Wide, ["author"]),
+        }
+
+    results = {}
+    try:
+        for name, (model, sr) in workloads.items():
+            variants, attnames, rows = make_variants(model, args.rows, "default", sr)
+            n = len(rows)
+            if n == 0:
+                print(f"{name}: no rows, skipping")
+                continue
+            if "fast_new_loop" in variants:
+                check_correctness(model, variants, attnames)
+            ok = check_fast_variants(model, variants)
+            if ok:
+                print(f"{name}: dj_mint output identical to stock for {', '.join(ok)}")
+            qc = check_query_count(variants, "default")
+            if qc != 1:
+                print(f"note: {name} list_qs ran {qc} queries (expected 1); results include that cost")
+
+            res = {}
+            for vname in VARIANT_ORDER:
+                if vname not in variants:
+                    continue
+                key = f"{name}/{vname}"
+                if args.profile == key:
+                    pr = cProfile.Profile()
+                    pr.enable()
+                    for _ in range(max(args.repeats // 3, 3)):
+                        variants[vname]()
+                    pr.disable()
+                    s = io.StringIO()
+                    pstats.Stats(pr, stream=s).sort_stats("tottime").print_stats(18)
+                    print(s.getvalue())
+                times = time_it(variants[vname], args.repeats, args.warmup, args.no_gc)
+                res[vname] = summarize(times, n)
+                results[key] = res[vname]
+            print_table(name, res)
+            print_attribution(res)
+    finally:
+        if built:
+            teardown(connection, *built)
+
+    print(
+        "\nCaveats: fast_new_loop skips Model.__init__, pre_init/post_init signals and any from_db() override,\n"
+        "so it is a ceiling, not a safe default. SQLite parses datetime/decimal/uuid/json in Python converters;\n"
+        "Postgres drivers return native types, so converter cost differs. Run on the database you ship on."
+    )
+
+    if args.json:
+        import django
+
+        meta = {
+            "django": django.get_version(),
+            "python": platform.python_version(),
+            "platform": platform.platform(),
+            "vendor": connection.vendor,
+            "rows": args.rows,
+            "repeats": args.repeats,
+            "no_gc": args.no_gc,
+            "label": args.label,
+        }
+        json.dump({"meta": meta, "results": results}, open(args.json, "w"), indent=2)
+        print(f"\nwrote {args.json}")
+
+
+if __name__ == "__main__":
+    main()
