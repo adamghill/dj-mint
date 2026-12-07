@@ -650,11 +650,7 @@ def main():
         if built:
             teardown(connection, *built)
 
-    print(
-        "\nCaveats: the __new__+dict.update ceiling skips Model.__init__, pre_init/post_init signals and any from_db() override,\n"
-        "so it is a ceiling, not a safe default. SQLite parses datetime/decimal/uuid/json in Python converters;\n"
-        "Postgres drivers return native types, so converter cost differs. Run on the database you ship on."
-    )
+    print("\nBenchmark numbers can fluctuate and are dependent on lots of factors.")
 
     if args.json:
         import django
