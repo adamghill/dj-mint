@@ -1,0 +1,114 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.11", django: "django>=5.2,<6.0" }
+          - { python: "3.12", django: "django>=5.2,<6.0" }
+          - { python: "3.12", django: "django>=6.0,<6.1" }
+          - { python: "3.13", django: "django>=5.2,<6.0" }
+          - { python: "3.13", django: "django>=6.0,<6.1" }
+          - { python: "3.13", django: "django>=6.1,<7.0" }
+          - { python: "3.14", django: "django>=6.0,<6.1" }
+          - { python: "3.14", django: "django>=6.1,<7.0" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install package + Django
+        run: |
+          pip install maturin
+          pip install "${{ matrix.django }}"
+          pip install -e .
+      - name: Run tests (sqlite)
+        run: python tests/test_dj_mint.py
+
+  test-postgres:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.12", django: "django>=6.0,<6.1" }
+          - { python: "3.13", django: "django>=6.1,<7.0" }
+          - { python: "3.14", django: "django>=6.1,<7.0" }
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      DJ_MINT_TEST_DB: postgres:postgres
+      DJ_MINT_TEST_HOST: localhost
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install package + Django
+        run: |
+          pip install maturin "psycopg[binary]"
+          pip install "${{ matrix.django }}"
+          pip install -e .
+      - name: Run tests (postgres)
+        run: python tests/test_dj_mint.py
+
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install
+        run: |
+          pip install maturin "django>=6.1,<7.0" pytest pytest-benchmark
+          pip install -e .
+      - name: Benchmark
+        run: pytest tests/bench -v --benchmark-json=bench.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: bench.json
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: astral-sh/setup-uv@v5
+      - name: Lint Python
+        run: |
+          uvx ruff check python tests
+          uvx ruff format --check python tests
+      - name: Typecheck
+        run: uvx ty check python
+      - name: Lint Rust
+        run: |
+          cargo fmt --check
+          cargo clippy -- -D warnings
