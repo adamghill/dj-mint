@@ -14,36 +14,11 @@ Three things are measured separately:
   not a timing wobble)
 """
 
-import os
-import sys
-
-import django
 import pytest
-from django.conf import settings
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from testapp.settings import configure
 
-if not settings.configured:
-    db = os.environ.get("DJ_MINT_TEST_DB", "")
-    if db.startswith("postgres:"):
-        DATABASE = {
-            "ENGINE": "django.db.backends.postgresql",
-            "NAME": db.split(":", 1)[1],
-            "USER": "postgres",
-            "HOST": os.environ.get("DJ_MINT_TEST_HOST", "/tmp"),
-        }
-        if pw := os.environ.get("DJ_MINT_TEST_PASSWORD"):
-            DATABASE["PASSWORD"] = pw
-    else:
-        DATABASE = {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
-    settings.configure(
-        DATABASES={"default": DATABASE},
-        INSTALLED_APPS=["testapp"],  # NOT dj_mint: patch explicitly per test
-        USE_TZ=True,
-        SECRET_KEY="x",
-        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
-    )
-    django.setup()
+configure(["testapp"])  # NOT dj_mint: patch explicitly per test
 
 from django.db import connection  # noqa: E402
 
