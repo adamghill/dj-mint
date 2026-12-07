@@ -303,7 +303,7 @@ class SafetyTests(unittest.TestCase):
             serialize_tree((["a"], [7], -1, ()), [(1, 2)], [0, 0], [])
         with self.assertRaises(ValueError):
             hydrate_tree(
-                (Book, ["a"], [9], -1, (), (0, None), (0, None), object, {}), [(1,)], [0], []
+                (Book, ["a"], [9], -1, (), (0, None), (0, None), object, {}, []), [(1,)], [0], []
             )
         with self.assertRaises(ValueError):  # child pk_pos out of range
             serialize_tree((["a"], [0], -1, (("c", (["b"], [1], 5, ())),)), [(1, 2)], [0, 0], [])

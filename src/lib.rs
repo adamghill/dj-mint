@@ -1,124 +1,229 @@
 //! dj_mint: Rust row -> Django model instance hydration (prototype).
 //!
-//! `hydrate(model, attnames, rows, state_cls, state_proto)` builds one instance per row the way
-//! `Model.from_db` ends up doing it for a model with no custom __init__/from_db/init-signal
-//! listeners and no deferred fields:
+//! Every entry point takes a list of rows (tuples, or lists which are copied to tuples) and a
+//! per-column conversion plan, and builds instances the way `Model.from_db` ends up doing it for
+//! a model with no custom __init__/from_db/init-signal listeners:
 //!
 //!   obj = model.__new__(model)           (PyType_GenericNew, no __init__)
 //!   obj.__dict__[attname] = value        (one PyDict_SetItem per column, interned keys)
 //!   obj._state = <ModelState copy>       (fresh ModelState whose __dict__ is a copy of state_proto)
 //!
-//! The Python side decides eligibility; this function does no semantic checks of its own.
+//! The Python side decides eligibility; this module only validates that the specs it is handed
+//! are internally consistent (column indexes in range, helper indexes valid, ...), up front,
+//! before any row is touched.
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 use std::ptr;
 
-fn last_err(py: Python<'_>) -> PyErr {
-    PyErr::take(py).unwrap_or_else(|| PyTypeError::new_err("unknown error from CPython API"))
+// ---------------------------------------------------------------------------
+// Small safe wrappers around the raw CPython calls.
+// ---------------------------------------------------------------------------
+
+/// `d[k] = v` without pyo3's generic conversion machinery (this is the per-cell hot path).
+#[inline]
+fn dict_set<T>(d: &Bound<'_, PyDict>, k: &Bound<'_, PyString>, v: &Bound<'_, T>) -> PyResult<()> {
+    // SAFETY: all three pointers are live, owned by the Bounds borrowed for this call.
+    // PyDict_SetItem takes its own references to k and v.
+    if unsafe { ffi::PyDict_SetItem(d.as_ptr(), k.as_ptr(), v.as_ptr()) } == 0 {
+        Ok(())
+    } else {
+        Err(PyErr::fetch(d.py()))
+    }
 }
 
-#[pyfunction]
-fn hydrate<'py>(
-    py: Python<'py>,
-    model: &Bound<'py, PyType>,
-    attnames: &Bound<'py, PyList>,
-    rows: &Bound<'py, PyList>,
-    state_cls: &Bound<'py, PyType>,
-    state_proto: &Bound<'py, PyDict>,
-) -> PyResult<Bound<'py, PyList>> {
-    let ncols = attnames.len();
-    let mut keys: Vec<Bound<'py, PyString>> = Vec::with_capacity(ncols);
-    for k in attnames.iter() {
-        let s = k
-            .cast_into::<PyString>()
-            .map_err(|_| PyTypeError::new_err("attnames must be str"))?;
-        keys.push(PyString::intern(py, s.to_str()?));
+/// `cls.__new__(cls)` via `object.__new__` semantics (no `__init__`), plus the new instance's
+/// `__dict__`.
+fn new_instance<'py>(
+    cls: &Bound<'py, PyType>,
+    empty: &Bound<'py, PyTuple>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyDict>)> {
+    let py = cls.py();
+    // SAFETY: cls and empty are live; PyType_GenericNew returns a new reference or NULL with an
+    // exception set, which is exactly what from_owned_ptr_or_err expects.
+    let obj = unsafe {
+        Bound::from_owned_ptr_or_err(
+            py,
+            ffi::PyType_GenericNew(cls.as_type_ptr(), empty.as_ptr(), ptr::null_mut()),
+        )?
+    };
+    // SAFETY: obj is live; PyObject_GenericGetDict returns a new reference to the instance dict
+    // (creating it if needed) or NULL with an exception set (e.g. a type without __dict__).
+    let dict = unsafe {
+        Bound::from_owned_ptr_or_err(
+            py,
+            ffi::PyObject_GenericGetDict(obj.as_ptr(), ptr::null_mut()),
+        )?
+    };
+    Ok((obj, dict.cast_into::<PyDict>()?))
+}
+
+/// Item `i` of a row tuple, borrowed. Panics (-> PanicException) if `i` is out of range; spec
+/// validation makes that unreachable, the check is a cheap backstop.
+#[inline]
+fn cell<'a, 'py>(row: &'a Bound<'py, PyTuple>, i: usize) -> Borrowed<'a, 'py, PyAny> {
+    assert!(
+        i < row.len(),
+        "column {i} out of range for row of {}",
+        row.len()
+    );
+    // SAFETY: bounds checked above, and tuples are immutable, so the item stays alive for as
+    // long as `row` does.
+    unsafe { row.get_borrowed_item_unchecked(i) }
+}
+
+/// A row as a tuple with at least `min_width` items. List rows are copied: helpers run
+/// arbitrary Python code mid-row, which could otherwise resize a list under us.
+fn row_tuple(row: Bound<'_, PyAny>, min_width: usize) -> PyResult<Bound<'_, PyTuple>> {
+    let t = match row.cast_into::<PyTuple>() {
+        Ok(t) => t,
+        Err(e) => e
+            .into_inner()
+            .cast::<PyList>()
+            .map_err(|_| PyTypeError::new_err("rows must be tuples or lists"))?
+            .to_tuple(),
+    };
+    if t.len() < min_width {
+        return Err(PyValueError::new_err(format!(
+            "row has {} values, expected at least {min_width}",
+            t.len()
+        )));
     }
-    let state_key = PyString::intern(py, "_state");
-    let empty = PyTuple::empty(py);
-    let nrows = rows.len();
-    let mut objs: Vec<Bound<'py, PyAny>> = Vec::with_capacity(nrows);
+    Ok(t)
+}
 
-    for row in rows.iter() {
-        unsafe {
-            let rp = row.as_ptr();
-            let is_tuple = ffi::PyTuple_Check(rp) != 0;
-            let is_list = !is_tuple && ffi::PyList_Check(rp) != 0;
-            if !is_tuple && !is_list {
-                return Err(PyTypeError::new_err("rows must be tuples or lists"));
-            }
-            let width = if is_tuple {
-                ffi::PyTuple_GET_SIZE(rp)
-            } else {
-                ffi::PyList_GET_SIZE(rp)
-            } as usize;
-            if width != ncols {
-                return Err(PyValueError::new_err(format!(
-                    "row has {width} values, expected {ncols}"
-                )));
-            }
+fn intern<'py>(s: &Bound<'py, PyString>) -> PyResult<Bound<'py, PyString>> {
+    Ok(PyString::intern(s.py(), s.to_str()?))
+}
 
-            let obj = ffi::PyType_GenericNew(model.as_type_ptr(), empty.as_ptr(), ptr::null_mut());
-            if obj.is_null() {
-                return Err(last_err(py));
-            }
-            let obj_b = Bound::from_owned_ptr(py, obj);
-            let d = ffi::PyObject_GenericGetDict(obj, ptr::null_mut());
-            if d.is_null() {
-                return Err(last_err(py));
-            }
-            let d_b = Bound::from_owned_ptr(py, d);
+fn intern_all<'py>(names: &[Bound<'py, PyString>]) -> PyResult<Vec<Bound<'py, PyString>>> {
+    names.iter().map(intern).collect()
+}
 
-            for (i, k) in keys.iter().enumerate() {
-                let v = if is_tuple {
-                    ffi::PyTuple_GET_ITEM(rp, i as isize)
-                } else {
-                    ffi::PyList_GET_ITEM(rp, i as isize)
-                };
-                if ffi::PyDict_SetItem(d_b.as_ptr(), k.as_ptr(), v) != 0 {
-                    return Err(last_err(py));
-                }
-            }
+fn check_cols(cols: &[usize], ncols: usize) -> PyResult<()> {
+    match cols.iter().find(|&&c| c >= ncols) {
+        Some(bad) => Err(PyValueError::new_err(format!(
+            "column index {bad} out of range for {ncols} columns"
+        ))),
+        None => Ok(()),
+    }
+}
 
-            let st =
-                ffi::PyType_GenericNew(state_cls.as_type_ptr(), empty.as_ptr(), ptr::null_mut());
-            if st.is_null() {
-                return Err(last_err(py));
-            }
-            let st_b = Bound::from_owned_ptr(py, st);
-            let sd = ffi::PyObject_GenericGetDict(st, ptr::null_mut());
-            if sd.is_null() {
-                return Err(last_err(py));
-            }
-            // Merge into the object's own dict (like from_db's
-            // new_state.__dict__.update(state)): GenericSetDict doesn't
-            // populate 3.13's inline values, so attribute reads miss them.
-            if ffi::PyDict_Merge(sd, state_proto.as_ptr(), 1) != 0 {
-                return Err(last_err(py));
-            }
-            if ffi::PyDict_SetItem(d_b.as_ptr(), state_key.as_ptr(), st_b.as_ptr()) != 0 {
-                return Err(last_err(py));
-            }
-            objs.push(obj_b);
+/// Absolute row column of a related node's pk (the NULL existence check).
+fn pk_col(cols: &[usize], pk_pos: isize) -> PyResult<usize> {
+    usize::try_from(pk_pos)
+        .ok()
+        .and_then(|p| cols.get(p).copied())
+        .ok_or_else(|| PyValueError::new_err(format!("pk_pos {pk_pos} out of range")))
+}
+
+// ---------------------------------------------------------------------------
+// Per-column conversion plan.
+//
+// Encoded on the Python side as ints (see dj_mint._conversion_plan):
+//   0 = pass through, 2 = int -> bool,
+//   >=3 = call helpers[op - 3](value) (the real Django converter(s)),
+//   <0  = parse JSON natively, else helpers[-op - 1](value).
+// ---------------------------------------------------------------------------
+
+enum Op<'py> {
+    Pass,
+    Bool,
+    Call(Bound<'py, PyAny>),
+    Json { fallback: Bound<'py, PyAny> },
+}
+
+impl<'py> Op<'py> {
+    fn parse(op: i64, helpers: &Bound<'py, PyList>) -> PyResult<Self> {
+        let helper = |idx: i64| {
+            usize::try_from(idx)
+                .ok()
+                .filter(|&i| i < helpers.len())
+                .map(|i| helpers.get_item(i))
+                .transpose()?
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "op {op} refers to a missing helper ({} given)",
+                        helpers.len()
+                    ))
+                })
+        };
+        Ok(match op {
+            0 => Op::Pass,
+            2 => Op::Bool,
+            n if n >= 3 => Op::Call(helper(n - 3)?),
+            n if n < 0 => Op::Json {
+                fallback: helper(-n - 1)?,
+            },
+            n => return Err(PyValueError::new_err(format!("unknown op {n}"))),
+        })
+    }
+
+    fn apply(&self, v: Borrowed<'_, 'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        match self {
+            Op::Pass => Ok(v.to_owned()),
+            Op::Bool => Ok(int_to_bool(v)),
+            Op::Call(f) => f.call1((&*v,)),
+            // JSONField.from_db_value(None) is None; skip the call.
+            Op::Json { .. } if v.is_none() => Ok(v.to_owned()),
+            Op::Json { fallback } => match native_json(&v)? {
+                Some(out) => Ok(out),
+                None => fallback.call1((&*v,)),
+            },
         }
     }
-    PyList::new(py, objs)
 }
 
-// ---------------------------------------------------------------------------
-// Per-column op plan for RAW driver rows.
-// ops[i]: 0 = pass through, 1 = parse JSON in Rust, 2 = int->bool,
-//         >=3 = call helpers[op - 3](value) (real Django converter callables).
-// ---------------------------------------------------------------------------
+/// Mimics convert_booleanfield_value: `bool(v) if v in (1, 0) else v`.
+fn int_to_bool<'py>(v: Borrowed<'_, 'py, PyAny>) -> Bound<'py, PyAny> {
+    let as_bool = if v.is_instance_of::<PyBool>() {
+        None
+    } else if let Ok(i) = v.cast::<PyInt>() {
+        // Overflow (not 0/1 either way) just passes the value through.
+        match i.extract::<i64>() {
+            Ok(0) => Some(false),
+            Ok(1) => Some(true),
+            _ => None,
+        }
+    } else if let Ok(f) = v.cast::<PyFloat>() {
+        let x = f.value();
+        (x == 0.0 || x == 1.0).then_some(x == 1.0)
+    } else {
+        None
+    };
+    match as_bool {
+        Some(b) => PyBool::new(v.py(), b).to_owned().into_any(),
+        None => v.to_owned(),
+    }
+}
+
+/// Native JSON parse of a str/bytes cell. None when the value isn't str/bytes or isn't JSON
+/// serde can represent exactly (NaN, lone surrogates, invalid, ...): the caller then defers to
+/// the real Django converter.
+fn native_json<'py>(v: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let bytes = if let Ok(s) = v.cast::<PyString>() {
+        match s.to_str() {
+            Ok(s) => s.as_bytes(),
+            Err(_) => return Ok(None), // e.g. lone surrogates
+        }
+    } else if let Ok(b) = v.cast::<PyBytes>() {
+        b.as_bytes()
+    } else {
+        return Ok(None);
+    };
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(j) => json_to_py(v.py(), &j).map(Some),
+        Err(_) => Ok(None),
+    }
+}
 
 fn json_to_py<'py>(py: Python<'py>, v: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
     use serde_json::Value;
     Ok(match v {
         Value::Null => py.None().into_bound(py),
-        Value::Bool(b) => pyo3::types::PyBool::new(py, *b).to_owned().into_any(),
+        Value::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
         Value::Number(n) => {
             // arbitrary_precision keeps the literal; convert it the way json.loads
             // does (int(literal) / float(literal)) so big ints stay exact and
@@ -126,23 +231,18 @@ fn json_to_py<'py>(py: Python<'py>, v: &serde_json::Value) -> PyResult<Bound<'py
             let lit = n.as_str();
             if let Ok(i) = lit.parse::<i64>() {
                 i.into_pyobject(py)?.into_any()
+            } else if lit.contains(['.', 'e', 'E']) {
+                py.get_type::<PyFloat>().call1((lit,))?
             } else {
-                let pys = PyString::new(py, lit);
-                // int(lit) / float(lit) via the builtins, matching json.loads.
-                let ty: Bound<PyType> = if lit.contains(['.', 'e', 'E']) {
-                    py.get_type::<pyo3::types::PyFloat>()
-                } else {
-                    py.get_type::<pyo3::types::PyInt>()
-                };
-                ty.call1((pys,))?
+                py.get_type::<PyInt>().call1((lit,))?
             }
         }
         Value::String(s) => PyString::new(py, s).into_any(),
         Value::Array(items) => {
-            let out: Vec<Bound<PyAny>> = items
+            let out = items
                 .iter()
                 .map(|it| json_to_py(py, it))
-                .collect::<PyResult<_>>()?;
+                .collect::<PyResult<Vec<_>>>()?;
             PyList::new(py, out)?.into_any()
         }
         Value::Object(map) => {
@@ -155,666 +255,455 @@ fn json_to_py<'py>(py: Python<'py>, v: &serde_json::Value) -> PyResult<Bound<'py
     })
 }
 
-/// Native JSON parse of a str/bytes cell. None when the value isn't str/bytes or
-/// isn't JSON serde can represent exactly (NaN, lone surrogates, invalid, ...).
-#[allow(clippy::needless_lifetimes)]
-unsafe fn try_native_json<'py>(
-    py: Python<'py>,
-    v: *mut ffi::PyObject,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let bytes: &[u8] = if ffi::PyUnicode_Check(v) != 0 {
-        let mut size: ffi::Py_ssize_t = 0;
-        let p = ffi::PyUnicode_AsUTF8AndSize(v, &mut size);
-        if p.is_null() {
-            ffi::PyErr_Clear(); // e.g. lone surrogates: let the Python converter decide
-            return Ok(None);
-        }
-        std::slice::from_raw_parts(p as *const u8, size as usize)
-    } else if ffi::PyBytes_Check(v) != 0 {
-        std::slice::from_raw_parts(
-            ffi::PyBytes_AsString(v) as *const u8,
-            ffi::Py_SIZE(v) as usize,
-        )
-    } else {
-        return Ok(None);
-    };
-    match serde_json::from_slice::<serde_json::Value>(bytes) {
-        Ok(j) => json_to_py(py, &j).map(Some),
-        Err(_) => Ok(None),
-    }
-}
-
-fn convert_cell<'py>(
-    py: Python<'py>,
-    op: i64,
-    v: *mut ffi::PyObject,
-    helpers: &Bound<'py, PyList>,
-) -> PyResult<Bound<'py, PyAny>> {
-    unsafe {
-        match op {
-            n if n < 0 => {
-                // JSON with exact-semantics fallback: native parse when it can be
-                // represented, else the real Django converter (helpers[-n - 1]).
-                if v == ffi::Py_None() {
-                    return Ok(Bound::from_borrowed_ptr(py, v));
-                }
-                if let Some(out) = try_native_json(py, v)? {
-                    return Ok(out);
-                }
-                let f = helpers.get_item((-n - 1) as usize)?;
-                f.call1((Bound::from_borrowed_ptr(py, v),))
-            }
-            0 => Ok(Bound::from_borrowed_ptr(py, v)),
-            1 => {
-                if v == ffi::Py_None() {
-                    return Ok(Bound::from_borrowed_ptr(py, v));
-                }
-                if ffi::PyUnicode_Check(v) != 0 {
-                    let mut size: ffi::Py_ssize_t = 0;
-                    let p = ffi::PyUnicode_AsUTF8AndSize(v, &mut size);
-                    if p.is_null() {
-                        return Err(last_err(py));
-                    }
-                    let s = std::slice::from_raw_parts(p as *const u8, size as usize);
-                    return match serde_json::from_slice::<serde_json::Value>(s) {
-                        Ok(j) => json_to_py(py, &j),
-                        Err(e) => Err(PyValueError::new_err(format!("invalid JSON: {e}"))),
-                    };
-                }
-                if ffi::PyBytes_Check(v) != 0 {
-                    let p = ffi::PyBytes_AsString(v);
-                    let n = ffi::Py_SIZE(v) as usize;
-                    let s = std::slice::from_raw_parts(p as *const u8, n);
-                    return match serde_json::from_slice::<serde_json::Value>(s) {
-                        Ok(j) => json_to_py(py, &j),
-                        Err(e) => Err(PyValueError::new_err(format!("invalid JSON: {e}"))),
-                    };
-                }
-                // Mirrors JSONField.from_db_value's KeyTransform passthrough.
-                Ok(Bound::from_borrowed_ptr(py, v))
-            }
-            2 => {
-                // Mimic convert_booleanfield_value: bool(v) if v in (1, 0) else v.
-                let is_true = ffi::Py_True() == v;
-                let is_false = ffi::Py_False() == v;
-                if is_true || is_false {
-                    return Ok(Bound::from_borrowed_ptr(py, v));
-                }
-                let mut one = false;
-                let mut zero = false;
-                if ffi::PyLong_Check(v) != 0 {
-                    let x = ffi::PyLong_AsLongLong(v);
-                    if x == -1 && !ffi::PyErr_Occurred().is_null() {
-                        ffi::PyErr_Clear(); // overflow: not 0/1, pass through
-                    }
-                    one = x == 1;
-                    zero = x == 0;
-                } else if ffi::PyFloat_Check(v) != 0 {
-                    let x = ffi::PyFloat_AsDouble(v);
-                    one = x == 1.0;
-                    zero = x == 0.0;
-                }
-                if one || zero {
-                    let b = pyo3::types::PyBool::new(py, one);
-                    Ok(b.to_owned().into_any())
-                } else {
-                    Ok(Bound::from_borrowed_ptr(py, v))
-                }
-            }
-            n => {
-                let idx = (n - 3) as usize;
-                let f = helpers.get_item(idx)?;
-                let arg = Bound::from_borrowed_ptr(py, v);
-                f.call1((arg,))
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
-// hydrate_tree: hydrate rows for a select_related() column layout. The Python
-// side walks klass_info["related_klass_infos"] the way RelatedPopulator does
-// and passes a recursive spec:
-//
-//   node = (model, attnames, cols, pk_pos, children, local, remote,
-//           state_cls, state_proto)
-//
-// attnames/cols are parallel lists (cols are absolute row indexes).
-// pk_pos: index into cols of the pk used for the NULL existence check; -1 for
-// the root (always built). local/remote are setter tuples (kind, payload):
-// kind 0 = none, 1 = set fields_cache[payload], 2 = call payload(target, value).
+// Specs. The Python side walks klass_info["related_klass_infos"] the way
+// RelatedPopulator does and passes a recursive tuple spec, parsed once per call.
 // ---------------------------------------------------------------------------
 
+/// What to do with a related object once built. Encoded as `(kind, payload)`.
+#[derive(Default)]
 enum Setter<'py> {
-    None_,
+    /// kind 0
+    #[default]
+    Noop,
+    /// kind 1: target._state.fields_cache[name] = value
     Cache(Bound<'py, PyString>),
+    /// kind 2: payload(target, value)
     Call(Bound<'py, PyAny>),
-    // if value: value._state.fields_cache[name] = target
+    /// kind 3: if value: value._state.fields_cache[name] = target
     RemoteCache(Bound<'py, PyString>),
-    // setattr(value, name, target)
+    /// kind 4: setattr(value, name, target)
     SetAttr(Bound<'py, PyString>),
 }
 
-struct SpecNode<'py> {
+impl<'py> FromPyObject<'py> for Setter<'py> {
+    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+        let (kind, payload): (i64, Bound<'py, PyAny>) = ob.extract()?;
+        let name = |p: &Bound<'py, PyAny>| intern(p.cast::<PyString>()?);
+        Ok(match kind {
+            0 => Setter::Noop,
+            1 => Setter::Cache(name(&payload)?),
+            2 => Setter::Call(payload),
+            3 => Setter::RemoteCache(name(&payload)?),
+            4 => Setter::SetAttr(name(&payload)?),
+            _ => return Err(PyValueError::new_err(format!("unknown setter kind {kind}"))),
+        })
+    }
+}
+
+/// hydrate_tree node as passed from Python, a 10-tuple. The root's pk_pos is -1 and its setters
+/// are (0, None). Shape errors raise TypeError naming the field.
+#[derive(FromPyObject)]
+struct RawModelNode<'py> {
+    #[pyo3(item(0))]
     model: Bound<'py, PyType>,
-    keys: Vec<Bound<'py, PyString>>,
+    #[pyo3(item(1))]
+    attnames: Vec<Bound<'py, PyString>>,
+    /// Absolute row indexes, parallel to attnames.
+    #[pyo3(item(2))]
     cols: Vec<usize>,
+    /// Index into cols of the pk used for the NULL existence check; -1 for the root.
+    #[pyo3(item(3))]
     pk_pos: isize,
-    children: Vec<SpecNode<'py>>,
+    #[pyo3(item(4))]
+    children: Vec<RawModelNode<'py>>,
+    #[pyo3(item(5))]
     local: Setter<'py>,
+    #[pyo3(item(6))]
     remote: Setter<'py>,
+    #[pyo3(item(7))]
     state_cls: Bound<'py, PyType>,
+    #[pyo3(item(8))]
     state_proto: Bound<'py, PyDict>,
-    // (name, col) pairs from compiler.annotation_col_map; applied with setattr
-    // after _state, exactly like ModelIterable's annotation loop.
+    /// (name, col) pairs from compiler.annotation_col_map.
+    #[pyo3(item(9))]
     extras: Vec<(Bound<'py, PyString>, usize)>,
 }
 
-fn parse_setter<'py>(spec: &Bound<'py, PyTuple>) -> PyResult<Setter<'py>> {
-    let kind: i64 = spec.get_item(0)?.extract()?;
-    match kind {
-        0 => Ok(Setter::None_),
-        1 => {
-            let name = spec.get_item(1)?.cast_into::<PyString>()?;
-            let py = spec.py();
-            Ok(Setter::Cache(PyString::intern(py, name.to_str()?)))
+struct ModelNode<'py> {
+    model: Bound<'py, PyType>,
+    keys: Vec<Bound<'py, PyString>>,
+    cols: Vec<usize>,
+    state_cls: Bound<'py, PyType>,
+    state_proto: Bound<'py, PyDict>,
+    // Applied with setattr after _state, exactly like ModelIterable's annotation loop.
+    extras: Vec<(Bound<'py, PyString>, usize)>,
+    children: Vec<Related<'py>>,
+}
+
+struct Related<'py> {
+    node: ModelNode<'py>,
+    pk_col: usize,
+    local: Setter<'py>,
+    remote: Setter<'py>,
+}
+
+impl<'py> ModelNode<'py> {
+    /// Validates every column index against `ncols`. The node's own pk_pos and setters are
+    /// ignored here: they only mean something to the parent (see Related::parse).
+    fn parse(raw: RawModelNode<'py>, ncols: usize) -> PyResult<Self> {
+        if raw.cols.len() != raw.attnames.len() {
+            return Err(PyValueError::new_err("attnames/cols length mismatch"));
         }
-        2 => Ok(Setter::Call(spec.get_item(1)?)),
-        3 => {
-            let name = spec.get_item(1)?.cast_into::<PyString>()?;
-            let py = spec.py();
-            Ok(Setter::RemoteCache(PyString::intern(py, name.to_str()?)))
-        }
-        4 => {
-            let name = spec.get_item(1)?.cast_into::<PyString>()?;
-            let py = spec.py();
-            Ok(Setter::SetAttr(PyString::intern(py, name.to_str()?)))
-        }
-        _ => Err(PyValueError::new_err(format!("unknown setter kind {kind}"))),
+        check_cols(&raw.cols, ncols)?;
+        let extra_cols: Vec<usize> = raw.extras.iter().map(|&(_, c)| c).collect();
+        check_cols(&extra_cols, ncols)?;
+        Ok(ModelNode {
+            model: raw.model,
+            keys: intern_all(&raw.attnames)?,
+            cols: raw.cols,
+            state_cls: raw.state_cls,
+            state_proto: raw.state_proto,
+            extras: raw
+                .extras
+                .iter()
+                .map(|(name, col)| Ok((intern(name)?, *col)))
+                .collect::<PyResult<_>>()?,
+            children: raw
+                .children
+                .into_iter()
+                .map(|c| Related::parse(c, ncols))
+                .collect::<PyResult<_>>()?,
+        })
     }
 }
 
-fn check_cols(cols: &[usize], pk_pos: isize, ncols: usize, is_root: bool) -> PyResult<()> {
-    if let Some(&bad) = cols.iter().find(|&&c| c >= ncols) {
-        return Err(PyValueError::new_err(format!(
-            "column index {bad} out of range for {ncols} columns"
-        )));
-    }
-    if !is_root && (pk_pos < 0 || pk_pos as usize >= cols.len()) {
-        return Err(PyValueError::new_err(format!(
-            "pk_pos {pk_pos} out of range"
-        )));
-    }
-    Ok(())
-}
-
-fn parse_node<'py>(
-    spec: &Bound<'py, PyTuple>,
-    ncols: usize,
-    is_root: bool,
-) -> PyResult<SpecNode<'py>> {
-    let py = spec.py();
-    let model = spec.get_item(0)?.cast_into::<PyType>()?;
-    let attnames = spec.get_item(1)?.cast_into::<PyList>()?;
-    let cols: Vec<usize> = spec.get_item(2)?.extract()?;
-    if cols.len() != attnames.len() {
-        return Err(PyValueError::new_err("attnames/cols length mismatch"));
-    }
-    let mut keys = Vec::with_capacity(attnames.len());
-    for k in attnames.iter() {
-        let s = k
-            .cast_into::<PyString>()
-            .map_err(|_| PyTypeError::new_err("attnames must be str"))?;
-        keys.push(PyString::intern(py, s.to_str()?));
-    }
-    let children_t = spec.get_item(4)?.cast_into::<PyTuple>()?;
-    let mut children = Vec::with_capacity(children_t.len());
-    for c in children_t.iter() {
-        children.push(parse_node(c.cast::<PyTuple>()?, ncols, false)?);
-    }
-    let pk_pos: isize = spec.get_item(3)?.extract()?;
-    check_cols(&cols, pk_pos, ncols, is_root)?;
-    let mut extras = Vec::new();
-    if spec.len() > 9 {
-        for e in spec.get_item(9)?.cast_into::<PyList>()?.iter() {
-            let pair = e.cast::<PyTuple>()?;
-            let name = pair.get_item(0)?.cast_into::<PyString>()?;
-            let col: usize = pair.get_item(1)?.extract()?;
-            if col >= ncols {
-                return Err(PyValueError::new_err(format!(
-                    "extra column index {col} out of range for {ncols} columns"
-                )));
-            }
-            extras.push((PyString::intern(py, name.to_str()?), col));
-        }
-    }
-    Ok(SpecNode {
-        model,
-        keys,
-        cols,
-        pk_pos,
-        children,
-        local: parse_setter(spec.get_item(5)?.cast::<PyTuple>()?)?,
-        remote: parse_setter(spec.get_item(6)?.cast::<PyTuple>()?)?,
-        state_cls: spec.get_item(7)?.cast_into::<PyType>()?,
-        state_proto: spec.get_item(8)?.cast_into::<PyDict>()?,
-        extras,
-    })
-}
-
-unsafe fn row_item(rp: *mut ffi::PyObject, is_tuple: bool, i: usize) -> *mut ffi::PyObject {
-    if is_tuple {
-        ffi::PyTuple_GET_ITEM(rp, i as isize)
-    } else {
-        ffi::PyList_GET_ITEM(rp, i as isize)
+impl<'py> Related<'py> {
+    fn parse(mut raw: RawModelNode<'py>, ncols: usize) -> PyResult<Self> {
+        let pk_col = pk_col(&raw.cols, raw.pk_pos)?;
+        let local = std::mem::take(&mut raw.local);
+        let remote = std::mem::take(&mut raw.remote);
+        Ok(Related {
+            node: ModelNode::parse(raw, ncols)?,
+            pk_col,
+            local,
+            remote,
+        })
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn build_obj<'py>(
-    py: Python<'py>,
-    node: &SpecNode<'py>,
-    rp: *mut ffi::PyObject,
-    is_tuple: bool,
-    ops: &[i64],
-    helpers: &Bound<'py, PyList>,
-    empty: &Bound<'py, PyTuple>,
-    state_key: &Bound<'py, PyString>,
-    fields_cache_key: &Bound<'py, PyString>,
-    state_attr: &Bound<'py, PyString>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let obj = ffi::PyType_GenericNew(node.model.as_type_ptr(), empty.as_ptr(), ptr::null_mut());
-    if obj.is_null() {
-        return Err(last_err(py));
-    }
-    let obj_b = Bound::from_owned_ptr(py, obj);
-    let d = ffi::PyObject_GenericGetDict(obj, ptr::null_mut());
-    if d.is_null() {
-        return Err(last_err(py));
-    }
-    let d_b = Bound::from_owned_ptr(py, d);
-
-    for (i, k) in node.keys.iter().enumerate() {
-        let v = row_item(rp, is_tuple, node.cols[i]);
-        let val = convert_cell(py, ops[node.cols[i]], v, helpers)?;
-        if ffi::PyDict_SetItem(d_b.as_ptr(), k.as_ptr(), val.as_ptr()) != 0 {
-            return Err(last_err(py));
-        }
-    }
-
-    let st = ffi::PyType_GenericNew(
-        node.state_cls.as_type_ptr(),
-        empty.as_ptr(),
-        ptr::null_mut(),
-    );
-    if st.is_null() {
-        return Err(last_err(py));
-    }
-    let st_b = Bound::from_owned_ptr(py, st);
-    let sd = ffi::PyObject_GenericGetDict(st, ptr::null_mut());
-    if sd.is_null() {
-        return Err(last_err(py));
-    }
-    // Merge into the object's own dict (GenericSetDict doesn't populate
-    // 3.13's inline values).
-    if ffi::PyDict_Merge(sd, node.state_proto.as_ptr(), 1) != 0 {
-        return Err(last_err(py));
-    }
-    if ffi::PyDict_SetItem(d_b.as_ptr(), state_key.as_ptr(), st_b.as_ptr()) != 0 {
-        return Err(last_err(py));
-    }
-
-    for (name, col) in &node.extras {
-        let v = row_item(rp, is_tuple, *col);
-        let val = convert_cell(py, ops[*col], v, helpers)?;
-        obj_b.setattr(name, val)?;
-    }
-
-    for child in &node.children {
-        populate(
-            py,
-            child,
-            rp,
-            is_tuple,
-            &obj_b,
-            ops,
-            helpers,
-            empty,
-            state_key,
-            fields_cache_key,
-            state_attr,
-        )?;
-    }
-    Ok(obj_b)
+/// serialize_tree node as passed from Python: (out_keys, cols, pk_pos, children), with
+/// children = ((child_key, node), ...).
+#[derive(FromPyObject)]
+struct RawSerNode<'py> {
+    #[pyo3(item(0))]
+    keys: Vec<Bound<'py, PyString>>,
+    #[pyo3(item(1))]
+    cols: Vec<usize>,
+    #[pyo3(item(2))]
+    pk_pos: isize,
+    #[pyo3(item(3))]
+    children: Vec<(Bound<'py, PyString>, RawSerNode<'py>)>,
 }
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn populate<'py>(
-    py: Python<'py>,
-    node: &SpecNode<'py>,
-    rp: *mut ffi::PyObject,
-    is_tuple: bool,
-    from_obj: &Bound<'py, PyAny>,
-    ops: &[i64],
-    helpers: &Bound<'py, PyList>,
-    empty: &Bound<'py, PyTuple>,
-    state_key: &Bound<'py, PyString>,
-    fields_cache_key: &Bound<'py, PyString>,
-    state_attr: &Bound<'py, PyString>,
-) -> PyResult<()> {
-    let pkv = row_item(rp, is_tuple, node.cols[node.pk_pos as usize]);
-    let mut obj_opt: Option<Bound<PyAny>> = None;
-    if pkv != ffi::Py_None() {
-        obj_opt = Some(build_obj(
-            py,
-            node,
-            rp,
-            is_tuple,
-            ops,
-            helpers,
-            empty,
-            state_key,
-            fields_cache_key,
-            state_attr,
-        )?);
-    }
-    let none = py.None().into_bound(py);
-    let child: &Bound<PyAny> = obj_opt.as_ref().unwrap_or(&none);
-    apply_setter(&node.local, from_obj, child, fields_cache_key, state_attr)?;
-    if let Some(ref o) = obj_opt {
-        apply_setter(&node.remote, o, from_obj, fields_cache_key, state_attr)?;
-    }
-    Ok(())
-}
-
-fn apply_setter<'py>(
-    s: &Setter<'py>,
-    target: &Bound<'py, PyAny>,
-    value: &Bound<'py, PyAny>,
-    fields_cache_key: &Bound<'py, PyString>,
-    state_attr: &Bound<'py, PyString>,
-) -> PyResult<()> {
-    match s {
-        Setter::None_ => Ok(()),
-        Setter::Cache(name) => {
-            let state = target.getattr(state_attr)?;
-            let fc = state.getattr(fields_cache_key)?;
-            fc.cast::<PyDict>()?.set_item(name, value)
-        }
-        Setter::Call(f) => {
-            f.call1((target, value))?;
-            Ok(())
-        }
-        Setter::RemoteCache(name) => {
-            if !value.is_truthy()? {
-                return Ok(());
-            }
-            let state = value.getattr(state_attr)?;
-            let fc = state.getattr(fields_cache_key)?;
-            fc.cast::<PyDict>()?.set_item(name, target)
-        }
-        Setter::SetAttr(name) => value.setattr(name, target),
-    }
-}
-
-#[pyfunction]
-fn hydrate_tree<'py>(
-    py: Python<'py>,
-    root_spec: &Bound<'py, PyTuple>,
-    rows: &Bound<'py, PyList>,
-    ops: Vec<i64>,
-    helpers: &Bound<'py, PyList>,
-) -> PyResult<Bound<'py, PyList>> {
-    let root = parse_node(root_spec, ops.len(), true)?;
-    let state_key = PyString::intern(py, "_state");
-    let fields_cache_key = PyString::intern(py, "fields_cache");
-    let state_attr = PyString::intern(py, "_state");
-    let empty = PyTuple::empty(py);
-    let nrows = rows.len();
-    let mut objs: Vec<Bound<'py, PyAny>> = Vec::with_capacity(nrows);
-
-    for row in rows.iter() {
-        unsafe {
-            let rp = row.as_ptr();
-            let is_tuple = ffi::PyTuple_Check(rp) != 0;
-            let is_list = !is_tuple && ffi::PyList_Check(rp) != 0;
-            if !is_tuple && !is_list {
-                return Err(PyTypeError::new_err("rows must be tuples or lists"));
-            }
-            let width = if is_tuple {
-                ffi::PyTuple_GET_SIZE(rp)
-            } else {
-                ffi::PyList_GET_SIZE(rp)
-            } as usize;
-            if width < ops.len() {
-                return Err(PyValueError::new_err(format!(
-                    "row has {width} values, expected at least {}",
-                    ops.len()
-                )));
-            }
-            objs.push(build_obj(
-                py,
-                &root,
-                rp,
-                is_tuple,
-                &ops,
-                helpers,
-                &empty,
-                &state_key,
-                &fields_cache_key,
-                &state_attr,
-            )?);
-        }
-    }
-    PyList::new(py, objs)
-}
-
-// ---------------------------------------------------------------------------
-// convert_rows: values()/values_list() emission from RAW rows.
-// kind: 0 = dict per row (keys[i] -> converted value), 1 = tuple per row,
-//       2 = scalar per row (first column only, values_list(flat=True)).
-// ---------------------------------------------------------------------------
-
-#[pyfunction]
-fn convert_rows<'py>(
-    py: Python<'py>,
-    kind: u8,
-    keys: &Bound<'py, PyList>,
-    rows: &Bound<'py, PyList>,
-    ops: Vec<i64>,
-    helpers: &Bound<'py, PyList>,
-) -> PyResult<Bound<'py, PyList>> {
-    let ncols = match kind {
-        0 => keys.len(),
-        1 => ops.len(),
-        2 => 1,
-        _ => return Err(PyValueError::new_err(format!("unknown kind {kind}"))),
-    };
-    if ops.len() < ncols {
-        return Err(PyValueError::new_err(format!(
-            "ops has {} entries, need at least {ncols}",
-            ops.len()
-        )));
-    }
-    let mut interned: Vec<Bound<'py, PyString>> = Vec::with_capacity(ncols);
-    if kind == 0 {
-        for k in keys.iter().take(ncols) {
-            let s = k
-                .cast_into::<PyString>()
-                .map_err(|_| PyTypeError::new_err("keys must be str"))?;
-            interned.push(PyString::intern(py, s.to_str()?));
-        }
-    }
-    let mut out: Vec<Bound<'py, PyAny>> = Vec::with_capacity(rows.len());
-    for row in rows.iter() {
-        unsafe {
-            let rp = row.as_ptr();
-            let is_tuple = ffi::PyTuple_Check(rp) != 0;
-            let is_list = !is_tuple && ffi::PyList_Check(rp) != 0;
-            if !is_tuple && !is_list {
-                return Err(PyTypeError::new_err("rows must be tuples or lists"));
-            }
-            let width = if is_tuple {
-                ffi::PyTuple_GET_SIZE(rp)
-            } else {
-                ffi::PyList_GET_SIZE(rp)
-            } as usize;
-            if width < ops.len() {
-                return Err(PyValueError::new_err(format!(
-                    "row has {width} values, expected at least {}",
-                    ops.len()
-                )));
-            }
-            let obj: Bound<PyAny> = match kind {
-                0 => {
-                    let d = PyDict::new(py);
-                    for i in 0..ncols {
-                        let v = row_item(rp, is_tuple, i);
-                        let val = convert_cell(py, ops[i], v, helpers)?;
-                        d.set_item(interned[i].clone(), val)?;
-                    }
-                    d.into_any()
-                }
-                1 => {
-                    // Like results_iter(tuple_expected=True): converters apply to
-                    // the first ops.len() columns, any trailing ones pass through.
-                    let mut vals: Vec<Bound<PyAny>> = Vec::with_capacity(width);
-                    for i in 0..width {
-                        let v = row_item(rp, is_tuple, i);
-                        let val = match ops.get(i) {
-                            Some(&op) if i < ncols => convert_cell(py, op, v, helpers)?,
-                            _ => Bound::from_borrowed_ptr(py, v),
-                        };
-                        vals.push(val);
-                    }
-                    PyTuple::new(py, vals)?.into_any()
-                }
-                2 => {
-                    let v = row_item(rp, is_tuple, 0);
-                    convert_cell(py, ops[0], v, helpers)?
-                }
-                _ => return Err(PyValueError::new_err(format!("unknown kind {kind}"))),
-            };
-            out.push(obj);
-        }
-    }
-    PyList::new(py, out)
-}
-
-// ---------------------------------------------------------------------------
-// serialize_tree: emit nested dicts straight from rows - the serialize side of
-// the same spec idea as hydrate_tree, but no model objects are ever built.
-//
-//   node = (out_keys, cols, pk_pos, children)
-//   children = tuple of (child_key, node)
-//
-// pk_pos indexes cols for the related-object NULL existence check (-1 = always
-// emit, used for the root). Same ops/helpers conversion plan as hydrate_tree.
-// ---------------------------------------------------------------------------
 
 struct SerNode<'py> {
     keys: Vec<Bound<'py, PyString>>,
     cols: Vec<usize>,
-    pk_pos: isize,
-    children: Vec<(Bound<'py, PyString>, SerNode<'py>)>,
+    /// (dict key, pk column for the NULL check, node)
+    children: Vec<(Bound<'py, PyString>, usize, SerNode<'py>)>,
 }
 
-fn parse_ser_node<'py>(
-    spec: &Bound<'py, PyTuple>,
-    ncols: usize,
-    is_root: bool,
-) -> PyResult<SerNode<'py>> {
-    let py = spec.py();
-    let keys_l = spec.get_item(0)?.cast_into::<PyList>()?;
-    let cols: Vec<usize> = spec.get_item(1)?.extract()?;
-    if cols.len() != keys_l.len() {
-        return Err(PyValueError::new_err("keys/cols length mismatch"));
+impl<'py> SerNode<'py> {
+    /// Validates every column index against `ncols`; pk_pos is checked by the parent.
+    fn parse(raw: RawSerNode<'py>, ncols: usize) -> PyResult<Self> {
+        if raw.cols.len() != raw.keys.len() {
+            return Err(PyValueError::new_err("keys/cols length mismatch"));
+        }
+        check_cols(&raw.cols, ncols)?;
+        Ok(SerNode {
+            keys: intern_all(&raw.keys)?,
+            children: raw
+                .children
+                .into_iter()
+                .map(|(name, c)| {
+                    let pk_col = pk_col(&c.cols, c.pk_pos)?;
+                    Ok((intern(&name)?, pk_col, SerNode::parse(c, ncols)?))
+                })
+                .collect::<PyResult<_>>()?,
+            cols: raw.cols,
+        })
     }
-    let mut keys = Vec::with_capacity(keys_l.len());
-    for k in keys_l.iter() {
-        let s = k
-            .cast_into::<PyString>()
-            .map_err(|_| PyTypeError::new_err("keys must be str"))?;
-        keys.push(PyString::intern(py, s.to_str()?));
-    }
-    let children_t = spec.get_item(3)?.cast_into::<PyTuple>()?;
-    let mut children = Vec::with_capacity(children_t.len());
-    for c in children_t.iter() {
-        let pair = c.cast::<PyTuple>()?;
-        let name = pair.get_item(0)?.cast_into::<PyString>()?;
-        children.push((
-            PyString::intern(py, name.to_str()?),
-            parse_ser_node(pair.get_item(1)?.cast::<PyTuple>()?, ncols, false)?,
-        ));
-    }
-    let pk_pos: isize = spec.get_item(2)?.extract()?;
-    check_cols(&cols, pk_pos, ncols, is_root)?;
-    Ok(SerNode {
-        keys,
-        cols,
-        pk_pos,
-        children,
-    })
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn emit_dict<'py>(
+// ---------------------------------------------------------------------------
+// Builders. Ctx holds the per-call constants every row needs.
+// ---------------------------------------------------------------------------
+
+struct Ctx<'py> {
     py: Python<'py>,
-    node: &SerNode<'py>,
-    rp: *mut ffi::PyObject,
-    is_tuple: bool,
-    ops: &[i64],
-    helpers: &Bound<'py, PyList>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    for (i, k) in node.keys.iter().enumerate() {
-        let v = row_item(rp, is_tuple, node.cols[i]);
-        d.set_item(k, convert_cell(py, ops[node.cols[i]], v, helpers)?)?;
+    ops: Vec<Op<'py>>,
+    empty: Bound<'py, PyTuple>,
+    state_key: Bound<'py, PyString>,
+    fields_cache_key: Bound<'py, PyString>,
+}
+
+impl<'py> Ctx<'py> {
+    fn new(py: Python<'py>, ops: &[i64], helpers: &Bound<'py, PyList>) -> PyResult<Self> {
+        Ok(Ctx {
+            py,
+            ops: ops
+                .iter()
+                .map(|&op| Op::parse(op, helpers))
+                .collect::<PyResult<_>>()?,
+            empty: PyTuple::empty(py),
+            state_key: PyString::intern(py, "_state"),
+            fields_cache_key: PyString::intern(py, "fields_cache"),
+        })
     }
-    for (name, child) in &node.children {
-        let pkv = row_item(rp, is_tuple, child.cols[child.pk_pos as usize]);
-        let val: Bound<PyAny> = if pkv == ffi::Py_None() {
-            py.None().into_bound(py)
+
+    /// `d[k] = convert(row[col])`, skipping the extra reference for pass-through columns.
+    #[inline]
+    fn set_converted(
+        &self,
+        d: &Bound<'py, PyDict>,
+        k: &Bound<'py, PyString>,
+        row: &Bound<'py, PyTuple>,
+        col: usize,
+    ) -> PyResult<()> {
+        let v = cell(row, col);
+        match &self.ops[col] {
+            Op::Pass => dict_set(d, k, &v),
+            op => dict_set(d, k, &op.apply(v)?),
+        }
+    }
+
+    fn build_obj(
+        &self,
+        node: &ModelNode<'py>,
+        row: &Bound<'py, PyTuple>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (obj, d) = new_instance(&node.model, &self.empty)?;
+        for (k, &col) in node.keys.iter().zip(&node.cols) {
+            self.set_converted(&d, k, row, col)?;
+        }
+        // Merge into the state's own dict (like from_db's
+        // new_state.__dict__.update(state)): GenericSetDict doesn't
+        // populate 3.13's inline values, so attribute reads miss them.
+        let (st, sd) = new_instance(&node.state_cls, &self.empty)?;
+        sd.update(node.state_proto.as_mapping())?;
+        dict_set(&d, &self.state_key, &st)?;
+
+        for (name, col) in &node.extras {
+            obj.setattr(name, self.ops[*col].apply(cell(row, *col))?)?;
+        }
+        for rel in &node.children {
+            self.populate(rel, row, &obj)?;
+        }
+        Ok(obj)
+    }
+
+    fn populate(
+        &self,
+        rel: &Related<'py>,
+        row: &Bound<'py, PyTuple>,
+        from_obj: &Bound<'py, PyAny>,
+    ) -> PyResult<()> {
+        let obj = if cell(row, rel.pk_col).is_none() {
+            None
         } else {
-            emit_dict(py, child, rp, is_tuple, ops, helpers)?.into_any()
+            Some(self.build_obj(&rel.node, row)?)
         };
-        d.set_item(name, val)?;
+        let none = self.py.None().into_bound(self.py);
+        self.apply_setter(&rel.local, from_obj, obj.as_ref().unwrap_or(&none))?;
+        if let Some(o) = &obj {
+            self.apply_setter(&rel.remote, o, from_obj)?;
+        }
+        Ok(())
     }
-    Ok(d)
+
+    fn apply_setter(
+        &self,
+        s: &Setter<'py>,
+        target: &Bound<'py, PyAny>,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<()> {
+        let cache_of = |o: &Bound<'py, PyAny>| -> PyResult<Bound<'py, PyDict>> {
+            Ok(o.getattr(&self.state_key)?
+                .getattr(&self.fields_cache_key)?
+                .cast_into::<PyDict>()?)
+        };
+        match s {
+            Setter::Noop => Ok(()),
+            Setter::Cache(name) => cache_of(target)?.set_item(name, value),
+            Setter::Call(f) => f.call1((target, value)).map(drop),
+            Setter::RemoteCache(_) if !value.is_truthy()? => Ok(()),
+            Setter::RemoteCache(name) => cache_of(value)?.set_item(name, target),
+            Setter::SetAttr(name) => value.setattr(name, target),
+        }
+    }
+
+    fn emit_dict(
+        &self,
+        node: &SerNode<'py>,
+        row: &Bound<'py, PyTuple>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(self.py);
+        for (k, &col) in node.keys.iter().zip(&node.cols) {
+            self.set_converted(&d, k, row, col)?;
+        }
+        for (name, pk_col, child) in &node.children {
+            if cell(row, *pk_col).is_none() {
+                dict_set(&d, name, &self.py.None().into_bound(self.py))?;
+            } else {
+                dict_set(&d, name, &self.emit_dict(child, row)?)?;
+            }
+        }
+        Ok(d)
+    }
 }
 
+// ---------------------------------------------------------------------------
+// Entry points.
+// ---------------------------------------------------------------------------
+
+/// Hydrate already-converted rows; every row must have exactly len(attnames) values.
 #[pyfunction]
-fn serialize_tree<'py>(
+fn hydrate<'py>(
     py: Python<'py>,
-    root_spec: &Bound<'py, PyTuple>,
+    model: Bound<'py, PyType>,
+    attnames: Vec<Bound<'py, PyString>>,
+    rows: &Bound<'py, PyList>,
+    state_cls: Bound<'py, PyType>,
+    state_proto: Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyList>> {
+    let ncols = attnames.len();
+    let ctx = Ctx::new(py, &vec![0; ncols], &PyList::empty(py))?;
+    let node = ModelNode {
+        model,
+        keys: intern_all(&attnames)?,
+        cols: (0..ncols).collect(),
+        state_cls,
+        state_proto,
+        extras: Vec::new(),
+        children: Vec::new(),
+    };
+    let objs = rows
+        .iter()
+        .map(|row| {
+            let row = row_tuple(row, ncols)?;
+            if row.len() != ncols {
+                return Err(PyValueError::new_err(format!(
+                    "row has {} values, expected {ncols}",
+                    row.len()
+                )));
+            }
+            ctx.build_obj(&node, &row)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    PyList::new(py, objs)
+}
+
+/// Hydrate RAW driver rows for a select_related() column layout, applying the op plan.
+#[pyfunction]
+fn hydrate_tree<'py>(
+    py: Python<'py>,
+    root_spec: RawModelNode<'py>,
     rows: &Bound<'py, PyList>,
     ops: Vec<i64>,
     helpers: &Bound<'py, PyList>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let root = parse_ser_node(root_spec, ops.len(), true)?;
-    let mut out: Vec<Bound<'py, PyAny>> = Vec::with_capacity(rows.len());
-    for row in rows.iter() {
-        unsafe {
-            let rp = row.as_ptr();
-            let is_tuple = ffi::PyTuple_Check(rp) != 0;
-            let is_list = !is_tuple && ffi::PyList_Check(rp) != 0;
-            if !is_tuple && !is_list {
-                return Err(PyTypeError::new_err("rows must be tuples or lists"));
-            }
-            let width = if is_tuple {
-                ffi::PyTuple_GET_SIZE(rp)
-            } else {
-                ffi::PyList_GET_SIZE(rp)
-            } as usize;
-            if width < ops.len() {
-                return Err(PyValueError::new_err(format!(
-                    "row has {width} values, expected at least {}",
-                    ops.len()
-                )));
-            }
-            out.push(emit_dict(py, &root, rp, is_tuple, &ops, helpers)?.into_any());
+    let ctx = Ctx::new(py, &ops, helpers)?;
+    let root = ModelNode::parse(root_spec, ops.len())?;
+    let objs = rows
+        .iter()
+        .map(|row| ctx.build_obj(&root, &row_tuple(row, ops.len())?))
+        .collect::<PyResult<Vec<_>>>()?;
+    PyList::new(py, objs)
+}
+
+/// values() / values_list() / values_list(flat=True) output shape.
+enum RowKind {
+    Dict,
+    Tuple,
+    Scalar,
+}
+
+impl TryFrom<u8> for RowKind {
+    type Error = PyErr;
+    fn try_from(kind: u8) -> PyResult<Self> {
+        match kind {
+            0 => Ok(RowKind::Dict),
+            1 => Ok(RowKind::Tuple),
+            2 => Ok(RowKind::Scalar),
+            _ => Err(PyValueError::new_err(format!("unknown kind {kind}"))),
         }
     }
+}
+
+/// values()/values_list() emission from RAW rows: kind 0 = dict per row (keys[i] -> converted
+/// value), 1 = tuple per row, 2 = scalar per row (first column only).
+#[pyfunction]
+fn convert_rows<'py>(
+    py: Python<'py>,
+    kind: u8,
+    keys: Vec<Bound<'py, PyString>>,
+    rows: &Bound<'py, PyList>,
+    ops: Vec<i64>,
+    helpers: &Bound<'py, PyList>,
+) -> PyResult<Bound<'py, PyList>> {
+    let kind = RowKind::try_from(kind)?;
+    let needed = match kind {
+        RowKind::Dict => keys.len(),
+        RowKind::Tuple => ops.len(),
+        RowKind::Scalar => 1,
+    };
+    if ops.len() < needed {
+        return Err(PyValueError::new_err(format!(
+            "ops has {} entries, need at least {needed}",
+            ops.len()
+        )));
+    }
+    let ctx = Ctx::new(py, &ops, helpers)?;
+    let keys = match kind {
+        RowKind::Dict => intern_all(&keys)?,
+        _ => Vec::new(),
+    };
+    let out = rows
+        .iter()
+        .map(|row| -> PyResult<Bound<'py, PyAny>> {
+            let row = row_tuple(row, ops.len())?;
+            Ok(match kind {
+                RowKind::Dict => {
+                    let d = PyDict::new(py);
+                    for (col, k) in keys.iter().enumerate() {
+                        ctx.set_converted(&d, k, &row, col)?;
+                    }
+                    d.into_any()
+                }
+                // Like results_iter(tuple_expected=True): converters apply to
+                // the first ops.len() columns, any trailing ones pass through.
+                RowKind::Tuple => {
+                    let vals = (0..row.len())
+                        .map(|i| match ctx.ops.get(i) {
+                            Some(op) => op.apply(cell(&row, i)),
+                            None => Ok(cell(&row, i).to_owned()),
+                        })
+                        .collect::<PyResult<Vec<_>>>()?;
+                    PyTuple::new(py, vals)?.into_any()
+                }
+                RowKind::Scalar => ctx.ops[0].apply(cell(&row, 0))?,
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    PyList::new(py, out)
+}
+
+/// Emit nested dicts straight from RAW rows - the serialize side of hydrate_tree's spec idea,
+/// but no model objects are ever built.
+#[pyfunction]
+fn serialize_tree<'py>(
+    py: Python<'py>,
+    root_spec: RawSerNode<'py>,
+    rows: &Bound<'py, PyList>,
+    ops: Vec<i64>,
+    helpers: &Bound<'py, PyList>,
+) -> PyResult<Bound<'py, PyList>> {
+    let ctx = Ctx::new(py, &ops, helpers)?;
+    let root = SerNode::parse(root_spec, ops.len())?;
+    let out = rows
+        .iter()
+        .map(|row| ctx.emit_dict(&root, &row_tuple(row, ops.len())?))
+        .collect::<PyResult<Vec<_>>>()?;
     PyList::new(py, out)
 }
 

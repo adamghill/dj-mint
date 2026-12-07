@@ -511,6 +511,7 @@ def _related_spec(ki, select, db, fetch_mode):
         _setter_spec(ki["remote_setter"]),
         ModelState,
         _state_proto(db, fetch_mode),
+        [],
     )
 
 
