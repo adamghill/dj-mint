@@ -28,11 +28,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install package + Django
         run: |
-          pip install maturin
+          pip install maturin pytest
           pip install "${{ matrix.django }}"
           pip install -e .
       - name: Run tests (sqlite)
-        run: python tests/test_dj_mint.py
+        run: pytest tests/unit
 
   test-postgres:
     runs-on: ubuntu-latest
@@ -67,11 +67,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install package + Django
         run: |
-          pip install maturin "psycopg[binary]"
+          pip install maturin pytest "psycopg[binary]"
           pip install "${{ matrix.django }}"
           pip install -e .
       - name: Run tests (postgres)
-        run: python tests/test_dj_mint.py
+        run: pytest tests/unit
 
   bench:
     runs-on: ubuntu-latest

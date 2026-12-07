@@ -1,0 +1,113 @@
+"""Queryset-level hydration: every fast-path result must equal stock Django's."""
+
+import pytest
+from django.db.models import Count, F, FilteredRelation, Q
+
+import dj_mint
+from helpers import assert_same_as_stock, stock, tree
+from testapp.models import Attachment, Author, Book, CustomInit, Profile
+
+
+def test_plain():
+    assert_same_as_stock(lambda: Book.objects.all())
+
+
+def test_forward_select_related():
+    assert_same_as_stock(lambda: Book.objects.select_related("author"), tree)
+
+
+def test_reverse_one_to_one():
+    got = assert_same_as_stock(lambda: Author.objects.select_related("profile"), tree)
+    assert len(got) == 2
+    alice = Author.objects.select_related("profile").get(name="alice")
+    assert alice.profile._state.fields_cache["author"] is alice
+    bob = Author.objects.select_related("profile").get(name="bob")
+    with pytest.raises(Profile.DoesNotExist):
+        _ = bob.profile
+
+
+def test_nested():
+    assert_same_as_stock(lambda: Book.objects.select_related("author__profile"), tree)
+
+
+def test_filtered_relation():
+    def make():
+        return (
+            Author.objects.annotate(t1=FilteredRelation("books", condition=Q(books__title="t1")))
+            .select_related("t1")
+            .order_by("pk")
+        )
+
+    with stock():
+        expected = [(tree(a), tree(getattr(a, "t1", None))) for a in make()]
+    got = [(tree(a), tree(getattr(a, "t1", None))) for a in make()]
+    assert got == expected
+    assert make()[0].t1.title == "t1"
+
+
+def test_defer_and_only():
+    assert_same_as_stock(lambda: Book.objects.only("id", "title"))
+    assert_same_as_stock(lambda: Book.objects.defer("doc"))
+    b = Book.objects.only("id").first()
+    assert b.pages == 0  # lazy load still works
+
+
+def test_alias_takes_fast_path():
+    assert_same_as_stock(lambda: Book.objects.alias(p2=F("pages") * 2).filter(p2__gt=10))
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: Author.objects.annotate(n=Count("books")),
+        lambda: Author.objects.annotate(n=Count("books")).filter(n__gte=0).order_by("pk"),
+        lambda: Book.objects.annotate(pp=F("pages") * 2).order_by("pk"),
+        lambda: Book.objects.only("id").annotate(n=Count("id")),
+        lambda: Book.objects.select_related("author").annotate(n=Count("id")),
+    ],
+    ids=["count", "count_filtered", "expression", "only", "select_related"],
+)
+def test_annotations_take_fast_path(make):
+    assert_same_as_stock(make)
+    a = Author.objects.annotate(n=Count("books")).get(name="alice")
+    assert a.n == 150
+    assert "n" in a.__dict__
+
+
+def test_file_field_takes_fast_path():
+    assert dj_mint.ineligible_reason(Attachment.objects.all()) is None
+    assert_same_as_stock(lambda: Attachment.objects.all())
+    assert Attachment.objects.get().file.name == "x/a.txt"
+
+
+def test_custom_init_falls_back():
+    assert dj_mint.ineligible_reason(CustomInit.objects.all()) == "custom __init__"
+    assert all(o.custom for o in CustomInit.objects.all())
+
+
+def test_save_roundtrip():
+    b = Book.objects.get(title="t3")
+    b.title = "t3-changed"
+    b.save()
+    assert Book.objects.get(pk=b.pk).title == "t3-changed"
+    Book.objects.filter(pk=b.pk).update(title="t3")
+
+
+def test_iterator():
+    assert_same_as_stock(lambda: Book.objects.iterator(chunk_size=7))
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: list(Book.objects.values()),
+        lambda: list(Book.objects.values("title", "doc", "author__name")),
+        lambda: list(Book.objects.values_list("doc", "flag")),
+        lambda: list(Book.objects.values_list("doc", flat=True)),
+    ],
+    ids=["values", "values_fields", "values_list", "flat"],
+)
+def test_values(make):
+    with stock():
+        expected = make()
+    assert make() == expected

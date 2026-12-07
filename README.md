@@ -173,10 +173,13 @@ Project tests run a real test app on Django 5.2, 6.0, and 6.1. Every
 fast-path result is compared against stock Django:
 
 ```bash
-python tests/test_dj_mint.py                                  # in-memory SQLite
-DJ_MINT_TEST_DB=postgres:mydb python tests/test_dj_mint.py    # Postgres
-DJ_MINT_TEST_HOST=localhost                                   # if not /tmp socket
+pytest tests/unit                                  # in-memory SQLite
+DJ_MINT_TEST_DB=postgres:mydb pytest tests/unit    # Postgres
+DJ_MINT_TEST_HOST=localhost                        # if not /tmp socket
 ```
+
+`tests/unit` and `tests/bench` configure Django differently, so run them in
+separate `pytest` invocations.
 
 `nox` covers the supported matrix (needs `cargo` to build the wheel):
 
@@ -220,7 +223,9 @@ Layout:
 
 - `src/lib.rs` — `hydrate`, `hydrate_tree`, `convert_rows`, `serialize_tree` (PyO3, unsafe CPython API; spec column indexes are bounds-checked at parse time)
 - `python/dj_mint/__init__.py` — iterables, install, eligibility, conversion plan, spec building; `_djmint.pyi` is the stub for the native module
-- `tests/` — project tests + `testapp`
+- `tests/unit/` — pytest suite: queryset-level parity with stock Django (`test_install`, `test_hydrate`, `test_serialize`) and direct tests of the native module (`test_native_*`)
+- `tests/bench/` — pytest-benchmark suite
+- `tests/testapp/` — the models and shared Django settings both suites use
 - `django_orm_bench.py` — the benchmark (raw cursor → values → list →
 hydration-only → end-to-end → djox)
 

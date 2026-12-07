@@ -27,9 +27,9 @@ _DJANGOS = sorted({d for v in _MATRIX.values() for d in v})
 def tests(session, django):
     if django not in _MATRIX[session.python]:
         session.skip(f"django {django} doesn't support python {session.python}")
-    session.install("maturin", django, "psycopg[binary]")
+    session.install("maturin", django, "pytest", "psycopg[binary]")
     session.install("-e", ".")
-    session.run("python", "tests/test_dj_mint.py", *session.posargs)
+    session.run("pytest", "tests/unit", *session.posargs)
 
 
 @nox.session

@@ -17,11 +17,11 @@ build:
 
 # Run unit tests (in-memory SQLite)
 test *ARGS:
-    -uv run --all-extras python tests/test_dj_mint.py {{ ARGS }}
+    -uv run --all-extras pytest tests/unit {{ ARGS }}
 
 # Run unit tests on Postgres (host via DJ_MINT_TEST_HOST, default /tmp socket)
 test-postgres DB="benchdb":
-    -DJ_MINT_TEST_DB=postgres:{{ DB }} uv run --all-extras python tests/test_dj_mint.py
+    -DJ_MINT_TEST_DB=postgres:{{ DB }} uv run --all-extras pytest tests/unit
 
 # Run the full python x django matrix
 test-matrix:

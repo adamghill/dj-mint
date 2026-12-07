@@ -1,0 +1,154 @@
+"""Native convert_rows() and the per-column op plan it shares with the tree builders.
+
+ops: 0 = pass through, 2 = int -> bool, >=3 = helpers[op - 3](value),
+<0 = native JSON with helpers[-op - 1] as the fallback.
+"""
+
+import pytest
+from django.db import connection
+from django.db.models import JSONField
+
+from dj_mint._djmint import convert_rows
+
+
+class Boom(Exception):
+    pass
+
+
+def boom(*_):
+    raise Boom
+
+
+def fail(v):
+    raise AssertionError(f"helper should not have been called (got {v!r})")
+
+
+def convert1(ops, helpers, *values):
+    """Run each value through a one-column scalar plan."""
+    return convert_rows(2, [], [(v,) for v in values], ops, helpers)
+
+
+JSON_CASES = [
+    '{"b": 1, "aa": 2, "a": 3}',
+    '{"x": 1, "x": 2, "y": 3}',
+    "123456789012345678901234567890",
+    "-0",
+    "-0.0",
+    "0.1",
+    "2.2250738585072011e-308",
+    "9007199254740993.0",
+    "1e400",
+    "NaN",
+    "Infinity",
+    "-Infinity",
+    "not json",
+    "",
+    '"\\ud800"',
+    '"\\u00e9"',
+    "[" * 200 + "]" * 200,
+    '{"nested": {"k": [1, {"z": true, "a": false}]}}',
+]
+
+
+@pytest.mark.parametrize("raw", JSON_CASES, ids=[c[:30] for c in JSON_CASES])
+def test_json_matches_jsonfield_from_db_value(raw):
+    conv = JSONField().from_db_value
+    expected = conv(raw, None, connection)
+    (got,) = convert1([-1], [lambda v: conv(v, None, connection)], raw)
+    assert repr(got) == repr(expected)
+    if isinstance(expected, dict):
+        assert list(got) == list(expected)  # key order
+
+
+BOOL_VALUES = [True, False, 1, 0, 1.0, 0.0, 2, -1, 2**70, -(2**70), 0.5, "1", b"0", None]
+
+
+@pytest.mark.parametrize("v", BOOL_VALUES, ids=repr)
+def test_bool_op_matches_convert_booleanfield_value(v):
+    expected = bool(v) if v in (0, 1) else v
+    (got,) = convert1([2], [], v)
+    # bools are singletons; everything else must be the same object
+    assert got is (expected if isinstance(expected, bool) else v)
+
+
+def test_call_op():
+    assert convert_rows(1, [], [(1, "a")], [3, 4], [lambda v: v + 1, str.upper]) == [(2, "A")]
+
+
+def test_helper_exception_propagates():
+    with pytest.raises(Boom):
+        convert_rows(1, [], [(1,)], [3], [boom])
+
+
+def test_json_op_native_paths_skip_fallback():
+    assert convert1([-1], [fail], b'{"a": [1, 2.5]}', '"x"', None) == [{"a": [1, 2.5]}, "x", None]
+
+
+def test_json_op_fallback():
+    seen = []
+    fallback = [lambda v: seen.append(v) or "fallback"]
+    transformed = {"already": "decoded"}  # e.g. a KeyTransform value
+    assert convert1([-1], fallback, transformed, "not json", "NaN", 5) == ["fallback"] * 4
+    assert seen == [transformed, "not json", "NaN", 5]
+    with pytest.raises(Boom):
+        convert1([-1], [boom], "{")
+
+
+@pytest.mark.parametrize(
+    "kind, keys, ops, expected",
+    [
+        (0, ["a", "b"], [0, 3], [{"a": 1, "b": 20}]),
+        (1, [], [0, 3], [(1, 20)]),
+        (2, [], [3, 0], [10]),
+    ],
+    ids=["dict", "tuple", "scalar"],
+)
+def test_kinds_with_list_rows(kind, keys, ops, expected):
+    assert convert_rows(kind, keys, [[1, 2]], ops, [lambda v: v * 10]) == expected
+
+
+def test_tuple_kind_passes_trailing_columns_through():
+    assert convert_rows(1, [], [(1, 2, 3)], [3], [lambda v: -v]) == [(-1, 2, 3)]
+
+
+def test_helper_mutating_list_row():
+    row = [1, 2, 3]
+
+    def clear(v):
+        row.clear()
+        return v
+
+    assert convert_rows(1, [], [row], [3, 0, 0], [clear]) == [(1, 2, 3)]
+    assert row == []
+
+
+@pytest.mark.parametrize(
+    "ops, helpers",
+    [([3], []), ([4], [fail]), ([-2], [fail]), ([1], []), ([0, 2, 99], [])],
+    ids=["call_no_helpers", "call_past_end", "json_past_end", "unknown_op_1", "unknown_op_99"],
+)
+def test_plan_validated_before_rows(ops, helpers):
+    # rows=[] proves these fail at parse time, not when a cell is converted
+    with pytest.raises(ValueError):
+        convert_rows(1, [], [], ops, helpers)
+
+
+def test_unknown_kind_raises():
+    with pytest.raises(ValueError):
+        convert_rows(9, [], [], [0], [])
+
+
+@pytest.mark.parametrize(
+    "kind, keys, rows, ops, exc",
+    [
+        (1, [], [(1,)], [0, 0], ValueError),
+        (1, [], [(1,)], [0, 0, 0], ValueError),
+        (0, ["a", "b"], [(1, 2)], [0], ValueError),
+        (1, [], [5], [0], TypeError),
+        (0, [1], [(1,)], [0], TypeError),
+    ],
+    ids=["row_short", "row_much_shorter", "more_keys_than_ops", "row_not_sequence", "key_not_str"],
+)
+def test_row_and_key_validation(kind, keys, rows, ops, exc):
+    with pytest.raises(exc):
+        convert_rows(kind, keys, rows, ops, [])

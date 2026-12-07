@@ -29,10 +29,12 @@ module-name = "dj_mint._djmint"
 features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
+# tests/bench configures Django differently; run it separately: pytest tests/bench
+testpaths = ["tests/unit"]
 pythonpath = ["tests"]
 
 [tool.ruff]
-src = ["python", "tests"]
+src = ["python", "tests", "tests/unit"]
 line-length = 100
 
 [tool.ruff.lint]
