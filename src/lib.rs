@@ -89,12 +89,14 @@ fn hydrate<'py>(
                 return Err(last_err(py));
             }
             let st_b = Bound::from_owned_ptr(py, st);
-            let sd = ffi::PyDict_Copy(state_proto.as_ptr());
+            let sd = ffi::PyObject_GenericGetDict(st, ptr::null_mut());
             if sd.is_null() {
                 return Err(last_err(py));
             }
-            let sd_b = Bound::from_owned_ptr(py, sd);
-            if ffi::PyObject_GenericSetDict(st_b.as_ptr(), sd_b.as_ptr(), ptr::null_mut()) != 0 {
+            // Merge into the object's own dict (like from_db's
+            // new_state.__dict__.update(state)): GenericSetDict doesn't
+            // populate 3.13's inline values, so attribute reads miss them.
+            if ffi::PyDict_Merge(sd, state_proto.as_ptr(), 1) != 0 {
                 return Err(last_err(py));
             }
             if ffi::PyDict_SetItem(d_b.as_ptr(), state_key.as_ptr(), st_b.as_ptr()) != 0 {
@@ -348,12 +350,14 @@ fn convert_hydrate<'py>(
                 return Err(last_err(py));
             }
             let st_b = Bound::from_owned_ptr(py, st);
-            let sd = ffi::PyDict_Copy(state_proto.as_ptr());
+            let sd = ffi::PyObject_GenericGetDict(st, ptr::null_mut());
             if sd.is_null() {
                 return Err(last_err(py));
             }
-            let sd_b = Bound::from_owned_ptr(py, sd);
-            if ffi::PyObject_GenericSetDict(st_b.as_ptr(), sd_b.as_ptr(), ptr::null_mut()) != 0 {
+            // Merge into the object's own dict (like from_db's
+            // new_state.__dict__.update(state)): GenericSetDict doesn't
+            // populate 3.13's inline values, so attribute reads miss them.
+            if ffi::PyDict_Merge(sd, state_proto.as_ptr(), 1) != 0 {
                 return Err(last_err(py));
             }
             if ffi::PyDict_SetItem(d_b.as_ptr(), state_key.as_ptr(), st_b.as_ptr()) != 0 {
@@ -545,12 +549,13 @@ unsafe fn build_obj<'py>(
         return Err(last_err(py));
     }
     let st_b = Bound::from_owned_ptr(py, st);
-    let sd = ffi::PyDict_Copy(node.state_proto.as_ptr());
+    let sd = ffi::PyObject_GenericGetDict(st, ptr::null_mut());
     if sd.is_null() {
         return Err(last_err(py));
     }
-    let sd_b = Bound::from_owned_ptr(py, sd);
-    if ffi::PyObject_GenericSetDict(st_b.as_ptr(), sd_b.as_ptr(), ptr::null_mut()) != 0 {
+    // Merge into the object's own dict (GenericSetDict doesn't populate
+    // 3.13's inline values).
+    if ffi::PyDict_Merge(sd, node.state_proto.as_ptr(), 1) != 0 {
         return Err(last_err(py));
     }
     if ffi::PyDict_SetItem(d_b.as_ptr(), state_key.as_ptr(), st_b.as_ptr()) != 0 {

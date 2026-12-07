@@ -32,6 +32,8 @@ if not settings.configured:
             "USER": "postgres",
             "HOST": os.environ.get("DJ_MINT_TEST_HOST", "/tmp"),
         }
+        if pw := os.environ.get("DJ_MINT_TEST_PASSWORD"):
+            DATABASE["PASSWORD"] = pw
     else:
         DATABASE = {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
     settings.configure(

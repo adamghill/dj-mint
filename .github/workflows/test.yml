@@ -58,6 +58,7 @@ jobs:
     env:
       DJ_MINT_TEST_DB: postgres:postgres
       DJ_MINT_TEST_HOST: localhost
+      DJ_MINT_TEST_PASSWORD: postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
