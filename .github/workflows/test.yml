@@ -106,6 +106,10 @@ jobs:
         run: |
           uvx ruff check python tests
           uvx ruff format --check python tests
+      - name: Set up typecheck env
+        run: |
+          uv venv
+          uv pip install -e . "django>=6.0"
       - name: Typecheck
         run: uvx ty check python
       - name: Lint Rust
