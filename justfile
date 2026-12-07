@@ -35,9 +35,13 @@ bench *ARGS:
 bench-compare:
     -uv run --all-extras pytest tests/bench --benchmark-only --benchmark-compare
 
-# Run the stock-vs-mint-vs-djox comparison table
+# Run the stock-vs-mint comparison table
 bench-table *ARGS:
     -uv run --all-extras python django_orm_bench.py {{ ARGS }}
+
+# Same, with djox as a third column
+bench-djox *ARGS:
+    -uv run --all-extras --with djox python django_orm_bench.py --djox {{ ARGS }}
 
 # Lint Python
 lint:
