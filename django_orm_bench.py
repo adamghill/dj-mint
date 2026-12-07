@@ -483,11 +483,33 @@ def print_table(workload, res, verbose, verified):
             if v in res:
                 print(_row(LABELS[v] if v in LABELS else v, res[v], base))
         return
-    main = [v for v in MAIN_VARIANTS if v in res]
     print(header)
-    print(f"  {'':<24}{'median ms':>10}{'min ms':>9}{'us/row':>9}  {'vs list(qs)':>10}")
-    for v in main:
-        print(_row(LABELS[v], res[v], base))
+    has_djox = "djox_list" in res
+    head = f"  {'approach':<20}{'django ms':>12}{'dj-mint ms':>12}{'dj-mint':>10}"
+    if has_djox:
+        head += f"{'djox ms':>12}{'djox':>10}"
+    print(head)
+    # (row label, django variant, dj-mint variant, djox variant)
+    rows = [
+        ("list(qs)", "list_qs", "rust_fetch_loop", "djox_list"),
+        ("qs.iterator()", "iterator", None, None),
+        ("values_list()", "values_list", "values_list_fast", None),
+        ("values()", "values", "values_fast", None),
+    ]
+    for label, dj, mint, djox in rows:
+        if dj not in res:
+            continue
+        line = f"  {label:<20}{res[dj]['median_ms']:>12.2f}"
+        if mint in res:
+            line += f"{res[mint]['median_ms']:>12.2f}{res[dj]['median_ms'] / res[mint]['median_ms']:>9.2f}x"
+        else:
+            line += f"{'-':>12}{'-':>10}"
+        if has_djox:
+            if djox in res:
+                line += f"{res[djox]['median_ms']:>12.2f}{res[dj]['median_ms'] / res[djox]['median_ms']:>9.2f}x"
+            else:
+                line += f"{'-':>12}{'-':>10}"
+        print(line)
 
 
 def print_attribution(res, verbose):
@@ -503,11 +525,8 @@ def print_attribution(res, verbose):
         f"  where list(qs) time goes: driver+SQL {db / total:.0%}, "
         f"column converters {conv / total:.0%}, row->model {hyd / total:.0%}"
     )
-    diag = [v for v in VARIANT_ORDER if v in res and v not in MAIN_VARIANTS]
-    if diag and not verbose:
-        print("  diagnostic ceilings (not shipped paths; --verbose for the full table):")
-        for v in diag:
-            print(_row(LABELS[v], res[v], res[BASELINE]))
+    if not verbose:
+        print("  (--verbose shows the per-layer ceiling loops)")
 
 
 # ------------------------------------------------------------------- compare
@@ -541,7 +560,7 @@ def compare(a_path, b_path, threshold):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--rows", type=int, default=10000)
+    p.add_argument("--rows", default="100,10000", help="comma-separated row counts to benchmark (default 100,10000)")
     p.add_argument("--repeats", type=int, default=15)
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--no-gc", action="store_true", help="disable the GC while timing (isolates pure CPU cost)")
@@ -560,6 +579,8 @@ def main():
     if args.compare:
         compare(*args.compare, args.threshold)
         return
+    row_counts = [int(x) for x in str(args.rows).split(",")]
+
     if args.model and not args.settings:
         p.error("--model requires --settings")
 
@@ -583,7 +604,7 @@ def main():
 
             for m in built:
                 use_djox(m)
-        seed(connection, *built, args.rows)
+        seed(connection, *built, max(row_counts))
         workloads = {
             "narrow": (Narrow, None),
             "wide": (Wide, None),
@@ -592,38 +613,39 @@ def main():
 
     results = {}
     try:
-        for name, (model, sr) in workloads.items():
-            variants, attnames, rows = make_variants(model, args.rows, "default", sr)
-            n = len(rows)
-            if n == 0:
-                print(f"{name}: no rows, skipping")
-                continue
-            if "fast_new_loop" in variants:
-                check_correctness(model, variants, attnames)
-            verified = bool(check_fast_variants(model, variants))
-            qc = check_query_count(variants, "default")
-            if qc != 1:
-                print(f"note: {name} list_qs ran {qc} queries (expected 1); results include that cost")
-
-            res = {}
-            for vname in VARIANT_ORDER:
-                if vname not in variants:
+        for n in row_counts:
+            for name, (model, sr) in workloads.items():
+                wname = f"{name} ({n} rows)" if len(row_counts) > 1 else name
+                variants, attnames, rows = make_variants(model, n, "default", sr)
+                if not len(rows):
+                    print(f"{wname}: no rows, skipping")
                     continue
-                key = f"{name}/{vname}"
-                if args.profile == key:
-                    pr = cProfile.Profile()
-                    pr.enable()
-                    for _ in range(max(args.repeats // 3, 3)):
-                        variants[vname]()
-                    pr.disable()
-                    s = io.StringIO()
-                    pstats.Stats(pr, stream=s).sort_stats("tottime").print_stats(18)
-                    print(s.getvalue())
-                times = time_it(variants[vname], args.repeats, args.warmup, args.no_gc)
-                res[vname] = summarize(times, n)
-                results[key] = res[vname]
-            print_table(name, res, args.verbose, verified)
-            print_attribution(res, args.verbose)
+                if "fast_new_loop" in variants:
+                    check_correctness(model, variants, attnames)
+                verified = bool(check_fast_variants(model, variants))
+                qc = check_query_count(variants, "default")
+                if qc != 1:
+                    print(f"note: {wname} list_qs ran {qc} queries (expected 1); results include that cost")
+
+                res = {}
+                for vname in VARIANT_ORDER:
+                    if vname not in variants:
+                        continue
+                    key = f"{wname}/{vname}"
+                    if args.profile == key:
+                        pr = cProfile.Profile()
+                        pr.enable()
+                        for _ in range(max(args.repeats // 3, 3)):
+                            variants[vname]()
+                        pr.disable()
+                        s = io.StringIO()
+                        pstats.Stats(pr, stream=s).sort_stats("tottime").print_stats(18)
+                        print(s.getvalue())
+                    times = time_it(variants[vname], args.repeats, args.warmup, args.no_gc)
+                    res[vname] = summarize(times, len(rows))
+                    results[key] = res[vname]
+                print_table(name, res, args.verbose, verified)
+                print_attribution(res, args.verbose)
     finally:
         if built:
             teardown(connection, *built)
@@ -642,7 +664,7 @@ def main():
             "python": platform.python_version(),
             "platform": platform.platform(),
             "vendor": connection.vendor,
-            "rows": args.rows,
+            "rows": row_counts,
             "repeats": args.repeats,
             "no_gc": args.no_gc,
             "label": args.label,
