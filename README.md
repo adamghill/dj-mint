@@ -218,7 +218,7 @@ cargo fmt --check && cargo clippy -- -D warnings
 
 Layout:
 
-- `src/lib.rs` — `hydrate`, `convert_hydrate`, `hydrate_tree`, `convert_rows`, `serialize_tree` (PyO3, unsafe CPython API; spec column indexes are bounds-checked at parse time)
+- `src/lib.rs` — `hydrate`, `hydrate_tree`, `convert_rows`, `serialize_tree` (PyO3, unsafe CPython API; spec column indexes are bounds-checked at parse time)
 - `python/dj_mint/__init__.py` — iterables, install, eligibility, conversion plan, spec building; `_djmint.pyi` is the stub for the native module
 - `tests/` — project tests + `testapp`
 - `django_orm_bench.py` — the benchmark (raw cursor → values → list →

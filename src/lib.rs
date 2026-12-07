@@ -109,7 +109,7 @@ fn hydrate<'py>(
 }
 
 // ---------------------------------------------------------------------------
-// convert_hydrate: hydrate from RAW driver rows, applying a per-column op plan.
+// Per-column op plan for RAW driver rows.
 // ops[i]: 0 = pass through, 1 = parse JSON in Rust, 2 = int->bool,
 //         >=3 = call helpers[op - 3](value) (real Django converter callables).
 // ---------------------------------------------------------------------------
@@ -269,104 +269,6 @@ fn convert_cell<'py>(
             }
         }
     }
-}
-
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn convert_hydrate<'py>(
-    py: Python<'py>,
-    model: &Bound<'py, PyType>,
-    attnames: &Bound<'py, PyList>,
-    rows: &Bound<'py, PyList>,
-    state_cls: &Bound<'py, PyType>,
-    state_proto: &Bound<'py, PyDict>,
-    ops: Vec<i64>,
-    helpers: &Bound<'py, PyList>,
-) -> PyResult<Bound<'py, PyList>> {
-    let ncols = attnames.len();
-    if ops.len() != ncols {
-        return Err(PyValueError::new_err(format!(
-            "ops has {} entries, expected {ncols}",
-            ops.len()
-        )));
-    }
-    let mut keys: Vec<Bound<'py, PyString>> = Vec::with_capacity(ncols);
-    for k in attnames.iter() {
-        let s = k
-            .cast_into::<PyString>()
-            .map_err(|_| PyTypeError::new_err("attnames must be str"))?;
-        keys.push(PyString::intern(py, s.to_str()?));
-    }
-    let state_key = PyString::intern(py, "_state");
-    let empty = PyTuple::empty(py);
-    let nrows = rows.len();
-    let mut objs: Vec<Bound<'py, PyAny>> = Vec::with_capacity(nrows);
-
-    for row in rows.iter() {
-        unsafe {
-            let rp = row.as_ptr();
-            let is_tuple = ffi::PyTuple_Check(rp) != 0;
-            let is_list = !is_tuple && ffi::PyList_Check(rp) != 0;
-            if !is_tuple && !is_list {
-                return Err(PyTypeError::new_err("rows must be tuples or lists"));
-            }
-            let width = if is_tuple {
-                ffi::PyTuple_GET_SIZE(rp)
-            } else {
-                ffi::PyList_GET_SIZE(rp)
-            } as usize;
-            if width != ncols {
-                return Err(PyValueError::new_err(format!(
-                    "row has {width} values, expected {ncols}"
-                )));
-            }
-
-            let obj = ffi::PyType_GenericNew(model.as_type_ptr(), empty.as_ptr(), ptr::null_mut());
-            if obj.is_null() {
-                return Err(last_err(py));
-            }
-            let obj_b = Bound::from_owned_ptr(py, obj);
-            let d = ffi::PyObject_GenericGetDict(obj, ptr::null_mut());
-            if d.is_null() {
-                return Err(last_err(py));
-            }
-            let d_b = Bound::from_owned_ptr(py, d);
-
-            for (i, k) in keys.iter().enumerate() {
-                let v = if is_tuple {
-                    ffi::PyTuple_GET_ITEM(rp, i as isize)
-                } else {
-                    ffi::PyList_GET_ITEM(rp, i as isize)
-                };
-                let val = convert_cell(py, ops[i], v, helpers)?;
-                if ffi::PyDict_SetItem(d_b.as_ptr(), k.as_ptr(), val.as_ptr()) != 0 {
-                    return Err(last_err(py));
-                }
-            }
-
-            let st =
-                ffi::PyType_GenericNew(state_cls.as_type_ptr(), empty.as_ptr(), ptr::null_mut());
-            if st.is_null() {
-                return Err(last_err(py));
-            }
-            let st_b = Bound::from_owned_ptr(py, st);
-            let sd = ffi::PyObject_GenericGetDict(st, ptr::null_mut());
-            if sd.is_null() {
-                return Err(last_err(py));
-            }
-            // Merge into the object's own dict (like from_db's
-            // new_state.__dict__.update(state)): GenericSetDict doesn't
-            // populate 3.13's inline values, so attribute reads miss them.
-            if ffi::PyDict_Merge(sd, state_proto.as_ptr(), 1) != 0 {
-                return Err(last_err(py));
-            }
-            if ffi::PyDict_SetItem(d_b.as_ptr(), state_key.as_ptr(), st_b.as_ptr()) != 0 {
-                return Err(last_err(py));
-            }
-            objs.push(obj_b);
-        }
-    }
-    PyList::new(py, objs)
 }
 
 // ---------------------------------------------------------------------------
@@ -919,7 +821,6 @@ fn serialize_tree<'py>(
 #[pymodule]
 fn _djmint(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hydrate, m)?)?;
-    m.add_function(wrap_pyfunction!(convert_hydrate, m)?)?;
     m.add_function(wrap_pyfunction!(hydrate_tree, m)?)?;
     m.add_function(wrap_pyfunction!(convert_rows, m)?)?;
     m.add_function(wrap_pyfunction!(serialize_tree, m)?)?;
