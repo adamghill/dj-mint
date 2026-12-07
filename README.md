@@ -1,0 +1,222 @@
+<h1 align="center">dj-mint</h1>
+<p align="center"><em>Same fresh Django ORM, but now with quicker minted models. 💚</em></p>
+
+`dj-mint` is a Rust fast path for turning raw SQL output into Django model instances. Add it to `INSTALLED_APPS` and your models automagically come back faster.
+
+Django builds the `Query`, compiles the SQL, and runs it on Django's own connection, so no new backend is needed — only the per-row model construction is replaced by a Rust function that allocates the instance and fills in the data.
+
+## 🎯 Goals
+
+- **Drop-in replacement.** Same objects, same `_state`, same `fields_cache`, same lazy loading, same output.
+- **No API changes to the ORM.** `QuerySet`, managers, `values()`, `values_list()`, `select_related()`, `only()`, `annotate()` — everything works the way you expect.
+- **Easy to install and use.** One package, one line in `INSTALLED_APPS`, zero configuration.
+- **No new drivers or backends.** Laser-focused on model hydration — test runner, middleware, and database backends are left untouched.
+- **All of Django's tests pass.** Django-compatibility is ensured by running the entire Django test suite with `dj-mint` with results identical to stock Django.
+- **Just performance.** No new concepts to learn, no decorators, no schema, just add the library to `INSTALLED_APPS`, and you're done.
+
+## 🚀 Getting started
+
+### 1. Install
+
+```bash
+pip install dj-mint      # or: uv add dj-mint
+```
+
+A prebuilt wheel ships a compiled extension; building from source needs a Rust toolchain (`cargo`).
+
+### 2. Add to `INSTALLED_APPS`
+
+```python
+# settings.py
+INSTALLED_APPS = (
+    # other apps
+    "dj_mint",
+)
+```
+
+### Opt in instead of global
+
+If you want to opt-in per model instead of enabling `dj-mint` globally:
+
+```python
+from dj_mint import MintModelIterable, MintQuerySet
+
+qs = Book.objects.all()
+qs._iterable_class = MintModelIterable        # per queryset
+
+class Book(models.Model):
+    objects = MintQuerySet.as_manager()        # per manager
+```
+
+## ✨ Features
+
+- **Model hydration in Rust** — `list(qs)`, `get()`, `first()`, `prefetch_related`, `iterator()`.
+- **`select_related()` trees** — forward FK, reverse one-to-one, nested relations, filtered relations, multi-table inheritance ordering. Column slices, NULL existence checks, and `fields_cache` population happen in Rust from a spec built once per query.
+- **`only()` / `defer()`** — deferred fields stay deferred and lazy-load on access, exactly like normal Django.
+- **`annotate()`** — selected annotations (`Count`, expressions, ...) are set on the instance in Rust, matching `ModelIterable`'s `setattr` loop.
+- **`values()` / `values_list()` / `flat=True`** — dicts, tuples, and scalars emitted in Rust. `named=True` stays on the normal Python path (namedtuples are already cheap).
+- **Serialization** — `dj_mint.serialize(qs)` emits dicts straight from raw rows, no model objects ever built; `select_related()` becomes nested dicts. 
+- **JSON output** — `dj_mint.to_json(qs)` outputs a ready-to-serve response body via `json.dumps(DjangoJSONEncoder)`. Or use `to_json(qs, encoder=lambda r: orjson.dumps(r, default=str).decode())` to swap in a faster codec with the same behavior as `DjangoJSONEncoder`.
+
+## 🛡️ The safety rule
+
+`dj-mint` only uses the fast Rust path when it can produce output **identical** to `Model.from_db()`. Anything else silently falls back to the normal `ModelIterable`:
+
+- custom `__new__`, `__init__`, `from_db()`, or `__setattr__`
+- a descriptor on a concrete field's attname other than Django's deferred/FK/file descriptors (`FileField`/`ImageField` are fine)
+- `pre_init`/`post_init` signal listeners (checked per iteration; this includes `ImageField` with `width_field`/`height_field`)
+- `extra()`, `union`/`intersection`/`difference`, explicit select lists
+- composite primary keys, `known_related_objects`, `FETCH_PEERS` fetch mode
+
+The worst case is designed to always be "as fast as normal Django", but the output will never be different.
+
+## 📊 Benchmarks
+
+`django_orm_bench.py` in the repo measures normal Django vs two `dj-mint` approaches vs `djox` (for comparison). 
+
+Postgres, `list(qs)`:
+
+| workload | normal Django | `dj-mint` | `djox` |
+|---|---|---|---|
+| narrow model, 10k rows | 1.00x | **1.85x** | 1.46x |
+| wide model (JSON, Decimal, UUID, dates), 10k rows | 1.00x | **1.64x** | 1.35x |
+| wide + `select_related`, 5k rows | 1.00x | **1.65x** | 1.39x |
+| `values_list()`, 10k rows | 1.00x | **1.65x** | — |
+
+```bash
+python django_orm_bench.py                        # SQLite
+python django_orm_bench.py --db-url postgres:///benchdb --djox
+```
+
+For regression tracking there's also a pytest-benchmark suite:
+
+```bash
+pytest tests/bench  # normal Django vs dj-mint pairs
+pytest tests/bench --benchmark-compare-fail mean:10%  # fail on >10% regression
+nox -s bench
+```
+
+Each test runs the same workload twice (stock and patched) so a regression shows up relative to its own baseline rather than a stored constant. A separate eligibility catalog asserts ~8 representative queryset shapes still take the fast path - a queryset silently falling back is a considered a performance regression.
+
+### Why not more?
+
+Elapsed-time attribution of stock `list(qs)` on Postgres: 
+
+- ~50% driver + SQL
+- ~10–20% column converters
+- ~30–50% model hydration
+
+`dj-mint` removes most of the last two. `psycopg3` with the
+binary/C implementation is already at raw libpq speed, so there are no easy wins there.
+
+## 🧾 Serialization
+
+`serialize()` is for read paths where the database is the source of truth. It does not validate — if you need schema validation, resolvers, or computed fields, that's what `django-ninja` / `DRF` / `pydantic` are
+for.
+
+Limits:
+
+- `prefetch_related()` results are not included — dicts contain only the columns the query selected.
+- Custom `__init__`/`from_db`/descriptors are *ignored*, not applied — no model instances are ever built. Annotations appear as keys.
+- `extra()` and select shapes it can't map raise `_Ineligible`.
+
+## 🔧 How it works
+
+```
+Book.objects.select_related("author")[:10000]
+  │  Django: Query -> compiler -> SQL -> cursor (unchanged)
+  ▼
+per fetchmany() chunk:  # same fetch timing as stock
+  hydrate_tree() in Rust:
+    per column: identity / JSON decode / int->bool / call Django's converter
+    obj = model.__new__(); obj.__dict__[attname] = value
+    obj._state = fresh ModelState(db=..., adding=False)
+    for each related: pk NULL check -> same, then fields_cache[name] = obj
+    for each annotation: setattr(obj, name, converted)  # like stock
+```
+
+`install()` patches `__iter__` on Django's own `ModelIterable` /
+`ValuesIterable` / `ValuesListIterable` / `FlatValuesListIterable` in place.
+Class identity doesn't change, so `issubclass()` checks (`in_bulk()`,
+`prefetch_related()`), third-party iterable subclasses, and pickled
+querysets behave exactly as before.
+
+JSON decoding uses `serde_json` with `preserve_order` + `arbitrary_precision`;
+numbers go through CPython's own `int()`/`float()`, so key order, big ints,
+and float rounding match `json.loads`. Anything `serde` can't represent
+(NaN/Infinity, invalid JSON, lone surrogates) is handed to Django's
+`JSONField.from_db_value` instead.
+
+## 🗄️ Database Support
+
+- **PostgreSQL** — primary target, fully tested (`psycopg3`).
+- **SQLite** — fully tested. The win is smaller here because SQLite parses
+  datetime/decimal/uuid in Python converters, which `dj-mint` currently calls
+  rather than re-implementing.
+- **MySQL / MariaDB / Oracle** — not tested and not officially supported.
+
+## 🧪 Testing
+
+Project tests run a real test app on Django 5.2, 6.0, and 6.1. Every
+fast-path result is compared against stock Django:
+
+```bash
+python tests/test_dj_mint.py                                  # in-memory SQLite
+DJ_MINT_TEST_DB=postgres:mydb python tests/test_dj_mint.py    # Postgres
+DJ_MINT_TEST_HOST=localhost                                   # if not /tmp socket
+```
+
+`nox` covers the supported matrix (needs `cargo` to build the wheel):
+
+```bash
+nox -s tests   # py3.11–3.14 × django 5.2/6.0/6.1
+nox -s lint    # ruff
+nox -s rust    # cargo fmt + clippy
+```
+
+Django's own test suite, with the fast path installed globally:
+
+```python
+# tests/dj_mint_sqlite.py inside a django checkout
+from test_sqlite import *  # noqa
+import dj_mint
+dj_mint.install()
+dj_mint.STRICT = True  # raise on post-execute fallbacks instead of re-querying
+```
+
+```bash
+python runtests.py --settings=dj_mint_sqlite --parallel 8   # the whole suite
+```
+
+Whole-suite status (19,749 tests, Django 6.1; same failures as stock):
+
+| backend | stock Django | dj-mint |
+|---|---|---|
+| SQLite | 5 errors (`admin_scripts`, environment) | same 5 |
+| Postgres | 7 errors (`admin_scripts`, `unaccent` extension) | same 7 |
+
+## 🛠️ Development
+
+```bash
+maturin develop --release     # build the extension into the venv
+ruff check python tests       # lint (config in pyproject.toml)
+ty check python               # typecheck
+cargo fmt --check && cargo clippy -- -D warnings
+```
+
+Layout:
+
+- `src/lib.rs` — `hydrate`, `convert_hydrate`, `hydrate_tree`, `convert_rows`, `serialize_tree` (PyO3, unsafe CPython API; spec column indexes are bounds-checked at parse time)
+- `python/dj_mint/__init__.py` — iterables, install, eligibility, conversion plan, spec building; `_djmint.pyi` is the stub for the native module
+- `tests/` — project tests + `testapp`
+- `django_orm_bench.py` — the benchmark (raw cursor → values → list →
+hydration-only → end-to-end seams → djox)
+
+## ⚠️ Caveats
+
+- No async (`aiter`, `aget`, ...) — those route through stock iteration.
+- No prepared-statement / query-plan caching across clones.
+- `Cargo.lock` pins `indexmap` 2.7.x so the crate builds with older stable
+cargo (newer indexmap needs edition 2024 / cargo >= 1.85).
+- Status: prototype. The Django suite is green, but it hasn't survived
+production traffic yet.
