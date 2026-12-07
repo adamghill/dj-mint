@@ -141,7 +141,7 @@ _model_cache = WeakKeyDictionary()
 
 
 def hydrate_py(model, attnames, rows, state_cls, state_proto):
-    """Pure-Python twin of the Rust function, used to separate 'seam' gains from 'Rust' gains."""
+    """Pure-Python twin of the Rust function; isolates how much of the win is loop placement vs Rust itself."""
     new = object.__new__
     state_new = object.__new__
     out = []
@@ -367,7 +367,7 @@ class HydrateOnlyModelIterable(ModelIterable):
 
 
 class HydrateOnlyPyModelIterable(HydrateOnlyModelIterable):
-    """Same seam, hydration in pure Python. Isolates how much of the win needs Rust."""
+    """HydrateOnlyModelIterable with the hydration loop in pure Python. Isolates how much of the win needs Rust."""
 
     hydrate = staticmethod(hydrate_py)
 

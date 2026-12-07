@@ -1,5 +1,5 @@
 <h1 align="center">dj-mint</h1>
-<p align="center"><em>Same fresh Django ORM, but now with quicker minted models. 💚</em></p>
+<p align="center"><em>Same fresh Django ORM, but now with mintier models.</em> 💚</p>
 
 `dj-mint` is a Rust fast path for turning raw SQL output into Django model instances. Add it to `INSTALLED_APPS` and your models automagically come back faster.
 
@@ -84,15 +84,15 @@ Postgres, `list(qs)`:
 | `values_list()`, 10k rows | 1.00x | **1.65x** | — |
 
 ```bash
-python django_orm_bench.py                        # SQLite
-python django_orm_bench.py --db-url postgres:///benchdb --djox
+uv run python django_orm_bench.py                        # SQLite
+uv run python django_orm_bench.py --db-url postgres:///benchdb --djox
 ```
 
 For regression tracking there's also a pytest-benchmark suite:
 
 ```bash
-pytest tests/bench  # normal Django vs dj-mint pairs
-pytest tests/bench --benchmark-compare-fail mean:10%  # fail on >10% regression
+uv run pytest tests/bench  # normal Django vs dj-mint pairs
+uv run pytest tests/bench --benchmark-compare-fail mean:10%  # fail on >10% regression
 nox -s bench
 ```
 
@@ -210,7 +210,7 @@ Layout:
 - `python/dj_mint/__init__.py` — iterables, install, eligibility, conversion plan, spec building; `_djmint.pyi` is the stub for the native module
 - `tests/` — project tests + `testapp`
 - `django_orm_bench.py` — the benchmark (raw cursor → values → list →
-hydration-only → end-to-end seams → djox)
+hydration-only → end-to-end → djox)
 
 ## ⚠️ Caveats
 

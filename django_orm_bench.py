@@ -19,8 +19,8 @@ Hydration-only (rows pre-fetched once, so the DB and converters are out of the p
 
 If dj_mint is installed:
   rust_hydrate_loop hydration only, in Rust (pre-fetched rows, post-converter).
-  fast_iter_py    end to end, Python seam (converters kept, hydration replaced).
-  fast_iter_rust  end to end, Rust seam (converters kept, hydration replaced).
+  fast_iter_py    end to end, Python hydration loop (converters kept, hydration replaced).
+  fast_iter_rust  end to end, Rust hydration loop (converters kept, hydration replaced).
   rust_fetch_loop end to end, raw driver rows -> Rust decode + hydrate (converters skipped).
 
 If --djox is passed (needs the djox package):
@@ -77,6 +77,38 @@ VARIANT_ORDER = [
     "fast_iter_py",
     "fast_iter_rust",
     "djox_list",
+]
+
+# Display names: the shipped dj-mint iterables get labels matching their class
+# names so the table maps onto the package API without explanation.
+LABELS = {
+    "list_qs": "list(qs)",
+    "iterator": "qs.iterator()",
+    "values_list": "values_list()",
+    "values": "values()",
+    "values_list_fast": "dj-mint values_list()",
+    "values_fast": "dj-mint values()",
+    "rust_fetch_loop": "dj-mint list(qs)",
+    "fast_iter_py": "hydrate only (python)",
+    "fast_iter_rust": "hydrate only (rust)",
+    "rust_hydrate_loop": "rust hydrate only",
+    "from_db_loop": "from_db() loop",
+    "fast_new_loop": "__new__+dict.update",
+    "raw_cursor": "raw cursor",
+    "djox_list": "djox list(qs)",
+}
+
+# What users actually get from the library vs stock equivalents. Everything else
+# is a diagnostic ceiling - useful while developing, noise otherwise.
+MAIN_VARIANTS = [
+    "list_qs",
+    "iterator",
+    "djox_list",
+    "rust_fetch_loop",
+    "values_list",
+    "values_list_fast",
+    "values",
+    "values_fast",
 ]
 
 
@@ -433,19 +465,32 @@ def summarize(times, n):
     }
 
 
-def print_table(workload, res):
+def _row(label, r, base):
+    ratio = f"{base['median_ms'] / r['median_ms']:.2f}x" if base else "-"
+    return f"  {label:<24}{r['median_ms']:>10.2f}{r['min_ms']:>9.2f}{r['us_per_row']:>9.2f}  {ratio:>10}"
+
+
+def print_table(workload, res, verbose, verified):
     base = res.get(BASELINE)
-    print(f"\n== {workload} ({next(iter(res.values()))['rows']} rows) ==")
-    print(f"{'variant':<15}{'median ms':>11}{'min ms':>10}{'us/row':>9}{'vs list_qs':>12}")
-    for v in VARIANT_ORDER:
-        if v not in res:
-            continue
-        r = res[v]
-        ratio = f"{base['median_ms'] / r['median_ms']:.2f}x" if base else "-"
-        print(f"{v:<15}{r['median_ms']:>11.2f}{r['min_ms']:>10.2f}{r['us_per_row']:>9.2f}{ratio:>12}")
+    rows_n = next(iter(res.values()))["rows"]
+    header = f"\n== {workload} ({rows_n} rows) =="
+    if verified:
+        header += "  [dj-mint output verified identical to stock]"
+    if verbose:
+        print(header)
+        print(f"  {'variant':<24}{'median ms':>10}{'min ms':>9}{'us/row':>9}  {'vs list(qs)':>10}")
+        for v in VARIANT_ORDER:
+            if v in res:
+                print(_row(LABELS[v] if v in LABELS else v, res[v], base))
+        return
+    main = [v for v in MAIN_VARIANTS if v in res]
+    print(header)
+    print(f"  {'':<24}{'median ms':>10}{'min ms':>9}{'us/row':>9}  {'vs list(qs)':>10}")
+    for v in main:
+        print(_row(LABELS[v], res[v], base))
 
 
-def print_attribution(res):
+def print_attribution(res, verbose):
     """Rough split of list_qs. Layers overlap in code, so treat as indicative."""
     need = ("raw_cursor", "values_list", "list_qs")
     if not all(k in res for k in need):
@@ -455,28 +500,14 @@ def print_attribution(res):
     conv = max(res["values_list"]["median_ms"] - db, 0)
     hyd = max(total - res["values_list"]["median_ms"], 0)
     print(
-        f"  attribution of list_qs (by subtraction, approximate): driver+SQL {db / total:.0%}, "
-        f"column converters {conv / total:.0%}, ModelIterable + row->model {hyd / total:.0%}"
+        f"  where list(qs) time goes: driver+SQL {db / total:.0%}, "
+        f"column converters {conv / total:.0%}, row->model {hyd / total:.0%}"
     )
-    if "fast_iter_rust" in res and "fast_iter_py" in res:
-        t, py, rs = res["list_qs"]["median_ms"], res["fast_iter_py"]["median_ms"], res["fast_iter_rust"]["median_ms"]
-        print(
-            f"  end to end list(qs): stock {t:.2f} ms -> python seam {py:.2f} ms ({t / py:.2f}x) "
-            f"-> rust seam {rs:.2f} ms ({t / rs:.2f}x); rust vs python seam {py / rs:.2f}x"
-        )
-    if "rust_fetch_loop" in res and "fast_iter_rust" in res:
-        keep, skip = res["fast_iter_rust"]["median_ms"], res["rust_fetch_loop"]["median_ms"]
-        print(
-            f"  converter headroom: rust seam w/ converters {keep:.2f} ms -> "
-            f"raw fetch + rust decode {skip:.2f} ms ({keep / skip:.2f}x; vs list_qs {total / skip:.2f}x)"
-        )
-    if "from_db_loop" in res and "fast_new_loop" in res:
-        stock, fast = res["from_db_loop"]["median_ms"], res["fast_new_loop"]["median_ms"]
-        print(
-            f"  hydration only: stock {stock:.2f} ms vs prototype {fast:.2f} ms "
-            f"({stock / fast:.2f}x); that alone is ~{(stock - fast) / total:.0%} of list_qs "
-            f"(ModelIterable's own loop overhead is extra headroom)"
-        )
+    diag = [v for v in VARIANT_ORDER if v in res and v not in MAIN_VARIANTS]
+    if diag and not verbose:
+        print("  diagnostic ceilings (not shipped paths; --verbose for the full table):")
+        for v in diag:
+            print(_row(LABELS[v], res[v], res[BASELINE]))
 
 
 # ------------------------------------------------------------------- compare
@@ -521,6 +552,7 @@ def main():
     p.add_argument("--json", help="write results to this file")
     p.add_argument("--label", default="", help="free-text label stored in the JSON (e.g. 'patched')")
     p.add_argument("--profile", help="workload/variant to cProfile, e.g. wide/list_qs")
+    p.add_argument("--verbose", action="store_true", help="show all diagnostic variants in one table")
     p.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"))
     p.add_argument("--threshold", type=float, default=0.10, help="minimum relative change to call real in --compare")
     args = p.parse_args()
@@ -568,9 +600,7 @@ def main():
                 continue
             if "fast_new_loop" in variants:
                 check_correctness(model, variants, attnames)
-            ok = check_fast_variants(model, variants)
-            if ok:
-                print(f"{name}: dj_mint output identical to stock for {', '.join(ok)}")
+            verified = bool(check_fast_variants(model, variants))
             qc = check_query_count(variants, "default")
             if qc != 1:
                 print(f"note: {name} list_qs ran {qc} queries (expected 1); results include that cost")
@@ -592,14 +622,14 @@ def main():
                 times = time_it(variants[vname], args.repeats, args.warmup, args.no_gc)
                 res[vname] = summarize(times, n)
                 results[key] = res[vname]
-            print_table(name, res)
-            print_attribution(res)
+            print_table(name, res, args.verbose, verified)
+            print_attribution(res, args.verbose)
     finally:
         if built:
             teardown(connection, *built)
 
     print(
-        "\nCaveats: fast_new_loop skips Model.__init__, pre_init/post_init signals and any from_db() override,\n"
+        "\nCaveats: the __new__+dict.update ceiling skips Model.__init__, pre_init/post_init signals and any from_db() override,\n"
         "so it is a ceiling, not a safe default. SQLite parses datetime/decimal/uuid/json in Python converters;\n"
         "Postgres drivers return native types, so converter cost differs. Run on the database you ship on."
     )
