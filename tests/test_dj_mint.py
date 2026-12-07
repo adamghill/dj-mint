@@ -49,10 +49,11 @@ django.setup()
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import connection
 from django.db.models import FilteredRelation, JSONField, Prefetch, Q
+from django.db.models.base import ModelState
 from django.db.models.query import ModelIterable
 
 import dj_mint
-from dj_mint._djmint import convert_rows, hydrate_tree, serialize_tree
+from dj_mint._djmint import convert_rows, hydrate, hydrate_tree, serialize_tree
 from testapp.models import Attachment, Author, Book, CustomInit, Profile
 
 dj_mint.STRICT = True  # post-execute fallbacks are bugs; make them loud
@@ -307,6 +308,266 @@ class SafetyTests(unittest.TestCase):
             )
         with self.assertRaises(ValueError):  # child pk_pos out of range
             serialize_tree((["a"], [0], -1, (("c", (["b"], [1], 5, ())),)), [(1, 2)], [0, 0], [])
+
+
+# ---------------------------------------------------------------------------
+# Direct tests of the native module (src/lib.rs), independent of querysets.
+# ---------------------------------------------------------------------------
+
+
+def attnames(model):
+    return [f.attname for f in model._meta.concrete_fields]
+
+
+def proto():
+    return dj_mint._state_proto("default", None)
+
+
+def node(model, cols, pk_pos=-1, children=(), local=(0, None), remote=(0, None), extras=()):
+    """A hydrate_tree spec node covering all of model's concrete fields."""
+    return (
+        model,
+        attnames(model),
+        list(cols),
+        pk_pos,
+        tuple(children),
+        local,
+        remote,
+        ModelState,
+        proto(),
+        list(extras),
+    )
+
+
+def fail(v):
+    raise AssertionError(f"helper should not have been called (got {v!r})")
+
+
+class Boom(Exception):
+    pass
+
+
+def boom(*_):
+    raise Boom
+
+
+# Book row: id, title, pages, doc, flag, author_id; then Author: id, name, city.
+BOOK = (1, "t", 10, {"a": 1}, True, 7)
+AUTHOR = (7, "alice", "nyc")
+BOOK_AUTHOR_OPS = [0] * 9
+
+
+class NativeHydrateTests(unittest.TestCase):
+    def test_matches_from_db(self):
+        names = attnames(Book)
+        expected = state(Book.from_db("default", names, BOOK))
+        for row in (BOOK, list(BOOK)):
+            with self.subTest(row_type=type(row).__name__):
+                (obj,) = hydrate(Book, names, [row], ModelState, proto())
+                self.assertEqual(state(obj), expected)
+                self.assertFalse(obj._state.adding)  # attribute read, not just __dict__
+
+    def test_skips_init(self):
+        (obj,) = hydrate(CustomInit, ["id", "a"], [(1, 2)], ModelState, proto())
+        self.assertEqual(obj.a, 2)
+        self.assertFalse(hasattr(obj, "custom"))
+
+    def test_state_is_per_instance_copy(self):
+        p = proto()
+        a, b = hydrate(Book, attnames(Book), [BOOK, BOOK], ModelState, p)
+        self.assertIsNot(a._state, b._state)
+        a._state.db = "other"
+        self.assertEqual(b._state.db, "default")
+        self.assertEqual(p["db"], "default")
+
+    def test_bad_input_raises(self):
+        names = attnames(Book)
+        for rows, exc in (
+            ([BOOK[:-1]], ValueError),  # too short
+            ([BOOK + (0,)], ValueError),  # too long
+            ([5], TypeError),  # not a sequence
+            ([iter(BOOK)], TypeError),  # not a tuple or list
+        ):
+            with self.subTest(rows=rows), self.assertRaises(exc):
+                hydrate(Book, names, rows, ModelState, proto())
+        with self.assertRaises(TypeError):
+            hydrate(Book, [*names[:-1], 3], [BOOK], ModelState, proto())
+
+
+class NativeConvertTests(unittest.TestCase):
+    def convert1(self, ops, helpers, *values):
+        """Run each value through a one-column scalar plan."""
+        return convert_rows(2, [], [(v,) for v in values], ops, helpers)
+
+    def test_bool_op_matches_convert_booleanfield_value(self):
+        values = [True, False, 1, 0, 1.0, 0.0, 2, -1, 2**70, -(2**70), 0.5, "1", b"0", None]
+        got = self.convert1([2], [], *values)
+        for v, g in zip(values, got, strict=True):
+            expected = bool(v) if v in (0, 1) else v
+            with self.subTest(v=v):
+                # bools are singletons; everything else must be the same object
+                self.assertIs(g, expected if isinstance(expected, bool) else v)
+
+    def test_call_op_and_exceptions(self):
+        got = convert_rows(1, [], [(1, "a")], [3, 4], [lambda v: v + 1, str.upper])
+        self.assertEqual(got, [(2, "A")])
+        with self.assertRaises(Boom):
+            convert_rows(1, [], [(1,)], [3], [boom])
+
+    def test_json_op(self):
+        self.assertEqual(
+            self.convert1([-1], [fail], b'{"a": [1, 2.5]}', '"x"', None),
+            [{"a": [1, 2.5]}, "x", None],
+        )
+        seen = []
+        fallback = [lambda v: seen.append(v) or "fallback"]
+        transformed = {"already": "decoded"}  # e.g. a KeyTransform value
+        got = self.convert1([-1], fallback, transformed, "not json", "NaN", 5)
+        self.assertEqual(got, ["fallback"] * 4)
+        self.assertEqual(seen, [transformed, "not json", "NaN", 5])
+        with self.assertRaises(Boom):
+            self.convert1([-1], [boom], "{")
+
+    def test_kinds_with_list_rows(self):
+        double = [lambda v: v * 10]
+        self.assertEqual(convert_rows(0, ["a", "b"], [[1, 2]], [0, 3], double), [{"a": 1, "b": 20}])
+        self.assertEqual(convert_rows(1, [], [[1, 2]], [0, 3], double), [(1, 20)])
+        self.assertEqual(convert_rows(2, [], [[1, 2]], [3, 0], double), [10])
+
+    def test_tuple_kind_passes_trailing_columns_through(self):
+        self.assertEqual(convert_rows(1, [], [(1, 2, 3)], [3], [lambda v: -v]), [(-1, 2, 3)])
+
+    def test_helper_mutating_list_row(self):
+        row = [1, 2, 3]
+
+        def clear(v):
+            row.clear()
+            return v
+
+        self.assertEqual(convert_rows(1, [], [row], [3, 0, 0], [clear]), [(1, 2, 3)])
+        self.assertEqual(row, [])
+
+    def test_plan_validated_before_rows(self):
+        # rows=[] proves these fail at parse time, not when a cell is converted
+        for ops, helpers in (([3], []), ([4], [fail]), ([-2], [fail]), ([1], []), ([0, 2, 99], [])):
+            with self.subTest(ops=ops), self.assertRaises(ValueError):
+                convert_rows(1, [], [], ops, helpers)
+        with self.assertRaises(ValueError):
+            convert_rows(9, [], [], [0], [])
+
+    def test_row_and_key_validation(self):
+        with self.assertRaises(ValueError):
+            convert_rows(1, [], [(1,)], [0, 0], [])
+        with self.assertRaises(ValueError):
+            convert_rows(0, ["a", "b"], [(1, 2)], [0], [])  # more keys than ops
+        with self.assertRaises(TypeError):
+            convert_rows(1, [], [5], [0], [])
+        with self.assertRaises(TypeError):
+            convert_rows(0, [1], [(1,)], [0], [])
+
+
+class NativeTreeTests(unittest.TestCase):
+    def book_author(self, pk_pos=0, **child):
+        return node(Book, range(6), children=[node(Author, range(6, 9), pk_pos=pk_pos, **child)])
+
+    def test_null_related_pk_skips_child(self):
+        calls = []
+        local = (2, lambda target, value: calls.append(("local", target, value)))
+        remote = (2, lambda target, value: calls.append(("remote", target, value)))
+        spec = self.book_author(local=local, remote=remote)
+        rows = [BOOK + AUTHOR, BOOK[:-1] + (None, None, None, None)]
+        with_author, orphan = hydrate_tree(spec, rows, BOOK_AUTHOR_OPS, [])
+        author = calls[0][2]
+        self.assertEqual(state(author)[1], {"id": 7, "name": "alice", "city": "nyc"})
+        self.assertEqual(
+            calls,
+            [
+                ("local", with_author, author),
+                ("remote", author, with_author),
+                ("local", orphan, None),  # child skipped; remote not called
+            ],
+        )
+
+    def test_cache_and_setattr_setters(self):
+        spec = self.book_author(local=(1, "author"), remote=(4, "back"))
+        (book,) = hydrate_tree(spec, [BOOK + AUTHOR], BOOK_AUTHOR_OPS, [])
+        author = book._state.fields_cache["author"]
+        self.assertIs(book.author, author)
+        self.assertIs(book.back, author)  # setattr(value=book, name, target=author)
+
+    def test_extras_converted_and_set_via_setattr(self):
+        spec = node(Book, range(6), extras=[("n", 6)])
+        (book,) = hydrate_tree(spec, [BOOK + (21,)], [0] * 6 + [3], [lambda v: v * 2])
+        self.assertEqual(book.n, 42)
+        self.assertIn("n", book.__dict__)
+
+    def test_helper_mutating_list_row(self):
+        row = list(BOOK + AUTHOR)
+
+        def clear(v):
+            row.clear()
+            return v
+
+        ops = [3] + [0] * 8
+        (book,) = hydrate_tree(self.book_author(local=(1, "author")), [row], ops, [clear])
+        self.assertEqual(book._state.fields_cache["author"].name, "alice")
+
+    def test_bad_specs_raise(self):
+        # Malformed fields are TypeErrors naming the field, a missing field is an
+        # IndexError, and bad column/pk indexes are ValueErrors.
+        bad = (
+            (self.book_author(local=(9, None)), TypeError),  # unknown setter kind
+            (self.book_author(local=(1, 5)), TypeError),  # setter name not a str
+            (node(Book, range(6))[:-1], IndexError),  # missing extras
+            (node(Book, range(6), extras=[("n", 9)]), ValueError),  # extras col out of range
+            (node(Book, [0, 1, 2, 3, 4, 9]), ValueError),  # col out of range
+            (node(Book, range(5)), ValueError),  # attnames/cols mismatch
+            (self.book_author(pk_pos=-1), ValueError),  # child pk_pos out of range
+            (self.book_author(pk_pos=3), ValueError),
+        )
+        for spec, exc in bad:
+            with self.subTest(spec=spec), self.assertRaises(exc):
+                hydrate_tree(spec, [], BOOK_AUTHOR_OPS, [])
+
+    def test_shape_errors_name_the_field(self):
+        with self.assertRaises(TypeError) as cm:
+            hydrate_tree(self.book_author(local=(9, None)), [], BOOK_AUTHOR_OPS, [])
+        self.assertIn("RawModelNode.children", str(cm.exception))
+        cause = cm.exception
+        while cause.__cause__ is not None:
+            cause = cause.__cause__
+        self.assertIsInstance(cause, ValueError)
+        self.assertIn("unknown setter kind 9", str(cause))
+
+
+class NativeSerializeTests(unittest.TestCase):
+    SPEC = (["id", "title"], [0, 1], -1, (("author", (["id", "name"], [2, 3], 0, ())),))
+
+    def test_list_rows_and_null_child(self):
+        rows = [[1, "t", 7, "alice"], (2, "u", None, None)]
+        self.assertEqual(
+            serialize_tree(self.SPEC, rows, [0, 0, 0, 0], []),
+            [
+                {"id": 1, "title": "t", "author": {"id": 7, "name": "alice"}},
+                {"id": 2, "title": "u", "author": None},
+            ],
+        )
+
+    def test_helper_mutating_list_row(self):
+        row = [1, "t", 7, "alice"]
+
+        def clear(v):
+            row.clear()
+            return v
+
+        (d,) = serialize_tree(self.SPEC, [row], [3, 0, 0, 0], [clear])
+        self.assertEqual(d["author"], {"id": 7, "name": "alice"})
+
+    def test_bad_specs_raise(self):
+        with self.assertRaises(ValueError):
+            serialize_tree((["a", "b"], [0], -1, ()), [], [0], [])
+        with self.assertRaises(TypeError):
+            serialize_tree(([1], [0], -1, ()), [], [0], [])
 
 
 class SerializeTests(unittest.TestCase):
