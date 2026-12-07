@@ -1,0 +1,46 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "dj-mint"
+version = "0.0.1"
+description = "A Rust fast path for Django ORM reads. Same ORM, fewer nanoseconds."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Adam Hill" }]
+dependencies = ["django>=5.2"]
+
+[project.optional-dependencies]
+dev = [
+    "maturin>=1.5,<2",
+    "ruff",
+    "ty",
+    "nox",
+    "pytest",
+    "pytest-benchmark",
+    "psycopg[binary,pool]>=3.1",
+]
+
+[tool.maturin]
+python-source = "python"
+module-name = "dj_mint._djmint"
+features = ["pyo3/extension-module"]
+
+[tool.ruff]
+src = ["python", "tests"]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["E402"]
+
+[tool.ty.rules]
+possibly-unresolved-reference = "ignore"
+
+[tool.ty.environment]
+python = ".venv"
