@@ -74,18 +74,30 @@ The worst case is designed to always be "as fast as normal Django", but the outp
 
 `django_orm_bench.py` in the repo measures normal Django vs two `dj-mint` approaches vs `djox` (for comparison). 
 
-Postgres, `list(qs)`:
+Postgres, measured on one laptop — treat these as "roughly 1.3–2x depending on
+the row shape" rather than promises; the ratio moves with hardware, load, and
+how much of the query is driver work vs hydration. Small queries are a wash:
+when there's barely any hydration work, there's nothing to speed up, and the
+worst case lands within a few tens of microseconds of stock.
 
-| workload | normal Django | `dj-mint` | `djox` |
-|---|---|---|---|
-| narrow model, 10k rows | 1.00x | **1.85x** | 1.46x |
-| wide model (JSON, Decimal, UUID, dates), 10k rows | 1.00x | **1.64x** | 1.35x |
-| wide + `select_related`, 5k rows | 1.00x | **1.65x** | 1.39x |
-| `values_list()`, 10k rows | 1.00x | **1.65x** | — |
+| workload, 10,000 rows | `dj-mint` vs normal Django |
+|---|---|
+| narrow model | ~1.4x |
+| wide model (JSON, Decimal, UUID, dates) | ~1.3x |
+| wide + `select_related` | ~1.3x |
+| `values_list()` | ~1.9x |
+
+| workload, 100 rows | `dj-mint` vs normal Django |
+|---|---|
+| narrow model | ~1.0x |
+| wide model | ~1.0x |
+| wide + `select_related` | ~1.3x |
+| `values_list()` | ~0.9–1.1x |
 
 ```bash
 uv run python django_orm_bench.py                        # SQLite
-uv run python django_orm_bench.py --db-url postgres:///benchdb --djox
+uv run python django_orm_bench.py --db-url postgres:///benchdb
+just bench-djox                                          # adds a djox column
 ```
 
 For regression tracking there's also a pytest-benchmark suite:
