@@ -17,11 +17,18 @@ from django.db.models.query import (
 
 from ._djmint import convert_rows, hydrate_tree
 from .compiler import compile_query, execute_compiled
-from .conversion import PASS, conversion_plan
+from .conversion import (
+    PASS,
+    _plans_generation,
+    cached_plan,
+    column_signature,
+    conversion_plan,
+    merged_plan,
+)
 from .eligibility import fetch_mode, ineligible_reason
 from .exceptions import IneligibleError
 from .hydration import hydrate_py, hydrate_rust, state_proto
-from .specs import flat_spec, plain_root_columns, root_spec
+from .specs import flat_query_plan, plain_root_columns, root_spec
 
 # The stock __iter__ implementations, captured at import time. Every fallback
 # calls these explicitly (never super().__iter__()), so install() can patch the
@@ -116,17 +123,23 @@ class MintModelIterable(HydrateOnlyModelIterable):
         # are validated against the compiled select before the query runs.
         if (compiled := compile_query(compiler)) is None:
             return
-        try:
-            spec = (root_spec if query.select_related else flat_spec)(compiler, qs, db)
-        except IneligibleError as e:
-            yield from _fall_back(self, str(e))
-            return
-        if spec is None:
-            yield from _fall_back(self, "unexpected select shape")
-            return
-        if (plan := conversion_plan(compiler)) is None:
-            yield from _fall_back(self, "conversion plan")
-            return
+        if query.select_related:
+            try:
+                spec = root_spec(compiler, qs, db)
+            except IneligibleError as e:
+                yield from _fall_back(self, str(e))
+                return
+            if (plan := conversion_plan(compiler)) is None:
+                yield from _fall_back(self, "conversion plan")
+                return
+        else:
+            spec, plan = flat_query_plan(compiler, qs, db)
+            if spec is None:
+                yield from _fall_back(self, "unexpected select shape")
+                return
+            if plan is None:
+                yield from _fall_back(self, "conversion plan")
+                return
         for row_chunk in execute_compiled(compiler, compiled, self.chunked_fetch, self.chunk_size):
             yield from hydrate_tree(spec, row_chunk, plan.ops, plan.helpers)
 
@@ -160,10 +173,20 @@ def _values_iter(kind, stock_cls):
         compiler = query.get_compiler(qs.db)
         if (compiled := compile_query(compiler)) is None:
             return
-        if (plan := conversion_plan(compiler)) is None:
+        keys = _values_keys(query) if kind is ValuesKind.DICT else []
+        # The key captures the column layout and output names; converters for
+        # non-Col columns are still resolved per query by merged_plan().
+        key = (
+            kind,
+            qs.model,
+            tuple(keys),
+            column_signature(compiler),
+            _plans_generation,
+        )
+        base, others = cached_plan(compiler.connection, "_dj_mint_col_plans", key, compiler)
+        if (plan := merged_plan(compiler, base, others)) is None:
             yield from stock_iter(self)
             return
-        keys = _values_keys(query) if kind is ValuesKind.DICT else []
         for row_chunk in execute_compiled(compiler, compiled, self.chunked_fetch, self.chunk_size):
             yield from convert_rows(kind, keys, row_chunk, plan.ops, plan.helpers)
 

@@ -61,6 +61,43 @@ def _is_stock_bool_func(func):
     )
 
 
+def column_signature(compiler):
+    """Per-column attnames for plain field cols, None for expressions."""
+    return tuple(
+        expr.target.attname if type(expr) is Col else None
+        for expr, *_ in compiler.select[0 : compiler.col_count]
+    )
+
+
+def cached_plan(connection, attr, key, compiler):
+    """(base plan, positions of non-Col columns) for `key`, cached per connection.
+
+    The key must capture everything that determines the column layout other
+    than the identity of non-Col expressions; their converters are resolved
+    per query by merged_plan().
+    """
+    store = getattr(connection, attr, None)
+    if store is None or len(store) >= _MAX_PLANS:
+        store = {}
+        setattr(connection, attr, store)
+    entry = store.get(key)
+    if entry is None:
+        fields = [s[0] for s in compiler.select[0 : compiler.col_count]]
+        col_key, others = _plan_key(fields)
+        base = _cached_column_plan(compiler, fields, col_key, others)
+        entry = (base, others)
+        store[key] = entry
+    return entry
+
+
+def merged_plan(compiler, base, others):
+    """`base` with this query's converters for the non-Col positions merged in."""
+    if base is None or not others:
+        return base
+    fields = [s[0] for s in compiler.select[0 : compiler.col_count]]
+    return _build_plan(compiler, fields, others, base)
+
+
 def conversion_plan(compiler):
     """The ConversionPlan for compiler's columns, or None if it can't reproduce
     apply_converters() exactly."""

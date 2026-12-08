@@ -12,6 +12,7 @@ from typing import Any, NamedTuple
 from django.db.models.base import ModelState
 from django.db.models.fields.mixins import FieldCacheMixin
 
+from .conversion import _plans_generation, cached_plan, column_signature, merged_plan
 from .eligibility import concrete_attnames, fetch_mode, model_reason
 from .exceptions import IneligibleError
 from .hydration import state_proto
@@ -216,6 +217,53 @@ def flat_spec(compiler, qs, db):
         state_proto=state_proto(db, fetch_mode(qs)),
         extras=extras,
     )
+
+
+# --- cached flat specs ------------------------------------------------------------
+#
+# For a query without select_related(), everything flat_spec() and the
+# conversion plan need is determined by the column signature _flat_key()
+# builds, so a repeated query shape skips re-validation and plan construction.
+
+_MAX_FLAT = 256
+
+
+def _flat_key(compiler, qs):
+    """Cache key covering everything flat_spec() and the Col-column plan depend on."""
+    sig = column_signature(compiler)
+    annotations = compiler.annotation_col_map
+    return (
+        compiler.klass_info["model"],
+        fetch_mode(qs),
+        sig,
+        tuple(annotations.items()) if annotations else (),
+        _plans_generation,
+    )
+
+
+def flat_query_plan(compiler, qs, db):
+    """(ModelSpec, ConversionPlan) for a query without select_related().
+
+    Either element is None when the column layout isn't one the fast path
+    handles (callers then fall back). Entries are keyed by the exact layout,
+    so different selects (defer/only, annotations) never share one.
+    """
+    connection = compiler.connection
+    store = getattr(connection, "_dj_mint_flat_plans", None)
+    if store is None or len(store) >= _MAX_FLAT:
+        store = connection._dj_mint_flat_plans = {}
+    key = _flat_key(compiler, qs)
+    entry = store.get(key)
+    if entry is None:
+        spec = flat_spec(compiler, qs, db)
+        base, others = (
+            (None, ())
+            if spec is None
+            else cached_plan(connection, "_dj_mint_col_plans", key, compiler)
+        )
+        store[key] = entry = (spec, base, others)
+    spec, base, others = entry
+    return spec, merged_plan(compiler, base, others)
 
 
 def _related_spec(klass_info, select, db, mode):

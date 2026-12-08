@@ -1,8 +1,10 @@
 """Queryset-level hydration: every fast-path result must equal stock Django's."""
 
+from decimal import Decimal
+
 import pytest
 from django.db import connection
-from django.db.models import Count, F, FilteredRelation, Q
+from django.db.models import Count, DecimalField, F, FilteredRelation, Q, Value
 from django.test.utils import CaptureQueriesContext
 
 import dj_mint
@@ -90,7 +92,7 @@ def test_custom_init_falls_back():
 @pytest.mark.parametrize(
     "iterable, patch",
     [
-        (dj_mint.MintModelIterable, "dj_mint.iterables.flat_spec"),
+        (dj_mint.MintModelIterable, "dj_mint.specs.flat_spec"),
         (dj_mint.HydrateOnlyModelIterable, "dj_mint.iterables.plain_root_columns"),
     ],
     ids=["mint", "hydrate_only"],
@@ -99,12 +101,53 @@ def test_unexpected_shape_falls_back_before_executing(iterable, patch, monkeypat
     with stock():
         expected = [state(b) for b in Book.objects.all()]
     monkeypatch.setattr(patch, lambda *a: None)
+    if store := getattr(connection, "_dj_mint_flat_plans", None):
+        store.clear()  # force a miss so the patched builder runs
     it = iterable(Book.objects.all())
     with CaptureQueriesContext(connection) as ctx:
         got = [state(b) for b in it]
     assert got == expected
     assert it.last_reason == "unexpected select shape"
     assert len(ctx.captured_queries) == 1  # validated before running, so no re-run
+
+
+def _flat_plan(qs):
+    from dj_mint.compiler import compile_query
+    from dj_mint.specs import flat_query_plan
+
+    compiler = qs.query.get_compiler("default")
+    compile_query(compiler)
+    return flat_query_plan(compiler, qs, "default")
+
+
+def test_flat_plan_cached_by_column_layout():
+    """The same column layout reuses the spec+plan; a different layout gets its own."""
+    spec1, plan1 = _flat_plan(Book.objects.all())
+    spec2, plan2 = _flat_plan(Book.objects.filter(pages__gt=0).order_by("title"))
+    assert spec1 is spec2
+    assert plan1 is plan2
+    spec3, _ = _flat_plan(Book.objects.defer("pages"))
+    assert spec3 is not spec1
+    assert "pages" not in spec3.attnames
+
+
+def test_annotation_converters_resolved_per_query():
+    """Same layout signature, different annotation expression: the converters
+    must come from each query's own expressions, not a cached merged plan."""
+    assert_same_as_stock(
+        lambda: Book.objects.annotate(
+            x=Value(Decimal("1.5"), output_field=DecimalField(max_digits=4, decimal_places=1))
+        ),
+        lambda b: b.x,
+    )
+    assert_same_as_stock(lambda: Book.objects.annotate(x=Value(7)), lambda b: b.x)
+    for expr in (
+        Value(Decimal("1.5"), output_field=DecimalField(max_digits=4, decimal_places=1)),
+        Value(7),
+    ):
+        with stock():
+            expected = list(Book.objects.annotate(x=expr).values_list("title", "x"))
+        assert list(Book.objects.annotate(x=expr).values_list("title", "x")) == expected
 
 
 def test_save_roundtrip():
