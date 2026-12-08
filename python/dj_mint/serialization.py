@@ -4,8 +4,8 @@ import json
 
 from django.core.serializers.json import DjangoJSONEncoder
 
-from ._djmint import serialize_tree
-from .compiler import compile_query, execute_compiled
+from ._djmint import fetch_serialize
+from .compiler import compile_query, execute_native
 from .conversion import conversion_plan
 from .exceptions import IneligibleError
 from .specs import serialize_root_spec
@@ -27,8 +27,12 @@ def serialize(qs, chunk_size=2000):
     spec = serialize_root_spec(compiler)
     if (plan := conversion_plan(compiler)) is None:
         raise IneligibleError("conversion plan cannot reproduce apply_converters()")
-    for row_chunk in execute_compiled(compiler, compiled, False, chunk_size):
-        yield from serialize_tree(spec, row_chunk, plan.ops, plan.helpers)
+    yield from fetch_serialize(
+        spec,
+        plan.ops,
+        plan.helpers,
+        execute_native(compiler, compiled, chunk_size),
+    )
 
 
 def to_json(qs, chunk_size=2000, *, encoder=None, **json_kw):

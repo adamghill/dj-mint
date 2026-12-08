@@ -15,8 +15,8 @@ from django.db.models.query import (
     ValuesListIterable,
 )
 
-from ._djmint import convert_rows, hydrate_tree
-from .compiler import compile_query, execute_compiled
+from ._djmint import convert_rows, fetch_convert, fetch_hydrate, hydrate_tree
+from .compiler import compile_query, execute_compiled, execute_native
 from .conversion import (
     PASS,
     _plans_generation,
@@ -140,8 +140,20 @@ class MintModelIterable(HydrateOnlyModelIterable):
             if plan is None:
                 yield from _fall_back(self, "conversion plan")
                 return
-        for row_chunk in execute_compiled(compiler, compiled, self.chunked_fetch, self.chunk_size):
-            yield from hydrate_tree(spec, row_chunk, plan.ops, plan.helpers)
+        if self.chunked_fetch and compiler.connection.features.can_use_chunked_reads:
+            # Server-side chunked reads: keep the lazy per-chunk loop so cursor
+            # lifetime and fetch timing match stock exactly.
+            for row_chunk in execute_compiled(
+                compiler, compiled, self.chunked_fetch, self.chunk_size
+            ):
+                yield from hydrate_tree(spec, row_chunk, plan.ops, plan.helpers)
+        else:
+            yield from fetch_hydrate(
+                spec,
+                plan.ops,
+                plan.helpers,
+                execute_native(compiler, compiled, self.chunk_size),
+            )
 
 
 class ValuesKind(IntEnum):
@@ -187,8 +199,19 @@ def _values_iter(kind, stock_cls):
         if (plan := merged_plan(compiler, base, others)) is None:
             yield from stock_iter(self)
             return
-        for row_chunk in execute_compiled(compiler, compiled, self.chunked_fetch, self.chunk_size):
-            yield from convert_rows(kind, keys, row_chunk, plan.ops, plan.helpers)
+        if self.chunked_fetch and compiler.connection.features.can_use_chunked_reads:
+            for row_chunk in execute_compiled(
+                compiler, compiled, self.chunked_fetch, self.chunk_size
+            ):
+                yield from convert_rows(kind, keys, row_chunk, plan.ops, plan.helpers)
+        else:
+            yield from fetch_convert(
+                kind,
+                keys,
+                plan.ops,
+                plan.helpers,
+                execute_native(compiler, compiled, self.chunk_size),
+            )
 
     return __iter__
 
