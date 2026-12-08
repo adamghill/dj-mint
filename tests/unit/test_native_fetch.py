@@ -3,7 +3,7 @@
 import pytest
 from django.db import connection
 
-from dj_mint._djmint import fetch_convert, fetch_hydrate, fetch_serialize
+from dj_mint._djmint import fetch_convert, fetch_hydrate, fetch_serialize, parse_spec
 from dj_mint.compiler import compile_query, execute_native
 from dj_mint.conversion import conversion_plan
 from dj_mint.specs import flat_spec, root_spec, serialize_root_spec
@@ -114,3 +114,30 @@ def test_row_error_still_closes_cursor():
         fetch_hydrate(spec, [0] * len(spec.cols), [], (cursor, 100, sentinel, None))
     with pytest.raises(Exception, match="closed"):
         cursor.fetchall()
+
+
+def test_parsed_spec_handles():
+    """parse_spec()'s handle is accepted wherever a spec tuple is, and the plan
+    caches reuse the same one per layout."""
+    qs = Book.objects.select_related("author").order_by("pk")
+    compiler, fetch = _fetch(qs)
+    spec = root_spec(compiler, qs, "default")
+    plan = conversion_plan(compiler)
+    handle = parse_spec(spec, len(plan.ops))
+    assert tuple(handle.attnames) == tuple(spec.attnames)
+    got = fetch_hydrate(handle, plan.ops, plan.helpers, fetch)
+    with stock():
+        expected = [tree(b) for b in qs]
+    assert [tree(b) for b in got] == expected
+    # Column-count validation still happens, once, at parse_spec() time.
+    with pytest.raises(ValueError, match="out of range"):
+        parse_spec(spec, 1)
+    # The caches hand back the same parsed handle on a repeated layout.
+    from dj_mint.specs import flat_query_plan
+
+    qs = Book.objects.all()
+    c1, _ = _compiled(qs)
+    h1, _ = flat_query_plan(c1, qs, "default")
+    c2, _ = _compiled(Book.objects.filter(pages__gt=0))
+    h2, _ = flat_query_plan(c2, Book.objects.filter(pages__gt=0), "default")
+    assert h1 is h2

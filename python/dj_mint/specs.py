@@ -12,6 +12,7 @@ from typing import Any, NamedTuple
 from django.db.models.base import ModelState
 from django.db.models.fields.mixins import FieldCacheMixin
 
+from ._djmint import parse_spec
 from .conversion import _plans_generation, cached_plan, column_signature, merged_plan
 from .eligibility import concrete_attnames, fetch_mode, model_reason
 from .exceptions import IneligibleError
@@ -263,7 +264,7 @@ def _related_models(spec):
 
 
 def tree_query_plan(compiler, qs, db):
-    """(ModelSpec, ConversionPlan) for a select_related() query, cached like
+    """(spec, ConversionPlan) for a select_related() query, cached like
     flat_query_plan(). The key adds the related-field path tree, which
     determines klass_info's related models, columns and setters. Related
     models' per-query checks (init signals) still run on every hit."""
@@ -276,20 +277,29 @@ def tree_query_plan(compiler, qs, db):
     if entry is None:
         spec = root_spec(compiler, qs, db)  # raises IneligibleError
         base, others = cached_plan(connection, "_dj_mint_col_plans", key, compiler)
-        store[key] = entry = (spec, base, others, _related_models(spec))
-    spec, base, others, related = entry
+        store[key] = entry = (spec, None, base, others, _related_models(spec))
+    spec, handle, base, others, related = entry
     for model in related:
         if reason := model_reason(model):
             raise IneligibleError(f"related model {model.__name__}: {reason}")
-    return spec, merged_plan(compiler, base, others)
+    plan = merged_plan(compiler, base, others)
+    # The parsed spec costs ~1us per query; a ParsedModelSpec handle borrows
+    # the pre-built tree instead. Built lazily so a once-failed plan doesn't
+    # block it forever.
+    if plan is not None and handle is None:
+        handle = parse_spec(spec, len(plan.ops))
+        store[key] = (spec, handle, base, others, related)
+    return handle if handle is not None else spec, plan
 
 
 def flat_query_plan(compiler, qs, db):
-    """(ModelSpec, ConversionPlan) for a query without select_related().
+    """(spec, ConversionPlan) for a query without select_related().
 
-    Either element is None when the column layout isn't one the fast path
-    handles (callers then fall back). Entries are keyed by the exact layout,
-    so different selects (defer/only, annotations) never share one.
+    spec is a ParsedModelSpec handle once one has been built (the raw
+    ModelSpec tuple otherwise; the native functions accept both). Either
+    element is None when the column layout isn't one the fast path handles
+    (callers then fall back). Entries are keyed by the exact layout, so
+    different selects (defer/only, annotations) never share one.
     """
     connection = compiler.connection
     store = getattr(connection, "_dj_mint_flat_plans", None)
@@ -304,9 +314,13 @@ def flat_query_plan(compiler, qs, db):
             if spec is None
             else cached_plan(connection, "_dj_mint_col_plans", key, compiler)
         )
-        store[key] = entry = (spec, base, others)
-    spec, base, others = entry
-    return spec, merged_plan(compiler, base, others)
+        store[key] = entry = (spec, None, base, others)
+    spec, handle, base, others = entry
+    plan = merged_plan(compiler, base, others)
+    if spec is not None and plan is not None and handle is None:
+        handle = parse_spec(spec, len(plan.ops))
+        store[key] = (spec, handle, base, others)
+    return handle if handle is not None else spec, plan
 
 
 def _related_spec(klass_info, select, db, mode):

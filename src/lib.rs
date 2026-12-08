@@ -107,8 +107,8 @@ fn intern<'py>(s: &Bound<'py, PyString>) -> Bound<'py, PyString> {
     }
 }
 
-fn intern_all<'py>(names: &[Bound<'py, PyString>]) -> Vec<Bound<'py, PyString>> {
-    names.iter().map(intern).collect()
+fn intern_all(names: &[Bound<'_, PyString>]) -> Vec<Py<PyString>> {
+    names.iter().map(|s| intern(s).unbind()).collect()
 }
 
 fn check_cols(cols: &[usize], ncols: usize) -> PyResult<()> {
@@ -317,28 +317,30 @@ fn json_to_py<'py>(py: Python<'py>, v: &serde_json::Value) -> PyResult<Bound<'py
 
 /// What to do with a related object once built. Encoded as `(kind, payload)`.
 #[derive(Default)]
-enum Setter<'py> {
+enum Setter {
     /// kind 0
     #[default]
     Noop,
     /// kind 1: target._state.fields_cache[name] = value
-    Cache(Bound<'py, PyString>),
+    Cache(Py<PyString>),
     /// kind 2: payload(target, value)
-    Call(Bound<'py, PyAny>),
+    Call(Py<PyAny>),
     /// kind 3: if value: value._state.fields_cache[name] = target
-    RemoteCache(Bound<'py, PyString>),
+    RemoteCache(Py<PyString>),
     /// kind 4: setattr(value, name, target)
-    SetAttr(Bound<'py, PyString>),
+    SetAttr(Py<PyString>),
 }
 
-impl<'py> FromPyObject<'py> for Setter<'py> {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
-        let (kind, payload): (i64, Bound<'py, PyAny>) = ob.extract()?;
-        let name = |p: &Bound<'py, PyAny>| -> PyResult<_> { Ok(intern(p.cast::<PyString>()?)) };
+impl FromPyObject<'_> for Setter {
+    fn extract_bound(ob: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (kind, payload): (i64, Bound<'_, PyAny>) = ob.extract()?;
+        let name = |p: &Bound<'_, PyAny>| -> PyResult<Py<PyString>> {
+            Ok(intern(p.cast::<PyString>()?).unbind())
+        };
         Ok(match kind {
             0 => Setter::Noop,
             1 => Setter::Cache(name(&payload)?),
-            2 => Setter::Call(payload),
+            2 => Setter::Call(payload.unbind()),
             3 => Setter::RemoteCache(name(&payload)?),
             4 => Setter::SetAttr(name(&payload)?),
             _ => return Err(PyValueError::new_err(format!("unknown setter kind {kind}"))),
@@ -363,9 +365,9 @@ struct RawModelNode<'py> {
     #[pyo3(item(4))]
     children: Vec<RawModelNode<'py>>,
     #[pyo3(item(5))]
-    local: Setter<'py>,
+    local: Setter,
     #[pyo3(item(6))]
-    remote: Setter<'py>,
+    remote: Setter,
     #[pyo3(item(7))]
     state_cls: Bound<'py, PyType>,
     #[pyo3(item(8))]
@@ -375,28 +377,28 @@ struct RawModelNode<'py> {
     extras: Vec<(Bound<'py, PyString>, usize)>,
 }
 
-struct ModelNode<'py> {
-    model: Bound<'py, PyType>,
-    keys: Vec<Bound<'py, PyString>>,
+struct ModelNode {
+    model: Py<PyType>,
+    keys: Vec<Py<PyString>>,
     cols: Vec<usize>,
-    state_cls: Bound<'py, PyType>,
-    state_proto: Bound<'py, PyDict>,
+    state_cls: Py<PyType>,
+    state_proto: Py<PyDict>,
     // Applied with setattr after _state, exactly like ModelIterable's annotation loop.
-    extras: Vec<(Bound<'py, PyString>, usize)>,
-    children: Vec<Related<'py>>,
+    extras: Vec<(Py<PyString>, usize)>,
+    children: Vec<Related>,
 }
 
-struct Related<'py> {
-    node: ModelNode<'py>,
+struct Related {
+    node: ModelNode,
     pk_col: usize,
-    local: Setter<'py>,
-    remote: Setter<'py>,
+    local: Setter,
+    remote: Setter,
 }
 
-impl<'py> ModelNode<'py> {
+impl ModelNode {
     /// Validates every column index against `ncols`. The node's own pk_pos and setters are
     /// ignored here: they only mean something to the parent (see Related::parse).
-    fn parse(raw: RawModelNode<'py>, ncols: usize) -> PyResult<Self> {
+    fn parse(raw: RawModelNode<'_>, ncols: usize) -> PyResult<Self> {
         if raw.cols.len() != raw.attnames.len() {
             return Err(PyValueError::new_err("attnames/cols length mismatch"));
         }
@@ -404,15 +406,15 @@ impl<'py> ModelNode<'py> {
         let extra_cols: Vec<usize> = raw.extras.iter().map(|&(_, c)| c).collect();
         check_cols(&extra_cols, ncols)?;
         Ok(ModelNode {
-            model: raw.model,
+            model: raw.model.unbind(),
             keys: intern_all(&raw.attnames),
             cols: raw.cols,
-            state_cls: raw.state_cls,
-            state_proto: raw.state_proto,
+            state_cls: raw.state_cls.unbind(),
+            state_proto: raw.state_proto.unbind(),
             extras: raw
                 .extras
                 .iter()
-                .map(|(name, col)| (intern(name), *col))
+                .map(|(name, col)| (intern(name).unbind(), *col))
                 .collect(),
             children: raw
                 .children
@@ -423,8 +425,8 @@ impl<'py> ModelNode<'py> {
     }
 }
 
-impl<'py> Related<'py> {
-    fn parse(mut raw: RawModelNode<'py>, ncols: usize) -> PyResult<Self> {
+impl Related {
+    fn parse(mut raw: RawModelNode<'_>, ncols: usize) -> PyResult<Self> {
         let pk_col = pk_col(&raw.cols, raw.pk_pos)?;
         let local = std::mem::take(&mut raw.local);
         let remote = std::mem::take(&mut raw.remote);
@@ -451,16 +453,16 @@ struct RawSerNode<'py> {
     children: Vec<(Bound<'py, PyString>, RawSerNode<'py>)>,
 }
 
-struct SerNode<'py> {
-    keys: Vec<Bound<'py, PyString>>,
+struct SerNode {
+    keys: Vec<Py<PyString>>,
     cols: Vec<usize>,
     /// (dict key, pk column for the NULL check, node)
-    children: Vec<(Bound<'py, PyString>, usize, SerNode<'py>)>,
+    children: Vec<(Py<PyString>, usize, SerNode)>,
 }
 
-impl<'py> SerNode<'py> {
+impl SerNode {
     /// Validates every column index against `ncols`; pk_pos is checked by the parent.
-    fn parse(raw: RawSerNode<'py>, ncols: usize) -> PyResult<Self> {
+    fn parse(raw: RawSerNode<'_>, ncols: usize) -> PyResult<Self> {
         if raw.cols.len() != raw.keys.len() {
             return Err(PyValueError::new_err("keys/cols length mismatch"));
         }
@@ -472,7 +474,7 @@ impl<'py> SerNode<'py> {
                 .into_iter()
                 .map(|(name, c)| {
                     let pk_col = pk_col(&c.cols, c.pk_pos)?;
-                    Ok((intern(&name), pk_col, SerNode::parse(c, ncols)?))
+                    Ok((intern(&name).unbind(), pk_col, SerNode::parse(c, ncols)?))
                 })
                 .collect::<PyResult<_>>()?,
             cols: raw.cols,
@@ -524,22 +526,22 @@ impl<'py> Ctx<'py> {
 
     fn build_obj(
         &self,
-        node: &ModelNode<'py>,
+        node: &ModelNode,
         row: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let (obj, d) = new_instance(&node.model, &self.empty)?;
+        let (obj, d) = new_instance(node.model.bind(self.py), &self.empty)?;
         for (k, &col) in node.keys.iter().zip(&node.cols) {
-            self.set_converted(&d, k, row, col)?;
+            self.set_converted(&d, k.bind(self.py), row, col)?;
         }
         // Merge into the state's own dict (like from_db's
         // new_state.__dict__.update(state)): GenericSetDict doesn't
         // populate 3.13's inline values, so attribute reads miss them.
-        let (st, sd) = new_instance(&node.state_cls, &self.empty)?;
-        sd.update(node.state_proto.as_mapping())?;
+        let (st, sd) = new_instance(node.state_cls.bind(self.py), &self.empty)?;
+        sd.update(node.state_proto.bind(self.py).as_mapping())?;
         dict_set(&d, &self.state_key, &st)?;
 
         for (name, col) in &node.extras {
-            obj.setattr(name, self.ops[*col].apply(cell(row, *col))?)?;
+            obj.setattr(name.bind(self.py), self.ops[*col].apply(cell(row, *col))?)?;
         }
         for rel in &node.children {
             self.populate(rel, row, &obj)?;
@@ -549,7 +551,7 @@ impl<'py> Ctx<'py> {
 
     fn populate(
         &self,
-        rel: &Related<'py>,
+        rel: &Related,
         row: &Bound<'py, PyTuple>,
         from_obj: &Bound<'py, PyAny>,
     ) -> PyResult<()> {
@@ -568,7 +570,7 @@ impl<'py> Ctx<'py> {
 
     fn apply_setter(
         &self,
-        s: &Setter<'py>,
+        s: &Setter,
         target: &Bound<'py, PyAny>,
         value: &Bound<'py, PyAny>,
     ) -> PyResult<()> {
@@ -579,11 +581,13 @@ impl<'py> Ctx<'py> {
         };
         match s {
             Setter::Noop => Ok(()),
-            Setter::Cache(name) => cache_of(target)?.set_item(name, value),
-            Setter::Call(f) => f.call1((target, value)).map(drop),
+            Setter::Cache(name) => cache_of(target)?.set_item(name.bind(self.py), value),
+            Setter::Call(f) => f.bind(self.py).call1((target, value)).map(drop),
             Setter::RemoteCache(_) if !value.is_truthy()? => Ok(()),
-            Setter::RemoteCache(name) => cache_of(value)?.set_item(name, target),
-            Setter::SetAttr(name) => value.setattr(name, target),
+            Setter::RemoteCache(name) => {
+                cache_of(value)?.set_item(name.bind(self.py), target)
+            }
+            Setter::SetAttr(name) => value.setattr(name.bind(self.py), target),
         }
     }
 
@@ -591,14 +595,14 @@ impl<'py> Ctx<'py> {
     fn emit_row(
         &self,
         kind: &RowKind,
-        keys: &[Bound<'py, PyString>],
+        keys: &[Py<PyString>],
         row: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
         Ok(match kind {
             RowKind::Dict => {
                 let d = PyDict::new(self.py);
                 for (col, k) in keys.iter().enumerate() {
-                    self.set_converted(&d, k, row, col)?;
+                    self.set_converted(&d, k.bind(self.py), row, col)?;
                 }
                 d.into_any()
             }
@@ -619,18 +623,18 @@ impl<'py> Ctx<'py> {
 
     fn emit_dict(
         &self,
-        node: &SerNode<'py>,
+        node: &SerNode,
         row: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(self.py);
         for (k, &col) in node.keys.iter().zip(&node.cols) {
-            self.set_converted(&d, k, row, col)?;
+            self.set_converted(&d, k.bind(self.py), row, col)?;
         }
         for (name, pk_col, child) in &node.children {
             if cell(row, *pk_col).is_none() {
-                dict_set(&d, name, &self.py.None().into_bound(self.py))?;
+                dict_set(&d, name.bind(self.py), &self.py.None().into_bound(self.py))?;
             } else {
-                dict_set(&d, name, &self.emit_dict(child, row)?)?;
+                dict_set(&d, name.bind(self.py), &self.emit_dict(child, row)?)?;
             }
         }
         Ok(d)
@@ -654,11 +658,11 @@ fn hydrate<'py>(
     let ncols = attnames.len();
     let ctx = Ctx::new(py, &vec![0; ncols], &PyList::empty(py))?;
     let node = ModelNode {
-        model,
+        model: model.unbind(),
         keys: intern_all(&attnames),
         cols: (0..ncols).collect(),
-        state_cls,
-        state_proto,
+        state_cls: state_cls.unbind(),
+        state_proto: state_proto.unbind(),
         extras: Vec::new(),
         children: Vec::new(),
     };
@@ -678,20 +682,68 @@ fn hydrate<'py>(
     PyList::new(py, objs)
 }
 
+/// A ModelSpec already parsed and column-validated for a given ncols. The
+/// Python plan caches hold one per query layout, so repeated fetches borrow
+/// the tree instead of re-parsing the spec tuple.
+#[pyclass(frozen)]
+struct ParsedModelSpec {
+    node: ModelNode,
+}
+
+#[pymethods]
+impl ParsedModelSpec {
+    /// The root node's column names (the model's attnames), for inspection.
+    #[getter]
+    fn attnames<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.node.keys.iter().map(|k| k.bind(py)))
+    }
+}
+
+/// Parse + validate a ModelSpec tuple into a reusable ParsedModelSpec.
+#[pyfunction]
+fn parse_spec(root_spec: RawModelNode<'_>, ncols: usize) -> PyResult<ParsedModelSpec> {
+    Ok(ParsedModelSpec {
+        node: ModelNode::parse(root_spec, ncols)?,
+    })
+}
+
+/// The spec argument to hydrate_tree()/fetch_hydrate(): either a
+/// ParsedModelSpec (borrowed, no parse) or a spec tuple (parsed per call).
+enum SpecNode<'a> {
+    Parsed(PyRef<'a, ParsedModelSpec>),
+    Owned(ModelNode),
+}
+
+impl SpecNode<'_> {
+    fn node(&self) -> &ModelNode {
+        match self {
+            Self::Parsed(p) => &p.node,
+            Self::Owned(n) => n,
+        }
+    }
+}
+
+fn spec_node<'a>(ob: &'a Bound<'a, PyAny>, ncols: usize) -> PyResult<SpecNode<'a>> {
+    match ob.cast::<ParsedModelSpec>() {
+        Ok(h) => Ok(SpecNode::Parsed(h.borrow())),
+        Err(_) => Ok(SpecNode::Owned(ModelNode::parse(ob.extract()?, ncols)?)),
+    }
+}
+
 /// Hydrate RAW driver rows for a select_related() column layout, applying the op plan.
 #[pyfunction]
 fn hydrate_tree<'py>(
     py: Python<'py>,
-    root_spec: RawModelNode<'py>,
+    root_spec: Bound<'py, PyAny>,
     rows: &Bound<'py, PyList>,
     ops: Vec<i64>,
     helpers: &Bound<'py, PyList>,
 ) -> PyResult<Bound<'py, PyList>> {
     let ctx = Ctx::new(py, &ops, helpers)?;
-    let root = ModelNode::parse(root_spec, ops.len())?;
+    let root = spec_node(&root_spec, ops.len())?;
     let objs = rows
         .iter()
-        .map(|row| ctx.build_obj(&root, &row_tuple(row, ops.len())?))
+        .map(|row| ctx.build_obj(root.node(), &row_tuple(row, ops.len())?))
         .collect::<PyResult<Vec<_>>>()?;
     PyList::new(py, objs)
 }
@@ -816,16 +868,16 @@ fn fetch_rows<'py>(
 #[pyfunction]
 fn fetch_hydrate<'py>(
     py: Python<'py>,
-    root_spec: RawModelNode<'py>,
+    root_spec: Bound<'py, PyAny>,
     ops: Vec<i64>,
     helpers: &Bound<'py, PyList>,
     fetch: Fetch<'py>,
 ) -> PyResult<Bound<'py, PyList>> {
     let ctx = Ctx::new(py, &ops, helpers)?;
-    let root = ModelNode::parse(root_spec, ops.len())?;
+    let root = spec_node(&root_spec, ops.len())?;
     let out = PyList::empty(py);
     fetch_rows(&fetch, |row| {
-        out.append(ctx.build_obj(&root, &row_tuple(row, ops.len())?)?)
+        out.append(ctx.build_obj(root.node(), &row_tuple(row, ops.len())?)?)
     })?;
     Ok(out)
 }
@@ -903,10 +955,12 @@ fn serialize_tree<'py>(
 
 #[pymodule]
 fn _djmint(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<ParsedModelSpec>()?;
     m.add_function(wrap_pyfunction!(hydrate, m)?)?;
     m.add_function(wrap_pyfunction!(hydrate_tree, m)?)?;
     m.add_function(wrap_pyfunction!(convert_rows, m)?)?;
     m.add_function(wrap_pyfunction!(serialize_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_spec, m)?)?;
     m.add_function(wrap_pyfunction!(fetch_hydrate, m)?)?;
     m.add_function(wrap_pyfunction!(fetch_convert, m)?)?;
     m.add_function(wrap_pyfunction!(fetch_serialize, m)?)?;
