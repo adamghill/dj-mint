@@ -18,7 +18,7 @@ def _compiled(qs):
 
 def _fetch(qs, chunk_size=100):
     compiler, compiled = _compiled(qs)
-    return compiler, execute_native(compiler, compiled, chunk_size)
+    return compiler, execute_native(compiler, compiled, False, chunk_size)
 
 
 def test_fetch_hydrate_flat():

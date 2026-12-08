@@ -9,6 +9,7 @@ from .iterables import (
     MintModelIterable,
     MintValuesIterable,
     MintValuesListIterable,
+    _fetch_all,
 )
 from .serialization import dictify, serialize
 from .specs import serialize_root_spec
@@ -23,6 +24,8 @@ class MintQuerySet(QuerySet):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._iterable_class = MintModelIterable
+
+    _fetch_all = _fetch_all  # the fast materialisation install() applies globally
 
     def serialize(self):
         """Queryset -> dicts (see dj_mint.serialize). Fast path emits them in

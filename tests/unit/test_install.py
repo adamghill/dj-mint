@@ -2,7 +2,7 @@
 
 import pytest
 from django.db.models import Prefetch
-from django.db.models.query import ModelIterable
+from django.db.models.query import ModelIterable, QuerySet
 
 import dj_mint
 from helpers import outcome, stock
@@ -18,6 +18,22 @@ def test_install_patches_in_place():
 def test_uninstall_restores():
     with stock():
         assert ModelIterable.__iter__ is not dj_mint.MintModelIterable.__iter__
+        assert QuerySet._fetch_all is not dj_mint.iterables._fetch_all
+    assert QuerySet._fetch_all is dj_mint.iterables._fetch_all
+
+
+def test_fetch_all_skips_the_iterable_generator(monkeypatch):
+    """list(qs) -> _fetch_all() materialises natively; __iter__ is never called."""
+    with stock():
+        expected = [b.title for b in Book.objects.order_by("pk")]
+    monkeypatch.setattr(ModelIterable, "__iter__", lambda self: 1 / 0 or iter(()))
+    assert [b.title for b in Book.objects.order_by("pk")] == expected
+    assert list(Book.objects.none()) == []  # EmptyResultSet -> [], no __iter__
+    # _result_cache is a real list, as stock leaves it.
+    qs = Book.objects.order_by("pk")
+    list(qs)
+    assert type(qs._result_cache) is list
+    assert len(qs._result_cache) == Book.objects.count()
 
 
 @pytest.mark.parametrize(

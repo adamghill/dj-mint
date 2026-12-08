@@ -3,16 +3,19 @@
 from django.db.models.query import (
     FlatValuesListIterable,
     ModelIterable,
+    QuerySet,
     ValuesIterable,
     ValuesListIterable,
 )
 
 from .iterables import (
+    _STOCK_FETCH_ALL,
     STOCK_ITER,
     MintFlatValuesListIterable,
     MintModelIterable,
     MintValuesIterable,
     MintValuesListIterable,
+    _fetch_all,
 )
 
 
@@ -33,9 +36,13 @@ def install():
     ValuesIterable.__iter__ = MintValuesIterable.__iter__
     ValuesListIterable.__iter__ = MintValuesListIterable.__iter__
     FlatValuesListIterable.__iter__ = MintFlatValuesListIterable.__iter__
+    # _fetch_all() materialises anyway, so it can take the native list
+    # directly and skip the __iter__ generator entirely.
+    QuerySet._fetch_all = _fetch_all
 
 
 def uninstall():
     """Restore Django's stock iterables."""
     for cls, stock_iter in STOCK_ITER.items():
         cls.__iter__ = stock_iter
+    QuerySet._fetch_all = _STOCK_FETCH_ALL

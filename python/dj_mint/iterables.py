@@ -5,12 +5,14 @@ classes, so those functions must only rely on what every Django iterable
 instance has; shared logic lives in module-level helpers, not methods.
 """
 
+import inspect
 from enum import IntEnum
 
 from django.db.models.base import ModelState
 from django.db.models.query import (
     FlatValuesListIterable,
     ModelIterable,
+    QuerySet,
     ValuesIterable,
     ValuesListIterable,
 )
@@ -101,6 +103,50 @@ class HydrateOnlyPyModelIterable(HydrateOnlyModelIterable):
     hydrate = staticmethod(hydrate_py)
 
 
+def _model_plan(iterable):
+    """(spec, plan, compiler, compiled) for a model read, a fallback reason
+    string, or None when the query can't match any rows."""
+    qs = iterable.queryset
+    if reason := ineligible_reason(qs, allow_select_related=True, allow_annotations=True):
+        return reason
+    db, query = qs.db, qs.query
+    compiler = query.get_compiler(using=db)
+    # Compile first: related models, annotations and the conversion plan
+    # are validated against the compiled select before the query runs.
+    if (compiled := compile_query(compiler)) is None:
+        return None
+    try:
+        if query.select_related:
+            spec, plan = tree_query_plan(compiler, qs, db)
+        else:
+            spec, plan = flat_query_plan(compiler, qs, db)
+    except IneligibleError as e:
+        return str(e)
+    if spec is None:
+        return "unexpected select shape"
+    if plan is None:
+        return "conversion plan"
+    return spec, plan, compiler, compiled
+
+
+def _model_list(iterable):
+    """MintModelIterable's read as a plain list, for _fetch_all()."""
+    planned = _model_plan(iterable)
+    if isinstance(planned, str):
+        iterable.last_reason = planned
+        return list(STOCK_ITER[ModelIterable](iterable))
+    iterable.last_reason = None
+    if planned is None:
+        return []
+    spec, plan, compiler, compiled = planned
+    return fetch_hydrate(
+        spec,
+        plan.ops,
+        plan.helpers,
+        execute_native(compiler, compiled, iterable.chunked_fetch, iterable.chunk_size),
+    )
+
+
 class MintModelIterable(HydrateOnlyModelIterable):
     """HydrateOnlyModelIterable that also skips Django's per-column converter loop.
 
@@ -111,31 +157,14 @@ class MintModelIterable(HydrateOnlyModelIterable):
     """
 
     def __iter__(self):
-        qs = self.queryset
-        if reason := ineligible_reason(qs, allow_select_related=True, allow_annotations=True):
-            yield from _fall_back(self, reason)
+        planned = _model_plan(self)
+        if isinstance(planned, str):
+            yield from _fall_back(self, planned)
             return
         self.last_reason = None
-        db, query = qs.db, qs.query
-        compiler = query.get_compiler(using=db)
-        # Compile first: related models, annotations and the conversion plan
-        # are validated against the compiled select before the query runs.
-        if (compiled := compile_query(compiler)) is None:
+        if planned is None:
             return
-        try:
-            if query.select_related:
-                spec, plan = tree_query_plan(compiler, qs, db)
-            else:
-                spec, plan = flat_query_plan(compiler, qs, db)
-        except IneligibleError as e:
-            yield from _fall_back(self, str(e))
-            return
-        if spec is None:
-            yield from _fall_back(self, "unexpected select shape")
-            return
-        if plan is None:
-            yield from _fall_back(self, "conversion plan")
-            return
+        spec, plan, compiler, compiled = planned
         if self.chunked_fetch and compiler.connection.features.can_use_chunked_reads:
             # Server-side chunked reads: keep the lazy per-chunk loop so cursor
             # lifetime and fetch timing match stock exactly.
@@ -148,7 +177,7 @@ class MintModelIterable(HydrateOnlyModelIterable):
                 spec,
                 plan.ops,
                 plan.helpers,
-                execute_native(compiler, compiled, self.chunk_size),
+                execute_native(compiler, compiled, self.chunked_fetch, self.chunk_size),
             )
 
 
@@ -167,6 +196,47 @@ def _values_keys(query):
     return [*query.extra_select, *query.values_select, *query.annotation_select]
 
 
+def _values_plan(iterable, kind):
+    """(keys, plan, compiler, compiled) for a values() read, "fallback" when
+    the conversion plan can't reproduce apply_converters(), or None when the
+    query can't match any rows."""
+    qs = iterable.queryset
+    compiler = qs.query.get_compiler(qs.db)
+    if (compiled := compile_query(compiler)) is None:
+        return None
+    keys = _values_keys(qs.query) if kind is ValuesKind.DICT else []
+    # The key captures the column layout and output names; converters for
+    # non-Col columns are still resolved per query by merged_plan().
+    key = (
+        kind,
+        qs.model,
+        tuple(keys),
+        column_signature(compiler),
+        _plans_generation,
+    )
+    base, others = cached_plan(compiler.connection, "_dj_mint_col_plans", key, compiler)
+    if (plan := merged_plan(compiler, base, others)) is None:
+        return "fallback"
+    return keys, plan, compiler, compiled
+
+
+def _values_list(iterable, kind, stock_cls):
+    """A values() iterable's read as a plain list, for _fetch_all()."""
+    planned = _values_plan(iterable, kind)
+    if planned is None:
+        return []
+    if isinstance(planned, str):
+        return list(STOCK_ITER[stock_cls](iterable))
+    keys, plan, compiler, compiled = planned
+    return fetch_convert(
+        kind,
+        keys,
+        plan.ops,
+        plan.helpers,
+        execute_native(compiler, compiled, iterable.chunked_fetch, iterable.chunk_size),
+    )
+
+
 def _values_iter(kind, stock_cls):
     """__iter__ for the raw-fetch values() iterables.
 
@@ -176,25 +246,13 @@ def _values_iter(kind, stock_cls):
     stock_iter = STOCK_ITER[stock_cls]
 
     def __iter__(self):
-        qs = self.queryset
-        query = qs.query
-        compiler = query.get_compiler(qs.db)
-        if (compiled := compile_query(compiler)) is None:
+        planned = _values_plan(self, kind)
+        if planned is None:
             return
-        keys = _values_keys(query) if kind is ValuesKind.DICT else []
-        # The key captures the column layout and output names; converters for
-        # non-Col columns are still resolved per query by merged_plan().
-        key = (
-            kind,
-            qs.model,
-            tuple(keys),
-            column_signature(compiler),
-            _plans_generation,
-        )
-        base, others = cached_plan(compiler.connection, "_dj_mint_col_plans", key, compiler)
-        if (plan := merged_plan(compiler, base, others)) is None:
+        if isinstance(planned, str):
             yield from stock_iter(self)
             return
+        keys, plan, compiler, compiled = planned
         if self.chunked_fetch and compiler.connection.features.can_use_chunked_reads:
             for row_chunk in execute_compiled(
                 compiler, compiled, self.chunked_fetch, self.chunk_size
@@ -206,7 +264,7 @@ def _values_iter(kind, stock_cls):
                 keys,
                 plan.ops,
                 plan.helpers,
-                execute_native(compiler, compiled, self.chunk_size),
+                execute_native(compiler, compiled, self.chunked_fetch, self.chunk_size),
             )
 
     return __iter__
@@ -228,3 +286,54 @@ class MintFlatValuesListIterable(FlatValuesListIterable):
     """values_list(flat=True) scalars converted in Rust from raw rows."""
 
     __iter__ = _values_iter(ValuesKind.FLAT, FlatValuesListIterable)
+
+
+_STOCK_FETCH_ALL = QuerySet._fetch_all
+
+try:
+    # Stock _fetch_all() reads chunked (server-side cursor) on some Django
+    # versions and eagerly on others; mirror whichever this version does.
+    _FETCH_ALL_CHUNKED = "chunked_fetch=True" in inspect.getsource(_STOCK_FETCH_ALL)
+except (OSError, TypeError):
+    _FETCH_ALL_CHUNKED = False
+
+
+def _materialize(iterable):
+    """list(iterable) for _fetch_all(): the native list for the patched
+    iterable classes, list(iterable) for anything else."""
+    if (lister := _MATERIALIZERS.get(type(iterable))) is not None:
+        return lister(iterable)
+    return list(iterable)
+
+
+def _fetch_all(self):
+    """QuerySet._fetch_all() that materialises eligible reads natively.
+
+    _fetch_all() turns the iterable into a list immediately, so the __iter__
+    generator and its per-row stepping are pure overhead here: fetch_*() hands
+    back the finished list instead. The iterable is still constructed the way
+    this Django's stock _fetch_all() constructs it, so cursor semantics
+    (server-side chunked reads on versions that use them) are unchanged.
+    """
+    if self._result_cache is None:
+        if _FETCH_ALL_CHUNKED:
+            iterable = self._iterable_class(self, chunked_fetch=True)
+        else:
+            iterable = self._iterable_class(self)
+        self._result_cache = _materialize(iterable)
+    if self._prefetch_related_lookups and not self._prefetch_done:
+        self._prefetch_related_objects()
+
+
+_MATERIALIZERS = {
+    ModelIterable: _model_list,
+    MintModelIterable: _model_list,
+    ValuesIterable: lambda it: _values_list(it, ValuesKind.DICT, ValuesIterable),
+    MintValuesIterable: lambda it: _values_list(it, ValuesKind.DICT, ValuesIterable),
+    ValuesListIterable: lambda it: _values_list(it, ValuesKind.TUPLE, ValuesListIterable),
+    MintValuesListIterable: lambda it: _values_list(it, ValuesKind.TUPLE, ValuesListIterable),
+    FlatValuesListIterable: lambda it: _values_list(it, ValuesKind.FLAT, FlatValuesListIterable),
+    MintFlatValuesListIterable: lambda it: _values_list(
+        it, ValuesKind.FLAT, FlatValuesListIterable
+    ),
+}

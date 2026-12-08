@@ -48,16 +48,17 @@ def execute_compiled(compiler, compiled, chunked_fetch, chunk_size):
     return result
 
 
-def execute_native(compiler, compiled, chunk_size):
+def execute_native(compiler, compiled, chunked_fetch, chunk_size):
     """(cursor, chunk_size, sentinel, col_count) for a native fetch_*() call.
 
-    Executes `compiled` with execute_sql()'s cursor error handling; the native
-    function then owns the fetchmany loop and the cursor close, mirroring
-    cursor_iter(). Use only for the non-chunked read path (server-side chunked
-    reads need the lazy Python loop in execute_compiled()).
+    Executes `compiled` with execute_sql()'s cursor handling (including the
+    chunked_cursor() choice when chunked_fetch); the native function then owns
+    the fetchmany loop and the cursor close, mirroring cursor_iter(). The
+    iterable's lazy chunked-read path still uses execute_compiled() - chunked
+    here is only for reads that materialise fully anyway (like _fetch_all()).
     """
     connection = compiler.connection
-    cursor = connection.cursor()
+    cursor = connection.chunked_cursor() if chunked_fetch else connection.cursor()
     try:
         cursor.execute(*compiled)
     except Exception as e:

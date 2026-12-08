@@ -31,7 +31,7 @@ def serialize(qs, chunk_size=2000):
         spec,
         plan.ops,
         plan.helpers,
-        execute_native(compiler, compiled, chunk_size),
+        execute_native(compiler, compiled, False, chunk_size),
     )
 
 
