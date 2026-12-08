@@ -1,8 +1,7 @@
 """When the fast path is provably identical to Model.from_db()."""
 
-from functools import wraps
 from inspect import getattr_static
-from weakref import WeakKeyDictionary
+from typing import NamedTuple
 
 from django.db.models import Model
 from django.db.models.fields.files import FileDescriptor, ImageFileDescriptor
@@ -24,31 +23,31 @@ _STOCK_INIT = Model.__init__
 _STOCK_FROM_DB = Model.from_db.__func__
 
 
-def _cache_per_model(func):
-    """functools.cache for a one-argument function of a model class.
+class ModelInfo(NamedTuple):
+    """Facts about a model class that dj_mint checks on every query."""
 
-    Weak so dynamically created models (isolate_apps, migrations) aren't leaked.
-    """
-    cache = WeakKeyDictionary()
-
-    @wraps(func)
-    def wrapper(model):
-        try:
-            return cache[model]
-        except KeyError:
-            result = cache[model] = func(model)
-            return result
-
-    return wrapper
+    class_reason: str | None  # why the class itself rules out the fast path
+    concrete_attnames: frozenset[str]
 
 
-@_cache_per_model
+def model_info(model):
+    """The model's ModelInfo, cached on its _meta (so it's freed with the class,
+    e.g. for dynamically created models)."""
+    meta = model._meta
+    try:
+        return meta._dj_mint_info
+    except AttributeError:
+        info = meta._dj_mint_info = ModelInfo(
+            _class_reason(model), frozenset(f.attname for f in meta.concrete_fields)
+        )
+        return info
+
+
 def concrete_attnames(model):
     """Concrete-field attnames of a model class."""
-    return frozenset(f.attname for f in model._meta.concrete_fields)
+    return model_info(model).concrete_attnames
 
 
-@_cache_per_model
 def _class_reason(model):
     """The part of model_reason() that only depends on the class itself."""
     if model.__new__ is not object.__new__:
@@ -59,6 +58,8 @@ def _class_reason(model):
         return "custom from_db"
     if model.__setattr__ is not object.__setattr__:
         return "custom __setattr__"
+    if model._meta.is_composite_pk:
+        return "composite pk"
     for f in model._meta.concrete_fields:
         desc = getattr_static(model, f.attname, None)
         if desc is not None and type(desc) not in _ALLOWED_DESCRIPTORS:
@@ -68,11 +69,14 @@ def _class_reason(model):
 
 def model_reason(model):
     """Why instances of `model` must be built by from_db(), or None."""
-    if reason := _class_reason(model):
+    if reason := model_info(model).class_reason:
         return reason
     # Signal listeners can be added at any time, so this one is never cached.
-    if pre_init.has_listeners(model) or post_init.has_listeners(model):
-        return "pre_init/post_init listeners"
+    # Most projects connect no pre_init/post_init receivers at all, and an empty
+    # receivers list is much cheaper to check than has_listeners().
+    for signal in (pre_init, post_init):
+        if signal.receivers and signal.has_listeners(model):
+            return "pre_init/post_init listeners"
     return None
 
 
@@ -100,6 +104,4 @@ def ineligible_reason(qs, allow_select_related=False, allow_annotations=False):
         return "explicit select list"
     if qs._known_related_objects:
         return "known related objects"
-    if model._meta.is_composite_pk:
-        return "composite pk"
     return None

@@ -58,6 +58,10 @@ class SerializeSpec(NamedTuple):
 
 
 _DJANGO_SETTER = "SQLCompiler.get_related_selections.<locals>."
+# local_setter_noop, and the non-unique remote_setter `lambda x, y: None`.
+_NOOP_SETTERS = frozenset({_DJANGO_SETTER + "local_setter_noop", _DJANGO_SETTER + "<lambda>"})
+_LOCAL_SETTER = _DJANGO_SETTER + "local_setter"
+_REMOTE_SETTER = _DJANGO_SETTER + "remote_setter"
 
 
 def setter_spec(setter):
@@ -69,15 +73,13 @@ def setter_spec(setter):
     """
     if getattr(setter, "__func__", None) is FieldCacheMixin.set_cached_value:
         return Setter(SetterKind.CACHE, setter.__self__.cache_name)
-    qualname = getattr(setter, "__qualname__", "")
-    # local_setter_noop, and the non-unique remote_setter `lambda x, y: None`.
-    if qualname in (_DJANGO_SETTER + "local_setter_noop", _DJANGO_SETTER + "<lambda>"):
+    if getattr(setter, "__qualname__", "") in _NOOP_SETTERS:
         return NOOP_SETTER
     if isinstance(setter, partial) and len(setter.args) == 1 and not setter.keywords:
         qualname = getattr(setter.func, "__qualname__", "")
-        if qualname == _DJANGO_SETTER + "local_setter":
+        if qualname == _LOCAL_SETTER:
             return Setter(SetterKind.REMOTE_CACHE, setter.args[0].remote_field.cache_name)
-        if qualname == _DJANGO_SETTER + "remote_setter":
+        if qualname == _REMOTE_SETTER:
             return Setter(SetterKind.SETATTR, setter.args[0])
     return Setter(SetterKind.CALL, setter)
 
@@ -90,7 +92,7 @@ def _root_columns(compiler):
     klass_info = compiler.klass_info
     select_fields = klass_info["select_fields"]
     start, end = select_fields[0], select_fields[-1] + 1
-    attnames = [col.target.attname for col, *_ in compiler.select[start:end]]
+    attnames = [s[0].target.attname for s in compiler.select[start:end]]
     return klass_info["model"], attnames, start, end
 
 
@@ -102,8 +104,9 @@ def _annotation_extras(compiler):
     if not annotations:
         return []
     ncols = len(compiler.select)
-    if any(type(col) is not int or not 0 <= col < ncols for col in annotations.values()):
-        return None
+    for col in annotations.values():
+        if type(col) is not int or not 0 <= col < ncols:
+            return None
     return list(annotations.items())
 
 
@@ -114,7 +117,7 @@ def _tree_shape_ok(compiler, model, attnames, start, end, related_infos, extras)
         start == 0
         and extras is not None
         and (end == len(compiler.select) or bool(related_infos) or bool(extras))
-        and set(attnames) <= concrete_attnames(model)
+        and concrete_attnames(model).issuperset(attnames)
     )
 
 
@@ -140,19 +143,21 @@ def _pk_position(model, attnames):
 
 
 # --- hydrate_tree specs -----------------------------------------------------------
+#
+# Callers must already have checked ineligible_reason(qs), which covers the
+# root model (klass_info["model"] is qs.model); related models are checked here.
 
 
 def plain_root_columns(compiler):
     """(model, attnames) when the select is exactly the base model's concrete
-    fields and the model can be hydrated natively, else None."""
+    fields, else None."""
     model, attnames, start, end = _root_columns(compiler)
     if (
         start != 0
         or end != len(compiler.select)
-        or not set(attnames) <= concrete_attnames(model)
+        or not concrete_attnames(model).issuperset(attnames)
         or compiler.annotation_col_map
         or compiler.klass_info.get("related_klass_infos")
-        or model_reason(model)
     ):
         return None
     return model, attnames
@@ -163,15 +168,13 @@ def root_spec(compiler, qs, db):
 
     Raises RuntimeError when the select shape is one we don't understand (a bug
     or a case ineligible_reason() didn't cover), and IneligibleError when a
-    model in the tree must hydrate the stock way.
+    related model must hydrate the stock way.
     """
     model, attnames, start, end = _root_columns(compiler)
     related_infos = compiler.klass_info.get("related_klass_infos") or ()
     extras = _annotation_extras(compiler)
     if not _tree_shape_ok(compiler, model, attnames, start, end, related_infos, extras):
         raise RuntimeError("dj_mint: unexpected select shape; please report with the queryset")
-    if reason := model_reason(model):
-        raise IneligibleError(f"{model.__name__}: {reason}")
     mode = fetch_mode(qs)
     return ModelSpec(
         model=model,
@@ -197,9 +200,8 @@ def flat_spec(compiler, qs, db):
         start != 0
         or extras is None
         or end + len(extras) != len(compiler.select)
-        or not set(attnames) <= concrete_attnames(model)
+        or not concrete_attnames(model).issuperset(attnames)
         or compiler.klass_info.get("related_klass_infos")
-        or model_reason(model)
     ):
         return None
     return ModelSpec(
@@ -219,10 +221,8 @@ def flat_spec(compiler, qs, db):
 def _related_spec(klass_info, select, db, mode):
     """ModelSpec for one related klass_info, recursively."""
     model = klass_info["model"]
-    if reason := model_reason(model):
+    if reason := model_reason(model):  # includes composite pks
         raise IneligibleError(f"related model {model.__name__}: {reason}")
-    if model._meta.is_composite_pk:
-        raise IneligibleError(f"related model {model.__name__}: composite pk")
     attnames, cols = _related_columns(klass_info, select)
     return ModelSpec(
         model=model,
