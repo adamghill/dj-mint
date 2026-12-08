@@ -3,7 +3,13 @@
 import pytest
 from django.db import connection
 
-from dj_mint._djmint import fetch_convert, fetch_hydrate, fetch_serialize, parse_spec
+from dj_mint._djmint import (
+    fetch_convert,
+    fetch_hydrate,
+    fetch_serialize,
+    hydrate_iter,
+    parse_spec,
+)
 from dj_mint.compiler import compile_query, execute_native
 from dj_mint.conversion import conversion_plan
 from dj_mint.specs import flat_spec, root_spec, serialize_root_spec
@@ -141,3 +147,50 @@ def test_parsed_spec_handles():
     c2, _ = _compiled(Book.objects.filter(pages__gt=0))
     h2, _ = flat_query_plan(c2, Book.objects.filter(pages__gt=0), "default")
     assert h1 is h2
+
+
+def test_hydrate_iter_lazy_chunks_and_close():
+    """RowIter fetches on demand: one fetchmany per next-batch, cursor closes
+    on exhaustion and when the iterator is abandoned."""
+    qs = Book.objects.order_by("pk")
+    compiler, compiled = _compiled(qs)
+    spec = flat_spec(compiler, qs, "default")
+    plan = conversion_plan(compiler)
+
+    fetch = execute_native(compiler, compiled, True, 50)
+    cursor = fetch[0]
+    it = hydrate_iter(fetch, spec, plan.ops, plan.helpers)
+    first = next(iter(it))  # pulls the first 50-row chunk, emits one object
+    assert first.pk == qs[0].pk
+    rest = list(it)
+    assert len(rest) == Book.objects.count() - 1
+    with pytest.raises(Exception, match="closed"):
+        cursor.fetchall()  # exhausted -> cursor_iter's close ran
+    with pytest.raises(StopIteration):
+        next(it)
+
+    # Abandoned mid-stream: the cursor is closed too (the Drop impl).
+    fetch2 = execute_native(*_compiled(qs), True, 50)
+    cursor2 = fetch2[0]
+    it2 = hydrate_iter(fetch2, spec, plan.ops, plan.helpers)
+    next(iter(it2))
+    del it2
+    import gc
+
+    gc.collect()
+    with pytest.raises(Exception, match="closed"):
+        cursor2.fetchall()
+
+
+def test_hydrate_iter_row_error_closes():
+    cursor = connection.cursor()
+    cursor.execute("SELECT 1, 2")
+    sentinel = connection.features.empty_fetchmany_value
+    qs = Author.objects.all()
+    compiler, _ = _compiled(qs)
+    spec = flat_spec(compiler, qs, "default")  # wants 3 cols; rows have 2
+    it = hydrate_iter((cursor, 100, sentinel, None), spec, [0] * len(spec.cols), [])
+    with pytest.raises(ValueError, match="row has 2 values"):
+        next(iter(it))
+    with pytest.raises(Exception, match="closed"):
+        cursor.fetchall()

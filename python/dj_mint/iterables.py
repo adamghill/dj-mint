@@ -17,7 +17,13 @@ from django.db.models.query import (
     ValuesListIterable,
 )
 
-from ._djmint import convert_rows, fetch_convert, fetch_hydrate, hydrate_tree
+from ._djmint import (
+    convert_iter,
+    fetch_convert,
+    fetch_hydrate,
+    hydrate_iter,
+    hydrate_tree,
+)
 from .compiler import compile_query, execute_compiled, execute_native
 from .conversion import (
     PASS,
@@ -166,12 +172,15 @@ class MintModelIterable(HydrateOnlyModelIterable):
             return
         spec, plan, compiler, compiled = planned
         if self.chunked_fetch and compiler.connection.features.can_use_chunked_reads:
-            # Server-side chunked reads: keep the lazy per-chunk loop so cursor
-            # lifetime and fetch timing match stock exactly.
-            for row_chunk in execute_compiled(
-                compiler, compiled, self.chunked_fetch, self.chunk_size
-            ):
-                yield from hydrate_tree(spec, row_chunk, plan.ops, plan.helpers)
+            # Server-side chunked reads: RowIter keeps stock's laziness - the
+            # cursor is created+executed on the first next() (inside this
+            # generator), chunks are fetched on demand, close on exhaustion.
+            yield from hydrate_iter(
+                execute_native(compiler, compiled, self.chunked_fetch, self.chunk_size),
+                spec,
+                plan.ops,
+                plan.helpers,
+            )
         else:
             yield from fetch_hydrate(
                 spec,
@@ -254,10 +263,13 @@ def _values_iter(kind, stock_cls):
             return
         keys, plan, compiler, compiled = planned
         if self.chunked_fetch and compiler.connection.features.can_use_chunked_reads:
-            for row_chunk in execute_compiled(
-                compiler, compiled, self.chunked_fetch, self.chunk_size
-            ):
-                yield from convert_rows(kind, keys, row_chunk, plan.ops, plan.helpers)
+            yield from convert_iter(
+                execute_native(compiler, compiled, self.chunked_fetch, self.chunk_size),
+                kind,
+                keys,
+                plan.ops,
+                plan.helpers,
+            )
         else:
             yield from fetch_convert(
                 kind,

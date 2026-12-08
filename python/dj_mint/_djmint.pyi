@@ -53,3 +53,22 @@ def fetch_serialize(
     helpers: list[Any],
     fetch: tuple,
 ) -> list[Any]: ...
+def hydrate_iter(
+    fetch: tuple,
+    root_spec: tuple | ParsedModelSpec,
+    ops: list[int],
+    helpers: list[Any],
+) -> Any: ...  # lazy iterator: fetchmany chunks pulled per __next__
+def convert_iter(
+    fetch: tuple,
+    kind: int,
+    keys: list[str],
+    ops: list[int],
+    helpers: list[Any],
+) -> Any: ...
+def serialize_iter(
+    fetch: tuple,
+    root_spec: tuple,
+    ops: list[int],
+    helpers: list[Any],
+) -> Any: ...
