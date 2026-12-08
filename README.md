@@ -99,6 +99,7 @@ worst case lands within a few tens of microseconds of stock.
 ```bash
 uv run python django_orm_bench.py                        # SQLite
 uv run python django_orm_bench.py --db-url postgres:///benchdb
+uv run python django_orm_bench.py --db-url 'postgres://postgres@%2Ftmp/benchdb'  # %2Fhost = Unix socket (lower latency noise)
 just bench-djox                                          # adds a djox column
 ```
 

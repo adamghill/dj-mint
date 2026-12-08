@@ -53,13 +53,14 @@ import json
 import os
 import platform
 import pstats
+import random
 import statistics
 import sys
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 BASELINE = "list_qs"
 VARIANT_ORDER = [
@@ -133,7 +134,7 @@ def setup_django(args):
             "NAME": u.path.lstrip("/"),
             "USER": u.username or "",
             "PASSWORD": u.password or "",
-            "HOST": u.hostname or "",
+            "HOST": unquote(u.hostname or ""),  # %2Ftmp -> /tmp (Unix socket)
             "PORT": str(u.port or ""),
         }
         databases["default"] = db
@@ -435,20 +436,49 @@ def check_query_count(variants, db):
 # -------------------------------------------------------------------- timing
 
 
-def time_it(fn, repeats, warmup, no_gc):
-    for _ in range(warmup):
-        fn()
-    times = []
-    for _ in range(repeats):
-        gc.collect()
-        if no_gc:
-            gc.disable()
+def calls_per_sample(fn, min_sample_s):
+    """How many calls make one sample last at least min_sample_s (like timeit's autorange)."""
+    number = 1
+    while True:
         t0 = time.perf_counter()
-        fn()
-        dt = time.perf_counter() - t0
-        if no_gc:
-            gc.enable()
-        times.append(dt)
+        for _ in range(number):
+            fn()
+        if time.perf_counter() - t0 >= min_sample_s:
+            return number
+        number *= 2
+
+
+def time_interleaved(fns, repeats, warmup, no_gc, min_sample_s):
+    """Per-call times for each of fns ({name: callable}), as lists of `repeats` samples.
+
+    Each sample averages a batch of calls, so a sub-millisecond query isn't
+    dominated by timer and scheduling jitter, and the variants take turns
+    round by round, so drift over the run (thermals, DB caches, other load)
+    affects them all equally instead of whichever ran last. The order is
+    shuffled every round so no variant always runs right after the same
+    neighbour (e.g. one that leaves the GC or the connection in a given state).
+    """
+    for fn in fns.values():
+        for _ in range(warmup):
+            fn()
+    numbers = {name: calls_per_sample(fn, min_sample_s) for name, fn in fns.items()}
+    times = {name: [] for name in fns}
+    order = list(fns)
+    shuffle = random.Random(0).shuffle
+    for _ in range(repeats):
+        shuffle(order)
+        for name in order:
+            fn, number = fns[name], numbers[name]
+            gc.collect()
+            if no_gc:
+                gc.disable()
+            t0 = time.perf_counter()
+            for _ in range(number):
+                fn()
+            dt = time.perf_counter() - t0
+            if no_gc:
+                gc.enable()
+            times[name].append(dt / number)
     return times
 
 
@@ -462,11 +492,21 @@ def summarize(times, n):
         "us_per_row": med / n * 1e6,
         "repeats": len(times),
         "rows": n,
+        "samples_ms": [t * 1e3 for t in times],
     }
 
 
+def paired_ratio(base, other):
+    """How many times faster `other` is than `base`: the median of per-round
+    ratios. time_interleaved() runs every variant once per round, so pairing
+    samples from the same round cancels drift that affects both (database
+    latency, CPU frequency, background load) instead of comparing medians
+    taken at different moments."""
+    return statistics.median(b / o for b, o in zip(base["samples_ms"], other["samples_ms"], strict=True))
+
+
 def _row(label, r, base):
-    ratio = f"{base['median_ms'] / r['median_ms']:.2f}x" if base else "-"
+    ratio = f"{paired_ratio(base, r):.2f}x" if base else "-"
     return f"  {label:<24}{r['median_ms']:>10.2f}{r['min_ms']:>9.2f}{r['us_per_row']:>9.2f}  {ratio:>10}"
 
 
@@ -501,12 +541,12 @@ def print_table(workload, res, verbose, verified):
             continue
         line = f"  {label:<20}{res[dj]['median_ms']:>12.2f}"
         if mint in res:
-            line += f"{res[mint]['median_ms']:>12.2f}{res[dj]['median_ms'] / res[mint]['median_ms']:>9.2f}x"
+            line += f"{res[mint]['median_ms']:>12.2f}{paired_ratio(res[dj], res[mint]):>9.2f}x"
         else:
             line += f"{'-':>12}{'-':>10}"
         if has_djox:
             if djox in res:
-                line += f"{res[djox]['median_ms']:>12.2f}{res[dj]['median_ms'] / res[djox]['median_ms']:>9.2f}x"
+                line += f"{res[djox]['median_ms']:>12.2f}{paired_ratio(res[dj], res[djox]):>9.2f}x"
             else:
                 line += f"{'-':>12}{'-':>10}"
         print(line)
@@ -563,6 +603,12 @@ def main():
     p.add_argument("--rows", default="100,10000", help="comma-separated row counts to benchmark (default 100,10000)")
     p.add_argument("--repeats", type=int, default=15)
     p.add_argument("--warmup", type=int, default=3)
+    p.add_argument(
+        "--min-sample-ms",
+        type=float,
+        default=20,
+        help="each sample times enough calls to last at least this long (default 20)",
+    )
     p.add_argument("--no-gc", action="store_true", help="disable the GC while timing (isolates pure CPU cost)")
     p.add_argument("--settings", help="your Django settings module (use your own database)")
     p.add_argument("--model", help="app_label.Model to benchmark from your own database (needs --settings)")
@@ -627,12 +673,9 @@ def main():
                 if qc != 1:
                     print(f"note: {wname} list_qs ran {qc} queries (expected 1); results include that cost")
 
-                res = {}
-                for vname in VARIANT_ORDER:
-                    if vname not in variants:
-                        continue
-                    key = f"{wname}/{vname}"
-                    if args.profile == key:
+                names = [v for v in VARIANT_ORDER if v in variants]
+                for vname in names:
+                    if args.profile == f"{wname}/{vname}":
                         pr = cProfile.Profile()
                         pr.enable()
                         for _ in range(max(args.repeats // 3, 3)):
@@ -641,9 +684,16 @@ def main():
                         s = io.StringIO()
                         pstats.Stats(pr, stream=s).sort_stats("tottime").print_stats(18)
                         print(s.getvalue())
-                    times = time_it(variants[vname], args.repeats, args.warmup, args.no_gc)
-                    res[vname] = summarize(times, len(rows))
-                    results[key] = res[vname]
+                times = time_interleaved(
+                    {v: variants[v] for v in names},
+                    args.repeats,
+                    args.warmup,
+                    args.no_gc,
+                    args.min_sample_ms / 1e3,
+                )
+                res = {v: summarize(times[v], len(rows)) for v in names}
+                for vname, r in res.items():
+                    results[f"{wname}/{vname}"] = r
                 print_table(name, res, args.verbose, verified)
                 print_attribution(res, args.verbose)
     finally:
@@ -662,6 +712,7 @@ def main():
             "vendor": connection.vendor,
             "rows": row_counts,
             "repeats": args.repeats,
+            "min_sample_ms": args.min_sample_ms,
             "no_gc": args.no_gc,
             "label": args.label,
         }
