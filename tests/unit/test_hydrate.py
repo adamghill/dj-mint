@@ -4,7 +4,7 @@ import pytest
 from django.db.models import Count, F, FilteredRelation, Q
 
 import dj_mint
-from helpers import assert_same_as_stock, stock, tree
+from helpers import assert_same_as_stock, state, stock, tree
 from testapp.models import Attachment, Author, Book, CustomInit, Profile
 
 
@@ -83,6 +83,23 @@ def test_file_field_takes_fast_path():
 def test_custom_init_falls_back():
     assert dj_mint.ineligible_reason(CustomInit.objects.all()) == "custom __init__"
     assert all(o.custom for o in CustomInit.objects.all())
+
+
+def test_post_execute_fallback_strict(monkeypatch):
+    # conftest sets dj_mint.STRICT; the iterables must read it from the package
+    monkeypatch.setattr("dj_mint.iterables.flat_spec", lambda *a: None)
+    with pytest.raises(RuntimeError, match="post-execute fallback"):
+        list(Book.objects.all())
+
+
+def test_post_execute_fallback_reruns_stock(monkeypatch):
+    with stock():
+        expected = [state(b) for b in Book.objects.all()]
+    monkeypatch.setattr("dj_mint.iterables.flat_spec", lambda *a: None)
+    monkeypatch.setattr(dj_mint, "STRICT", False)
+    it = dj_mint.MintModelIterable(Book.objects.all())
+    assert [state(b) for b in it] == expected
+    assert it.last_reason == "post-execute fallback: unexpected select shape"
 
 
 def test_save_roundtrip():

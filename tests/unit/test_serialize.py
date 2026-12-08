@@ -56,6 +56,14 @@ def test_annotations_as_keys():
     assert list(rows[0]) == ["id", "name", "city", "n"]
 
 
+def test_inexpressible_shape_raises_ineligible_error():
+    qs = Book.objects.extra(select={"one": "1"})
+    with pytest.raises(dj_mint.IneligibleError):
+        list(dj_mint.serialize(qs))
+    with pytest.raises(dj_mint.IneligibleError):
+        list(dj_mint.MintQuerySet(model=Book).extra(select={"one": "1"}).serialize())
+
+
 def test_to_json_matches_django_encoder():
     qs = Book.objects.select_related("author")[:10]
     rows = list(dj_mint.serialize(qs))
