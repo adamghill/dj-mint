@@ -86,3 +86,61 @@ def test_get_select_runs_once(name, monkeypatch):
     monkeypatch.setattr(SQLCompiler, "get_select", counting)
     SHAPES[name]()
     assert len(calls) == 1
+
+
+def test_iterator_reuses_compiled_sql(monkeypatch):
+    """Repeating iterator() on the same queryset compiles once; a changed
+    query recompiles. The per-query cache exists because iterator() bypasses
+    _result_cache."""
+    calls = []
+    as_sql = SQLCompiler.as_sql
+
+    def counting(self, *args, **kwargs):
+        calls.append(self)
+        return as_sql(self, *args, **kwargs)
+
+    monkeypatch.setattr(SQLCompiler, "as_sql", counting)
+    qs = Book.objects.select_related("author").order_by("pk")
+    rows1 = list(qs.iterator())
+    assert len(calls) == 1
+    rows2 = list(qs.iterator())
+    assert [b.pk for b in rows2] == [b.pk for b in rows1]
+    assert len(calls) == 1  # fingerprint hit: get_compiler + as_sql skipped
+
+    # In-place query mutation must invalidate: same Query object, new SQL.
+    qs.query.add_q(Q(pages__lt=0), "and")
+    rows3 = list(qs.iterator())
+    assert rows3 == []
+    assert len(calls) == 2
+
+    # And limit changes.
+    qs2 = Book.objects.order_by("pk")
+    list(qs2.iterator())
+    qs2.query.set_limits(0, 1)
+    assert len(list(qs2.iterator())) == 1
+
+
+def test_iterator_compile_cache_is_per_query():
+    """A cache entry lives on its Query object; clones and other querysets
+    don't share it."""
+    qs1 = Book.objects.order_by("pk")
+    qs2 = Book.objects.order_by("pk")
+    list(qs1.iterator())
+    assert qs1.query._dj_mint_compile is not None
+    assert not hasattr(qs2.query, "_dj_mint_compile")
+    list(qs1.filter(pages__gte=0).iterator())  # a clone: separate Query
+    assert qs1.query._dj_mint_compile is not None
+
+
+def test_iterator_compile_cache_matches_stock_results():
+    for qs in (
+        Book.objects.all(),
+        Book.objects.select_related("author"),
+        Book.objects.filter(pages__gt=0).order_by("-pages"),
+        Book.objects.values("id", "title"),
+    ):
+        with stock():
+            expected = [b.pk if hasattr(b, "pk") else b for b in qs.iterator()]
+        for _ in range(3):  # cache warm, hit, hit
+            got = [b.pk if hasattr(b, "pk") else b for b in qs.iterator()]
+            assert got == expected
