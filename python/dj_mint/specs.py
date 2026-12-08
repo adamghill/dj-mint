@@ -1,0 +1,295 @@
+"""Specs describing a compiled query's column layout to the native module.
+
+The Python side walks klass_info["related_klass_infos"] the way
+RelatedPopulator does; the native side reads the specs by position, so the
+NamedTuple field order is part of the contract with src/lib.rs.
+"""
+
+from enum import IntEnum
+from functools import partial
+from typing import Any, NamedTuple
+
+from django.db.models.base import ModelState
+from django.db.models.fields.mixins import FieldCacheMixin
+
+from .eligibility import concrete_attnames, fetch_mode, model_reason
+from .exceptions import IneligibleError
+from .hydration import state_proto
+
+
+class SetterKind(IntEnum):
+    NOOP = 0
+    CACHE = 1  # target._state.fields_cache[name] = value
+    CALL = 2  # payload(target, value)
+    REMOTE_CACHE = 3  # if value: value._state.fields_cache[name] = target
+    SETATTR = 4  # setattr(value, name, target)
+
+
+class Setter(NamedTuple):
+    kind: SetterKind
+    payload: Any = None
+
+
+NOOP_SETTER = Setter(SetterKind.NOOP)
+
+
+class ModelSpec(NamedTuple):
+    """One model in a hydrate_tree() layout."""
+
+    model: type
+    attnames: list[str]
+    cols: list[int]  # absolute row indexes, parallel to attnames
+    pk_pos: int  # index into cols of the pk used for the NULL check; -1 for the root
+    children: tuple["ModelSpec", ...]
+    local: Setter
+    remote: Setter
+    state_cls: type
+    state_proto: dict
+    extras: list[tuple[str, int]]  # (name, col) from annotation_col_map
+
+
+class SerializeSpec(NamedTuple):
+    """One dict in a serialize_tree() layout."""
+
+    keys: list[str]
+    cols: list[int]
+    pk_pos: int
+    children: tuple[tuple[str, "SerializeSpec"], ...]
+
+
+_DJANGO_SETTER = "SQLCompiler.get_related_selections.<locals>."
+
+
+def setter_spec(setter):
+    """Map a RelatedPopulator setter to its native Setter.
+
+    Filtered relations use `partial(local_setter, final_field)` (REMOTE_CACHE)
+    and `partial(remote_setter, name)` (SETATTR); anything unrecognised is
+    called as-is.
+    """
+    if getattr(setter, "__func__", None) is FieldCacheMixin.set_cached_value:
+        return Setter(SetterKind.CACHE, setter.__self__.cache_name)
+    qualname = getattr(setter, "__qualname__", "")
+    # local_setter_noop, and the non-unique remote_setter `lambda x, y: None`.
+    if qualname in (_DJANGO_SETTER + "local_setter_noop", _DJANGO_SETTER + "<lambda>"):
+        return NOOP_SETTER
+    if isinstance(setter, partial) and len(setter.args) == 1 and not setter.keywords:
+        qualname = getattr(setter.func, "__qualname__", "")
+        if qualname == _DJANGO_SETTER + "local_setter":
+            return Setter(SetterKind.REMOTE_CACHE, setter.args[0].remote_field.cache_name)
+        if qualname == _DJANGO_SETTER + "remote_setter":
+            return Setter(SetterKind.SETATTR, setter.args[0])
+    return Setter(SetterKind.CALL, setter)
+
+
+# --- column layout -------------------------------------------------------------
+
+
+def _root_columns(compiler):
+    """(model, attnames, start, end) for the base model's columns."""
+    klass_info = compiler.klass_info
+    select_fields = klass_info["select_fields"]
+    start, end = select_fields[0], select_fields[-1] + 1
+    attnames = [col.target.attname for col, *_ in compiler.select[start:end]]
+    return klass_info["model"], attnames, start, end
+
+
+def _annotation_extras(compiler):
+    """(name, col) pairs for selected annotations, or None if the map has a
+    shape we don't understand. Mirrors ModelIterable's
+    `setattr(obj, name, row[col])` loop."""
+    annotations = compiler.annotation_col_map
+    if not annotations:
+        return []
+    ncols = len(compiler.select)
+    if any(type(col) is not int or not 0 <= col < ncols for col in annotations.values()):
+        return None
+    return list(annotations.items())
+
+
+def _tree_shape_ok(compiler, model, attnames, start, end, related_infos, extras):
+    """The select is the root's concrete fields first, then related models and
+    annotations."""
+    return (
+        start == 0
+        and extras is not None
+        and (end == len(compiler.select) or bool(related_infos) or bool(extras))
+        and set(attnames) <= concrete_attnames(model)
+    )
+
+
+def _related_columns(klass_info, select):
+    """(attnames, cols) for a related model, mirroring RelatedPopulator.__init__."""
+    model = klass_info["model"]
+    select_fields = klass_info.get("select_fields") or ()
+    if not select_fields:
+        raise IneligibleError(f"related model {model.__name__}: no select fields")
+    if klass_info["from_parent"]:
+        indexes = {select[i][0].target.attname: i for i in select_fields}
+        attnames = [f.attname for f in model._meta.concrete_fields if f.attname in indexes]
+        return attnames, [indexes[a] for a in attnames]
+    cols = list(range(select_fields[0], select_fields[-1] + 1))
+    return [select[i][0].target.attname for i in cols], cols
+
+
+def _pk_position(model, attnames):
+    try:
+        return attnames.index(model._meta.pk_fields[0].attname)
+    except ValueError:
+        raise IneligibleError(f"related model {model.__name__}: pk not in select") from None
+
+
+# --- hydrate_tree specs -----------------------------------------------------------
+
+
+def plain_root_columns(compiler):
+    """(model, attnames) when the select is exactly the base model's concrete
+    fields and the model can be hydrated natively, else None."""
+    model, attnames, start, end = _root_columns(compiler)
+    if (
+        start != 0
+        or end != len(compiler.select)
+        or not set(attnames) <= concrete_attnames(model)
+        or compiler.annotation_col_map
+        or compiler.klass_info.get("related_klass_infos")
+        or model_reason(model)
+    ):
+        return None
+    return model, attnames
+
+
+def root_spec(compiler, qs, db):
+    """ModelSpec for the base model + select_related() tree.
+
+    Raises RuntimeError when the select shape is one we don't understand (a bug
+    or a case ineligible_reason() didn't cover), and IneligibleError when a
+    model in the tree must hydrate the stock way.
+    """
+    model, attnames, start, end = _root_columns(compiler)
+    related_infos = compiler.klass_info.get("related_klass_infos") or ()
+    extras = _annotation_extras(compiler)
+    if not _tree_shape_ok(compiler, model, attnames, start, end, related_infos, extras):
+        raise RuntimeError("dj_mint: unexpected select shape; please report with the queryset")
+    if reason := model_reason(model):
+        raise IneligibleError(f"{model.__name__}: {reason}")
+    mode = fetch_mode(qs)
+    return ModelSpec(
+        model=model,
+        attnames=attnames,
+        cols=list(range(start, end)),
+        pk_pos=-1,
+        children=tuple(_related_spec(k, compiler.select, db, mode) for k in related_infos),
+        local=NOOP_SETTER,
+        remote=NOOP_SETTER,
+        state_cls=ModelState,
+        state_proto=state_proto(db, mode),
+        extras=extras,
+    )
+
+
+def flat_spec(compiler, qs, db):
+    """Root-only ModelSpec when there's no select_related(), so conversion +
+    hydration still share hydrate_tree's code path; None if the select has a
+    shape we don't understand."""
+    model, attnames, start, end = _root_columns(compiler)
+    extras = _annotation_extras(compiler)
+    if (
+        start != 0
+        or extras is None
+        or end + len(extras) != len(compiler.select)
+        or not set(attnames) <= concrete_attnames(model)
+        or compiler.klass_info.get("related_klass_infos")
+        or model_reason(model)
+    ):
+        return None
+    return ModelSpec(
+        model=model,
+        attnames=attnames,
+        cols=list(range(start, end)),
+        pk_pos=-1,
+        children=(),
+        local=NOOP_SETTER,
+        remote=NOOP_SETTER,
+        state_cls=ModelState,
+        state_proto=state_proto(db, fetch_mode(qs)),
+        extras=extras,
+    )
+
+
+def _related_spec(klass_info, select, db, mode):
+    """ModelSpec for one related klass_info, recursively."""
+    model = klass_info["model"]
+    if reason := model_reason(model):
+        raise IneligibleError(f"related model {model.__name__}: {reason}")
+    if model._meta.is_composite_pk:
+        raise IneligibleError(f"related model {model.__name__}: composite pk")
+    attnames, cols = _related_columns(klass_info, select)
+    return ModelSpec(
+        model=model,
+        attnames=attnames,
+        cols=cols,
+        pk_pos=_pk_position(model, attnames),
+        children=tuple(
+            _related_spec(k, select, db, mode) for k in klass_info.get("related_klass_infos", ())
+        ),
+        local=setter_spec(klass_info["local_setter"]),
+        remote=setter_spec(klass_info["remote_setter"]),
+        state_cls=ModelState,
+        state_proto=state_proto(db, mode),
+        extras=[],
+    )
+
+
+# --- serialize_tree specs ---------------------------------------------------------
+
+
+def _child_key(klass_info):
+    """The attribute the parent exposes the related object under: the
+    FilteredRelation alias (remote SETATTR), else the local setter's
+    cache_name (forward FK / reverse one-to-one), else field.name."""
+    remote = setter_spec(klass_info["remote_setter"])
+    if remote.kind is SetterKind.SETATTR:
+        return remote.payload
+    local = setter_spec(klass_info["local_setter"])
+    if local.kind is SetterKind.CACHE:
+        return local.payload
+    return klass_info["field"].name
+
+
+def _serialize_children(related_infos, select):
+    return tuple((_child_key(k), _serialize_related_spec(k, select)) for k in related_infos)
+
+
+def _serialize_related_spec(klass_info, select):
+    model = klass_info["model"]
+    if model._meta.is_composite_pk:
+        raise IneligibleError(f"related model {model.__name__}: composite pk")
+    attnames, cols = _related_columns(klass_info, select)
+    return SerializeSpec(
+        keys=attnames,
+        cols=cols,
+        pk_pos=_pk_position(model, attnames),
+        children=_serialize_children(klass_info.get("related_klass_infos", ()), select),
+    )
+
+
+def serialize_root_spec(compiler):
+    """SerializeSpec for the root model + select_related() tree.
+
+    Output keys are field attnames, matching values() output; annotations
+    follow as extra keys.
+    """
+    model, attnames, start, end = _root_columns(compiler)
+    related_infos = compiler.klass_info.get("related_klass_infos") or ()
+    extras = _annotation_extras(compiler)
+    if (
+        not _tree_shape_ok(compiler, model, attnames, start, end, related_infos, extras)
+        or model._meta.is_composite_pk
+    ):
+        raise IneligibleError("unexpected select shape")
+    return SerializeSpec(
+        keys=[*attnames, *(name for name, _ in extras)],
+        cols=[*range(start, end), *(col for _, col in extras)],
+        pk_pos=-1,
+        children=_serialize_children(related_infos, compiler.select),
+    )

@@ -8,8 +8,10 @@ baseline in the same process and CI run - no stored timing constants needed.
 
 import pytest
 from django.db.models import Count
+from django.db.models.base import ModelState
 
 import dj_mint
+from dj_mint.hydration import state_proto
 from testapp.models import Author, Book
 
 # --- end-to-end (includes driver + converters; the ratio is the signal) ------
@@ -76,7 +78,5 @@ def _synthetic_rows(n=5000):
 def test_hydrate_flat_synthetic(benchmark, data):
     attnames = [f.attname for f in Book._meta.concrete_fields]
     rows = _synthetic_rows()
-    from django.db.models.base import ModelState
-
-    proto = dj_mint._state_proto("default", None)
+    proto = state_proto("default")
     benchmark(lambda: dj_mint.hydrate_rust(Book, attnames, rows, ModelState, proto))

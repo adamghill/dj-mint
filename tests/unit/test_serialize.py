@@ -79,6 +79,6 @@ def test_to_json_custom_encoder():
 )
 def test_mint_queryset_serialize_fallback_same_shape(make, monkeypatch):
     expected = list(dj_mint.serialize(make(Author.objects.order_by("pk"))))
-    monkeypatch.setattr(dj_mint, "_conversion_plan", lambda *a, **k: None)
+    monkeypatch.setattr("dj_mint.serialization.conversion_plan", lambda compiler: None)
     rows = list(make(dj_mint.MintQuerySet(model=Author).order_by("pk")).serialize())
     assert rows == expected

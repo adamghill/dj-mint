@@ -1,0 +1,66 @@
+"""Queryset -> dicts / JSON without building model instances."""
+
+import json
+
+from django.core.serializers.json import DjangoJSONEncoder
+
+from ._djmint import serialize_tree
+from .conversion import conversion_plan
+from .exceptions import IneligibleError
+from .specs import serialize_root_spec
+
+
+def serialize(qs, chunk_size=2000):
+    """Queryset -> list of dicts, emitted in Rust straight from raw rows.
+
+    select_related() relations become nested dicts keyed by the relation name.
+    Eligibility rules are the model-free subset of MintModelIterable's (no
+    instances are created, so __init__/from_db/descriptors don't matter) - the
+    query shape still has to be the plain concrete-field select the spec
+    understands; anything else raises IneligibleError. Callers wanting
+    guaranteed fallback should use MintQuerySet.serialize() instead.
+    """
+    compiler = qs.query.get_compiler(using=qs.db)
+    compiler.setup_query()
+    spec = serialize_root_spec(compiler)
+    if (plan := conversion_plan(compiler)) is None:
+        raise IneligibleError("conversion plan cannot reproduce apply_converters()")
+    for row_chunk in compiler.execute_sql(chunk_size=chunk_size):
+        yield from serialize_tree(spec, row_chunk, plan.ops, plan.helpers)
+
+
+def to_json(qs, chunk_size=2000, *, encoder=None, **json_kw):
+    """Queryset -> JSON string. serialize() + json.dumps(DjangoJSONEncoder).
+
+    encoder: optional callable(list[dict]) -> str|bytes, for a faster codec
+    without adding a dependency, e.g.
+        dj_mint.to_json(qs, encoder=lambda r: orjson.dumps(r, default=str))
+    orjson handles datetime/UUID natively and `default=str` covers Decimal
+    the same way DjangoJSONEncoder does (~7x faster than json.dumps here).
+    """
+    rows = list(serialize(qs, chunk_size=chunk_size))
+    if encoder is not None:
+        return encoder(rows)
+    json_kw.setdefault("cls", DjangoJSONEncoder)
+    return json.dumps(rows, **json_kw)
+
+
+_MISSING = object()
+
+
+def dictify(obj, spec):
+    """Build a serialize()-shaped dict from a hydrated object, using the same
+    spec the Rust emitter uses - so the fallback path can't change the output
+    shape."""
+    src = obj.__dict__
+    out = {}
+    for key in spec.keys:
+        value = src.get(key, _MISSING)
+        out[key] = getattr(obj, key) if value is _MISSING else value
+    cache = obj._state.fields_cache
+    for name, child in spec.children:
+        related = cache.get(name, _MISSING)
+        if related is _MISSING:
+            related = getattr(obj, name, None)
+        out[name] = None if related is None else dictify(related, child)
+    return out

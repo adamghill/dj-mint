@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 
 import dj_mint
+from dj_mint.hydration import state_proto
 
 
 @contextmanager
@@ -58,7 +59,7 @@ def attnames(model):
 
 
 def proto():
-    return dj_mint._state_proto("default", None)
+    return state_proto("default")
 
 
 # Book row: id, title, pages, doc, flag, author_id; then Author: id, name, city.

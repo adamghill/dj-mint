@@ -1,0 +1,105 @@
+"""When the fast path is provably identical to Model.from_db()."""
+
+from functools import wraps
+from inspect import getattr_static
+from weakref import WeakKeyDictionary
+
+from django.db.models import Model
+from django.db.models.fields.files import FileDescriptor, ImageFileDescriptor
+from django.db.models.fields.related_descriptors import ForeignKeyDeferredAttribute
+from django.db.models.query_utils import DeferredAttribute
+from django.db.models.signals import post_init, pre_init
+
+# Descriptors whose __set__ on a fresh instance is exactly a __dict__ write.
+# (ImageFileDescriptor only does extra work when the attribute already had a
+# value; dimension fields are handled by a post_init listener, which already
+# forces the stock path.)
+_ALLOWED_DESCRIPTORS = (
+    DeferredAttribute,
+    ForeignKeyDeferredAttribute,
+    FileDescriptor,
+    ImageFileDescriptor,
+)
+_STOCK_INIT = Model.__init__
+_STOCK_FROM_DB = Model.from_db.__func__
+
+
+def _cache_per_model(func):
+    """functools.cache for a one-argument function of a model class.
+
+    Weak so dynamically created models (isolate_apps, migrations) aren't leaked.
+    """
+    cache = WeakKeyDictionary()
+
+    @wraps(func)
+    def wrapper(model):
+        try:
+            return cache[model]
+        except KeyError:
+            result = cache[model] = func(model)
+            return result
+
+    return wrapper
+
+
+@_cache_per_model
+def concrete_attnames(model):
+    """Concrete-field attnames of a model class."""
+    return frozenset(f.attname for f in model._meta.concrete_fields)
+
+
+@_cache_per_model
+def _class_reason(model):
+    """The part of model_reason() that only depends on the class itself."""
+    if model.__new__ is not object.__new__:
+        return "custom __new__"
+    if model.__init__ is not _STOCK_INIT:
+        return "custom __init__"
+    if getattr(model.from_db, "__func__", None) is not _STOCK_FROM_DB:
+        return "custom from_db"
+    if model.__setattr__ is not object.__setattr__:
+        return "custom __setattr__"
+    for f in model._meta.concrete_fields:
+        desc = getattr_static(model, f.attname, None)
+        if desc is not None and type(desc) not in _ALLOWED_DESCRIPTORS:
+            return f"custom descriptor on {f.attname}: {type(desc).__name__}"
+    return None
+
+
+def model_reason(model):
+    """Why instances of `model` must be built by from_db(), or None."""
+    if reason := _class_reason(model):
+        return reason
+    # Signal listeners can be added at any time, so this one is never cached.
+    if pre_init.has_listeners(model) or post_init.has_listeners(model):
+        return "pre_init/post_init listeners"
+    return None
+
+
+def fetch_mode(qs):
+    """QuerySet fetch mode (Django 6.1+); None on older Django."""
+    return getattr(qs, "_fetch_mode", None)
+
+
+def ineligible_reason(qs, allow_select_related=False, allow_annotations=False):
+    """Return why this queryset must use stock ModelIterable, or None if the fast path is safe."""
+    model, query = qs.model, qs.query
+    if reason := model_reason(model):
+        return reason
+    if getattr(fetch_mode(qs), "track_peers", False):
+        return "fetch mode tracks peers"
+    if query.select_related and not allow_select_related:
+        return "select_related"
+    if query.annotation_select and not allow_annotations:
+        return "annotations"
+    if query.extra:
+        return "extra()"
+    if query.combinator:
+        return "union/intersection/difference"
+    if query.select or not query.default_cols:
+        return "explicit select list"
+    if qs._known_related_objects:
+        return "known related objects"
+    if model._meta.is_composite_pk:
+        return "composite pk"
+    return None
