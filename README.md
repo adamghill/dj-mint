@@ -223,8 +223,8 @@ cargo fmt --check && cargo clippy -- -D warnings
 
 Layout:
 
-- `src/lib.rs` — `hydrate`, `hydrate_tree`, `convert_rows`, `serialize_tree` (PyO3, unsafe CPython API; spec column indexes are bounds-checked at parse time)
-- `python/dj_mint/` — `__init__.py` re-exports the public API from: `iterables` (the QuerySet iterables), `patching` (`install`/`uninstall`), `queryset` (`MintQuerySet`), `serialization` (`serialize`/`to_json`), `eligibility`, `conversion` (per-column op plan, cached per connection by column layout), `specs` (column layouts for the native module, cached per connection for non-select_related queries), `compiler` (compile, validate, then execute the compiled SQL), `hydration` and `exceptions` (`IneligibleError`); `_djmint.pyi` is the stub for the native module
+- `src/lib.rs` — `hydrate`, `hydrate_tree`, `convert_rows`, `serialize_tree` plus `fetch_*` variants that also run the `cursor_iter` fetch loop in Rust (PyO3, unsafe CPython API; spec column indexes are bounds-checked at parse time)
+- `python/dj_mint/` — `__init__.py` re-exports the public API from: `iterables` (the QuerySet iterables), `patching` (`install`/`uninstall`), `queryset` (`MintQuerySet`), `serialization` (`serialize`/`to_json`), `eligibility`, `conversion` (per-column op plan, cached per connection by column layout), `specs` (column layouts for the native module, cached per connection for non-select_related queries), `compiler` (compile, validate, then execute the compiled SQL or hand it to a native fetch loop), `hydration` and `exceptions` (`IneligibleError`); `_djmint.pyi` is the stub for the native module
 - `tests/unit/` — pytest suite: queryset-level parity with stock Django (`test_install`, `test_hydrate`, `test_serialize`) and direct tests of the native module (`test_native_*`)
 - `tests/bench/` — pytest-benchmark suite
 - `tests/testapp/` — the models and shared Django settings both suites use
