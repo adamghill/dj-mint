@@ -16,6 +16,7 @@ from django.db.models.query import (
 )
 
 from ._djmint import convert_rows, hydrate_tree
+from .compiler import setup_query_once
 from .conversion import PASS, conversion_plan
 from .eligibility import fetch_mode, ineligible_reason
 from .exceptions import IneligibleError
@@ -72,7 +73,7 @@ class HydrateOnlyModelIterable(ModelIterable):
         if qs.query.select_related:
             # Fill select/klass_info before executing so we can validate every
             # related model without running the query twice.
-            compiler.setup_query()
+            setup_query_once(compiler)
             try:
                 spec = root_spec(compiler, qs, db)
             except IneligibleError as e:
@@ -130,7 +131,7 @@ class MintModelIterable(HydrateOnlyModelIterable):
         if qs.query.select_related or qs.query.annotation_select:
             # Fill select/klass_info up front so related models (and the
             # conversion plan) are validated before the query runs.
-            compiler.setup_query()
+            setup_query_once(compiler)
             try:
                 spec = root_spec(compiler, qs, db)
             except IneligibleError as e:
@@ -176,7 +177,7 @@ def _values_iter(kind, stock_cls):
     def __iter__(self):
         qs = self.queryset
         compiler = qs.query.get_compiler(qs.db)
-        compiler.setup_query()
+        setup_query_once(compiler)
         if (plan := conversion_plan(compiler)) is None:
             yield from stock_iter(self)
             return
