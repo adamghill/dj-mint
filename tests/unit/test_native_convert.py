@@ -75,6 +75,45 @@ def test_call_op():
     assert convert_rows(1, [], [(1, "a")], [3, 4], [lambda v: v + 1, str.upper]) == [(2, "A")]
 
 
+def test_converters_helper_applies_in_order_with_expression_and_connection():
+    seen = []
+
+    def conv(tag):
+        def c(value, expression, connection):
+            seen.append((tag, value, expression, connection))
+            return f"{value}{tag}"
+
+        return c
+
+    helper = ([conv("a"), conv("b")], "expr", "conn")
+    assert convert1([3], [helper], "x") == ["xab"]
+    assert seen == [("a", "x", "expr", "conn"), ("b", "xa", "expr", "conn")]
+
+
+def test_converters_helper_as_json_fallback():
+    helper = ([lambda v, e, c: ("fallback", v)], None, None)
+    assert convert1([-1], [helper], '{"a": 1}', "NaN") == [{"a": 1}, ("fallback", "NaN")]
+
+
+def test_converters_helper_exception_propagates():
+    with pytest.raises(Boom):
+        convert1([3], [([boom], None, None)], 1)
+
+
+@pytest.mark.parametrize(
+    "helper, exc",
+    [
+        (([fail], None), ValueError),
+        (([fail], None, None, None), ValueError),
+        ((fail, None, None), TypeError),
+    ],
+    ids=["too_short", "too_long", "converters_not_a_sequence"],
+)
+def test_malformed_converters_helper_rejected_before_rows(helper, exc):
+    with pytest.raises(exc):
+        convert_rows(1, [], [], [3], [helper])
+
+
 def test_helper_exception_propagates():
     with pytest.raises(Boom):
         convert_rows(1, [], [(1,)], [3], [boom])

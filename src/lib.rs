@@ -94,11 +94,20 @@ fn row_tuple(row: Bound<'_, PyAny>, min_width: usize) -> PyResult<Bound<'_, PyTu
     Ok(t)
 }
 
-fn intern<'py>(s: &Bound<'py, PyString>) -> PyResult<Bound<'py, PyString>> {
-    Ok(PyString::intern(s.py(), s.to_str()?))
+/// The interned equivalent of `s` (interned keys make the per-cell dict stores cheaper). Django's
+/// attnames are usually interned already, which makes this a no-op lookup.
+fn intern<'py>(s: &Bound<'py, PyString>) -> Bound<'py, PyString> {
+    let mut p = s.clone().into_ptr();
+    // SAFETY: `p` is an owned reference to a str. PyUnicode_InternInPlace either leaves it alone
+    // or swaps in the interned equivalent, releasing the old reference; either way `p` ends up
+    // as an owned reference to a str.
+    unsafe {
+        ffi::PyUnicode_InternInPlace(&mut p);
+        Bound::from_owned_ptr(s.py(), p).cast_into_unchecked()
+    }
 }
 
-fn intern_all<'py>(names: &[Bound<'py, PyString>]) -> PyResult<Vec<Bound<'py, PyString>>> {
+fn intern_all<'py>(names: &[Bound<'py, PyString>]) -> Vec<Bound<'py, PyString>> {
     names.iter().map(intern).collect()
 }
 
@@ -122,23 +131,68 @@ fn pk_col(cols: &[usize], pk_pos: isize) -> PyResult<usize> {
 // ---------------------------------------------------------------------------
 // Per-column conversion plan.
 //
-// Encoded on the Python side as ints (see dj_mint._conversion_plan):
+// Encoded on the Python side as ints (see dj_mint.conversion):
 //   0 = pass through, 2 = int -> bool,
-//   >=3 = call helpers[op - 3](value) (the real Django converter(s)),
-//   <0  = parse JSON natively, else helpers[-op - 1](value).
+//   >=3 = apply helpers[op - 3] (the real Django converter(s)),
+//   <0  = parse JSON natively, else apply helpers[-op - 1].
 // ---------------------------------------------------------------------------
+
+/// A Python-side conversion: a callable taking the value, or Django's
+/// `(converters, expression, connection)`, applied in order like apply_converters(). The tuple
+/// form saves a Python frame per cell.
+enum Helper<'py> {
+    Callable(Bound<'py, PyAny>),
+    Converters {
+        convs: Vec<Bound<'py, PyAny>>,
+        expression: Bound<'py, PyAny>,
+        connection: Bound<'py, PyAny>,
+    },
+}
+
+impl<'py> Helper<'py> {
+    fn parse(helper: Bound<'py, PyAny>) -> PyResult<Self> {
+        match helper.cast::<PyTuple>() {
+            Ok(t) => {
+                let (convs, expression, connection) = t.extract()?;
+                Ok(Helper::Converters {
+                    convs,
+                    expression,
+                    connection,
+                })
+            }
+            Err(_) => Ok(Helper::Callable(helper)),
+        }
+    }
+
+    fn call(&self, v: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        match self {
+            Helper::Callable(f) => f.call1((v,)),
+            Helper::Converters {
+                convs,
+                expression,
+                connection,
+            } => {
+                let mut value = v.clone();
+                for c in convs {
+                    value = c.call1((&value, expression, connection))?;
+                }
+                Ok(value)
+            }
+        }
+    }
+}
 
 enum Op<'py> {
     Pass,
     Bool,
-    Call(Bound<'py, PyAny>),
-    Json { fallback: Bound<'py, PyAny> },
+    Call(Helper<'py>),
+    Json { fallback: Helper<'py> },
 }
 
 impl<'py> Op<'py> {
     fn parse(op: i64, helpers: &Bound<'py, PyList>) -> PyResult<Self> {
         let helper = |idx: i64| {
-            usize::try_from(idx)
+            let item = usize::try_from(idx)
                 .ok()
                 .filter(|&i| i < helpers.len())
                 .map(|i| helpers.get_item(i))
@@ -148,7 +202,8 @@ impl<'py> Op<'py> {
                         "op {op} refers to a missing helper ({} given)",
                         helpers.len()
                     ))
-                })
+                })?;
+            Helper::parse(item)
         };
         Ok(match op {
             0 => Op::Pass,
@@ -165,12 +220,12 @@ impl<'py> Op<'py> {
         match self {
             Op::Pass => Ok(v.to_owned()),
             Op::Bool => Ok(int_to_bool(v)),
-            Op::Call(f) => f.call1((&*v,)),
+            Op::Call(helper) => helper.call(&v),
             // JSONField.from_db_value(None) is None; skip the call.
             Op::Json { .. } if v.is_none() => Ok(v.to_owned()),
             Op::Json { fallback } => match native_json(&v)? {
                 Some(out) => Ok(out),
-                None => fallback.call1((&*v,)),
+                None => fallback.call(&v),
             },
         }
     }
@@ -279,7 +334,7 @@ enum Setter<'py> {
 impl<'py> FromPyObject<'py> for Setter<'py> {
     fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
         let (kind, payload): (i64, Bound<'py, PyAny>) = ob.extract()?;
-        let name = |p: &Bound<'py, PyAny>| intern(p.cast::<PyString>()?);
+        let name = |p: &Bound<'py, PyAny>| -> PyResult<_> { Ok(intern(p.cast::<PyString>()?)) };
         Ok(match kind {
             0 => Setter::Noop,
             1 => Setter::Cache(name(&payload)?),
@@ -350,15 +405,15 @@ impl<'py> ModelNode<'py> {
         check_cols(&extra_cols, ncols)?;
         Ok(ModelNode {
             model: raw.model,
-            keys: intern_all(&raw.attnames)?,
+            keys: intern_all(&raw.attnames),
             cols: raw.cols,
             state_cls: raw.state_cls,
             state_proto: raw.state_proto,
             extras: raw
                 .extras
                 .iter()
-                .map(|(name, col)| Ok((intern(name)?, *col)))
-                .collect::<PyResult<_>>()?,
+                .map(|(name, col)| (intern(name), *col))
+                .collect(),
             children: raw
                 .children
                 .into_iter()
@@ -411,13 +466,13 @@ impl<'py> SerNode<'py> {
         }
         check_cols(&raw.cols, ncols)?;
         Ok(SerNode {
-            keys: intern_all(&raw.keys)?,
+            keys: intern_all(&raw.keys),
             children: raw
                 .children
                 .into_iter()
                 .map(|(name, c)| {
                     let pk_col = pk_col(&c.cols, c.pk_pos)?;
-                    Ok((intern(&name)?, pk_col, SerNode::parse(c, ncols)?))
+                    Ok((intern(&name), pk_col, SerNode::parse(c, ncols)?))
                 })
                 .collect::<PyResult<_>>()?,
             cols: raw.cols,
@@ -446,8 +501,8 @@ impl<'py> Ctx<'py> {
                 .map(|&op| Op::parse(op, helpers))
                 .collect::<PyResult<_>>()?,
             empty: PyTuple::empty(py),
-            state_key: PyString::intern(py, "_state"),
-            fields_cache_key: PyString::intern(py, "fields_cache"),
+            state_key: pyo3::intern!(py, "_state").clone(),
+            fields_cache_key: pyo3::intern!(py, "fields_cache").clone(),
         })
     }
 
@@ -570,7 +625,7 @@ fn hydrate<'py>(
     let ctx = Ctx::new(py, &vec![0; ncols], &PyList::empty(py))?;
     let node = ModelNode {
         model,
-        keys: intern_all(&attnames)?,
+        keys: intern_all(&attnames),
         cols: (0..ncols).collect(),
         state_cls,
         state_proto,
@@ -655,7 +710,7 @@ fn convert_rows<'py>(
     }
     let ctx = Ctx::new(py, &ops, helpers)?;
     let keys = match kind {
-        RowKind::Dict => intern_all(&keys)?,
+        RowKind::Dict => intern_all(&keys),
         _ => Vec::new(),
     };
     let out = rows
