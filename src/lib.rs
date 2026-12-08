@@ -490,6 +490,7 @@ impl SerNode {
 struct Ctx<'py> {
     py: Python<'py>,
     ops: Vec<Op<'py>>,
+    all_pass: bool,
     empty: Bound<'py, PyTuple>,
     state_key: Bound<'py, PyString>,
     fields_cache_key: Bound<'py, PyString>,
@@ -503,6 +504,7 @@ impl<'py> Ctx<'py> {
                 .iter()
                 .map(|&op| Op::parse(op, helpers))
                 .collect::<PyResult<_>>()?,
+            all_pass: ops.iter().all(|&op| op == 0), // 0 = pass through
             empty: PyTuple::empty(py),
             state_key: pyo3::intern!(py, "_state").clone(),
             fields_cache_key: pyo3::intern!(py, "fields_cache").clone(),
@@ -607,6 +609,9 @@ impl<'py> Ctx<'py> {
             }
             // Like results_iter(tuple_expected=True): converters apply to
             // the first ops.len() columns, any trailing ones pass through.
+            // All-PASS plans emit the row itself - stock's `tuple(row)` is a
+            // no-op for tuple rows, so allocating a copy is pure loss.
+            RowKind::Tuple if self.all_pass => row.to_owned().into_any(),
             RowKind::Tuple => {
                 let vals = (0..row.len())
                     .map(|i| match self.ops.get(i) {
