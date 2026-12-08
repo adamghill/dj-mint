@@ -150,6 +150,41 @@ def test_annotation_converters_resolved_per_query():
         assert list(Book.objects.annotate(x=expr).values_list("title", "x")) == expected
 
 
+def _tree_plan(qs):
+    from dj_mint.compiler import compile_query
+    from dj_mint.specs import tree_query_plan
+
+    compiler = qs.query.get_compiler("default")
+    compile_query(compiler)
+    return tree_query_plan(compiler, qs, "default")
+
+
+def test_tree_plan_cached_and_rechecks_related_models():
+    """select_related plans cache by layout, but related models' init-signal
+    checks still run on every evaluation."""
+    from django.db.models.signals import pre_init
+
+    spec1, _ = _tree_plan(Book.objects.select_related("author"))
+    spec2, _ = _tree_plan(Book.objects.select_related("author").filter(pages__gt=0))
+    assert spec1 is spec2
+    spec3, _ = _tree_plan(Book.objects.select_related("author__profile"))
+    assert spec3 is not spec1
+
+    with stock():
+        expected = [tree(b) for b in Book.objects.select_related("author").order_by("pk")]
+
+    def listener(**kw):
+        return None
+
+    pre_init.connect(listener, sender=Author)
+    try:
+        it = dj_mint.MintModelIterable(Book.objects.select_related("author").order_by("pk"))
+        assert [tree(b) for b in it] == expected
+        assert it.last_reason == "related model Author: pre_init/post_init listeners"
+    finally:
+        pre_init.disconnect(listener, sender=Author)
+
+
 def test_save_roundtrip():
     b = Book.objects.get(title="t3")
     b.title = "t3-changed"

@@ -230,15 +230,58 @@ _MAX_FLAT = 256
 
 def _flat_key(compiler, qs):
     """Cache key covering everything flat_spec() and the Col-column plan depend on."""
-    sig = column_signature(compiler)
     annotations = compiler.annotation_col_map
     return (
         compiler.klass_info["model"],
         fetch_mode(qs),
-        sig,
+        column_signature(compiler),
         tuple(annotations.items()) if annotations else (),
         _plans_generation,
     )
+
+
+def _related_sig(select_related):
+    """Nested (field_name, children) tuple for the select_related() tree.
+
+    The paths determine every relation field (and so the setters and related
+    models) in klass_info, which is what root_spec() reads.
+    """
+    if isinstance(select_related, dict):
+        return tuple(sorted((name, _related_sig(sub)) for name, sub in select_related.items()))
+    return True  # select_related() with no args selects every relation
+
+
+def _related_models(spec):
+    """Every related model in a ModelSpec tree."""
+    out = []
+    stack = list(spec.children)
+    while stack:
+        node = stack.pop()
+        out.append(node.model)
+        stack.extend(node.children)
+    return tuple(out)
+
+
+def tree_query_plan(compiler, qs, db):
+    """(ModelSpec, ConversionPlan) for a select_related() query, cached like
+    flat_query_plan(). The key adds the related-field path tree, which
+    determines klass_info's related models, columns and setters. Related
+    models' per-query checks (init signals) still run on every hit."""
+    connection = compiler.connection
+    store = getattr(connection, "_dj_mint_tree_plans", None)
+    if store is None or len(store) >= _MAX_FLAT:
+        store = connection._dj_mint_tree_plans = {}
+    key = (*_flat_key(compiler, qs), _related_sig(qs.query.select_related))
+    entry = store.get(key)
+    if entry is None:
+        spec = root_spec(compiler, qs, db)  # raises IneligibleError
+        base, others = cached_plan(connection, "_dj_mint_col_plans", key, compiler)
+        store[key] = entry = (spec, base, others, _related_models(spec))
+    spec, base, others, related = entry
+    for model in related:
+        if reason := model_reason(model):
+            raise IneligibleError(f"related model {model.__name__}: {reason}")
+    return spec, merged_plan(compiler, base, others)
 
 
 def flat_query_plan(compiler, qs, db):

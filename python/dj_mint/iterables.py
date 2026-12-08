@@ -22,13 +22,12 @@ from .conversion import (
     _plans_generation,
     cached_plan,
     column_signature,
-    conversion_plan,
     merged_plan,
 )
 from .eligibility import fetch_mode, ineligible_reason
 from .exceptions import IneligibleError
 from .hydration import hydrate_py, hydrate_rust, state_proto
-from .specs import flat_query_plan, plain_root_columns, root_spec
+from .specs import flat_query_plan, plain_root_columns, root_spec, tree_query_plan
 
 # The stock __iter__ implementations, captured at import time. Every fallback
 # calls these explicitly (never super().__iter__()), so install() can patch the
@@ -123,23 +122,20 @@ class MintModelIterable(HydrateOnlyModelIterable):
         # are validated against the compiled select before the query runs.
         if (compiled := compile_query(compiler)) is None:
             return
-        if query.select_related:
-            try:
-                spec = root_spec(compiler, qs, db)
-            except IneligibleError as e:
-                yield from _fall_back(self, str(e))
-                return
-            if (plan := conversion_plan(compiler)) is None:
-                yield from _fall_back(self, "conversion plan")
-                return
-        else:
-            spec, plan = flat_query_plan(compiler, qs, db)
-            if spec is None:
-                yield from _fall_back(self, "unexpected select shape")
-                return
-            if plan is None:
-                yield from _fall_back(self, "conversion plan")
-                return
+        try:
+            if query.select_related:
+                spec, plan = tree_query_plan(compiler, qs, db)
+            else:
+                spec, plan = flat_query_plan(compiler, qs, db)
+        except IneligibleError as e:
+            yield from _fall_back(self, str(e))
+            return
+        if spec is None:
+            yield from _fall_back(self, "unexpected select shape")
+            return
+        if plan is None:
+            yield from _fall_back(self, "conversion plan")
+            return
         if self.chunked_fetch and compiler.connection.features.can_use_chunked_reads:
             # Server-side chunked reads: keep the lazy per-chunk loop so cursor
             # lifetime and fetch timing match stock exactly.
