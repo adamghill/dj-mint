@@ -16,7 +16,7 @@ from django.db.models.query import (
 )
 
 from ._djmint import convert_rows, hydrate_tree
-from .compiler import setup_query_once
+from .compiler import compile_query, execute_compiled
 from .conversion import PASS, conversion_plan
 from .eligibility import fetch_mode, ineligible_reason
 from .exceptions import IneligibleError
@@ -38,19 +38,6 @@ def _fall_back(iterable, reason):
     return STOCK_ITER[ModelIterable](iterable)
 
 
-def _abandon_executed(iterable, results, reason):
-    """Abandon an already-executed fast path: close its cursor, then iterate the
-    stock way (which re-runs the query)."""
-    import dj_mint  # STRICT is a package-level switch users flip at runtime
-
-    iterable.last_reason = f"post-execute fallback: {reason}"
-    if dj_mint.STRICT:
-        raise RuntimeError(f"dj_mint: {iterable.last_reason}")
-    if (close := getattr(results, "close", None)) is not None:
-        close()
-    return STOCK_ITER[ModelIterable](iterable)
-
-
 class HydrateOnlyModelIterable(ModelIterable):
     """ModelIterable with the per-row from_db() replaced by a batched Rust call.
 
@@ -67,33 +54,31 @@ class HydrateOnlyModelIterable(ModelIterable):
             yield from _fall_back(self, reason)
             return
         self.last_reason = None
-        db = qs.db
-        compiler = qs.query.get_compiler(using=db)
+        db, query = qs.db, qs.query
+        compiler = query.get_compiler(using=db)
+        # Compile first: the compiled select is validated before the query runs.
+        if (compiled := compile_query(compiler)) is None:
+            return
         spec = None
-        if qs.query.select_related:
-            # Fill select/klass_info before executing so we can validate every
-            # related model without running the query twice.
-            setup_query_once(compiler)
+        if query.select_related:
             try:
                 spec = root_spec(compiler, qs, db)
             except IneligibleError as e:
                 yield from _fall_back(self, str(e))
                 return
-        results = compiler.execute_sql(chunked_fetch=self.chunked_fetch, chunk_size=self.chunk_size)
-
+        elif (plain := plain_root_columns(compiler)) is None:
+            yield from _fall_back(self, "unexpected select shape")
+            return
+        else:
+            model, attnames = plain
+            proto = state_proto(db, fetch_mode(qs))
+        fields = [s[0] for s in compiler.select[0 : compiler.col_count]]
+        converters = compiler.get_converters(fields)
+        no_conversion = [PASS] * compiler.col_count
         # Iterate the result chunks the way results_iter() does - one element
         # per fetchmany() call - so cursor fetch timing (and server-side cursor
         # lifetime) matches stock Django exactly.
-        fields = [s[0] for s in compiler.select[0 : compiler.col_count]]
-        converters = compiler.get_converters(fields)
-        if spec is None:
-            if (plain := plain_root_columns(compiler)) is None:
-                yield from _abandon_executed(self, results, "unexpected select shape")
-                return
-            model, attnames = plain
-            proto = state_proto(db, fetch_mode(qs))
-        no_conversion = [PASS] * compiler.col_count
-        for row_chunk in results:
+        for row_chunk in execute_compiled(compiler, compiled, self.chunked_fetch, self.chunk_size):
             rows = iter(row_chunk)
             if converters:
                 rows = compiler.apply_converters(rows, converters)
@@ -125,29 +110,24 @@ class MintModelIterable(HydrateOnlyModelIterable):
             yield from _fall_back(self, reason)
             return
         self.last_reason = None
-        db = qs.db
-        compiler = qs.query.get_compiler(using=db)
-        spec = plan = None
-        if qs.query.select_related or qs.query.annotation_select:
-            # Fill select/klass_info up front so related models (and the
-            # conversion plan) are validated before the query runs.
-            setup_query_once(compiler)
-            try:
-                spec = root_spec(compiler, qs, db)
-            except IneligibleError as e:
-                yield from _fall_back(self, str(e))
-                return
-            if (plan := conversion_plan(compiler)) is None:
-                yield from _fall_back(self, "conversion plan")
-                return
-        results = compiler.execute_sql(chunked_fetch=self.chunked_fetch, chunk_size=self.chunk_size)
-        if spec is None:
-            plan = conversion_plan(compiler)
-            spec = flat_spec(compiler, qs, db) if plan is not None else None
-        if spec is None or plan is None:
-            yield from _abandon_executed(self, results, "unexpected select shape")
+        db, query = qs.db, qs.query
+        compiler = query.get_compiler(using=db)
+        # Compile first: related models, annotations and the conversion plan
+        # are validated against the compiled select before the query runs.
+        if (compiled := compile_query(compiler)) is None:
             return
-        for row_chunk in results:
+        try:
+            spec = (root_spec if query.select_related else flat_spec)(compiler, qs, db)
+        except IneligibleError as e:
+            yield from _fall_back(self, str(e))
+            return
+        if spec is None:
+            yield from _fall_back(self, "unexpected select shape")
+            return
+        if (plan := conversion_plan(compiler)) is None:
+            yield from _fall_back(self, "conversion plan")
+            return
+        for row_chunk in execute_compiled(compiler, compiled, self.chunked_fetch, self.chunk_size):
             yield from hydrate_tree(spec, row_chunk, plan.ops, plan.helpers)
 
 
@@ -176,14 +156,15 @@ def _values_iter(kind, stock_cls):
 
     def __iter__(self):
         qs = self.queryset
-        compiler = qs.query.get_compiler(qs.db)
-        setup_query_once(compiler)
+        query = qs.query
+        compiler = query.get_compiler(qs.db)
+        if (compiled := compile_query(compiler)) is None:
+            return
         if (plan := conversion_plan(compiler)) is None:
             yield from stock_iter(self)
             return
-        keys = _values_keys(qs.query) if kind is ValuesKind.DICT else []
-        results = compiler.execute_sql(chunked_fetch=self.chunked_fetch, chunk_size=self.chunk_size)
-        for row_chunk in results:
+        keys = _values_keys(query) if kind is ValuesKind.DICT else []
+        for row_chunk in execute_compiled(compiler, compiled, self.chunked_fetch, self.chunk_size):
             yield from convert_rows(kind, keys, row_chunk, plan.ops, plan.helpers)
 
     return __iter__

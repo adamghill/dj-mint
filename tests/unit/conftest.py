@@ -18,10 +18,7 @@ configure(["dj_mint", "testapp"])
 
 from django.db import connection
 
-import dj_mint
 from testapp.models import Attachment, Author, Book, CustomInit, Profile
-
-dj_mint.STRICT = True  # post-execute fallbacks are bugs; make them loud
 
 MODELS = (Author, Book, Profile, Attachment, CustomInit)
 

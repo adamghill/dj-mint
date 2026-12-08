@@ -1,4 +1,5 @@
-"""setup_query_once(): the query is compiled once, and to the same SQL as stock."""
+"""compile_query() + execute_compiled(): each query is compiled once, to the same
+SQL as stock, without side effects on the queryset's Query."""
 
 import pytest
 from django.db import connection
@@ -45,7 +46,35 @@ def test_same_sql_as_stock(make):
     assert executed_sql(make) == expected
 
 
-@pytest.mark.parametrize("name", ["select_related", "annotate", "values", "serialize"])
+REUSED = {
+    "select_related": lambda: Book.objects.select_related("author__profile"),
+    "annotate": lambda: Author.objects.annotate(n=Count("books")),
+    "values": lambda: Book.objects.select_related("author").values("id", "author__name"),
+}
+
+
+def refcounts_after_evaluating(qs, times=3):
+    for _ in range(times):
+        list(qs.iterator())
+    return dict(qs.query.alias_refcount)
+
+
+@pytest.mark.parametrize("make", REUSED.values(), ids=REUSED.keys())
+def test_evaluating_leaves_query_refcounts_as_stock_does(make):
+    # Evaluating a queryset must not bump its Query's join refcounts; leaked
+    # refcounts change the SQL of later clones and subqueries.
+    with stock():
+        expected = refcounts_after_evaluating(make())
+    assert refcounts_after_evaluating(make()) == expected
+
+
+def test_empty_result_set():
+    assert list(Book.objects.filter(pk__in=[]).select_related("author")) == []
+    assert list(Book.objects.filter(pk__in=[]).values("id")) == []
+    assert list(dj_mint.serialize(Book.objects.filter(pk__in=[]))) == []
+
+
+@pytest.mark.parametrize("name", ["plain", "select_related", "annotate", "values", "serialize"])
 def test_get_select_runs_once(name, monkeypatch):
     calls = []
     get_select = SQLCompiler.get_select

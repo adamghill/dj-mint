@@ -5,7 +5,7 @@ import json
 from django.core.serializers.json import DjangoJSONEncoder
 
 from ._djmint import serialize_tree
-from .compiler import setup_query_once
+from .compiler import compile_query, execute_compiled
 from .conversion import conversion_plan
 from .exceptions import IneligibleError
 from .specs import serialize_root_spec
@@ -22,11 +22,12 @@ def serialize(qs, chunk_size=2000):
     guaranteed fallback should use MintQuerySet.serialize() instead.
     """
     compiler = qs.query.get_compiler(using=qs.db)
-    setup_query_once(compiler)
+    if (compiled := compile_query(compiler)) is None:
+        return
     spec = serialize_root_spec(compiler)
     if (plan := conversion_plan(compiler)) is None:
         raise IneligibleError("conversion plan cannot reproduce apply_converters()")
-    for row_chunk in compiler.execute_sql(chunk_size=chunk_size):
+    for row_chunk in execute_compiled(compiler, compiled, False, chunk_size):
         yield from serialize_tree(spec, row_chunk, plan.ops, plan.helpers)
 
 

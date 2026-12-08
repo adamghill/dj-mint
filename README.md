@@ -198,7 +198,6 @@ Django's own test suite, with the fast path installed globally:
 from test_sqlite import *  # noqa
 import dj_mint
 dj_mint.install()
-dj_mint.STRICT = True  # raise on post-execute fallbacks instead of re-querying
 ```
 
 ```bash
@@ -224,7 +223,7 @@ cargo fmt --check && cargo clippy -- -D warnings
 Layout:
 
 - `src/lib.rs` — `hydrate`, `hydrate_tree`, `convert_rows`, `serialize_tree` (PyO3, unsafe CPython API; spec column indexes are bounds-checked at parse time)
-- `python/dj_mint/` — `__init__.py` re-exports the public API from: `iterables` (the QuerySet iterables), `patching` (`install`/`uninstall`), `queryset` (`MintQuerySet`), `serialization` (`serialize`/`to_json`), `eligibility`, `conversion` (per-column op plan), `specs` (column layouts for the native module), `compiler` (compile once for validation and execution), `hydration` and `exceptions` (`IneligibleError`); `_djmint.pyi` is the stub for the native module
+- `python/dj_mint/` — `__init__.py` re-exports the public API from: `iterables` (the QuerySet iterables), `patching` (`install`/`uninstall`), `queryset` (`MintQuerySet`), `serialization` (`serialize`/`to_json`), `eligibility`, `conversion` (per-column op plan), `specs` (column layouts for the native module), `compiler` (compile, validate, then execute the compiled SQL), `hydration` and `exceptions` (`IneligibleError`); `_djmint.pyi` is the stub for the native module
 - `tests/unit/` — pytest suite: queryset-level parity with stock Django (`test_install`, `test_hydrate`, `test_serialize`) and direct tests of the native module (`test_native_*`)
 - `tests/bench/` — pytest-benchmark suite
 - `tests/testapp/` — the models and shared Django settings both suites use

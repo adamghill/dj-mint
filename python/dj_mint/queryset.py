@@ -2,6 +2,7 @@
 
 from django.db.models import QuerySet
 
+from .compiler import compile_query
 from .exceptions import IneligibleError
 from .iterables import (
     MintFlatValuesListIterable,
@@ -35,7 +36,8 @@ class MintQuerySet(QuerySet):
         except IneligibleError:
             pass
         compiler = self.query.get_compiler(using=self.db)
-        compiler.setup_query()
+        if compile_query(compiler) is None:  # fills in compiler.select for the spec
+            return
         spec = serialize_root_spec(compiler)  # raises IneligibleError if inexpressible
         for obj in self:
             yield dictify(obj, spec)

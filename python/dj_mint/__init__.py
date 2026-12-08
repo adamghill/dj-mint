@@ -61,9 +61,3 @@ __all__ = [
     "to_json",
     "uninstall",
 ]
-
-# Set dj_mint.STRICT = True (e.g. in test settings) to raise instead of silently
-# re-running a query when a fast-path invariant fails *after* execute_sql();
-# those paths should be unreachable for querysets ineligible_reason() accepts.
-# Read at fallback time, so assign it on the package, not via `from` imports.
-STRICT = False

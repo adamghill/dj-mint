@@ -1,7 +1,9 @@
 """Queryset-level hydration: every fast-path result must equal stock Django's."""
 
 import pytest
+from django.db import connection
 from django.db.models import Count, F, FilteredRelation, Q
+from django.test.utils import CaptureQueriesContext
 
 import dj_mint
 from helpers import assert_same_as_stock, state, stock, tree
@@ -85,21 +87,24 @@ def test_custom_init_falls_back():
     assert all(o.custom for o in CustomInit.objects.all())
 
 
-def test_post_execute_fallback_strict(monkeypatch):
-    # conftest sets dj_mint.STRICT; the iterables must read it from the package
-    monkeypatch.setattr("dj_mint.iterables.flat_spec", lambda *a: None)
-    with pytest.raises(RuntimeError, match="post-execute fallback"):
-        list(Book.objects.all())
-
-
-def test_post_execute_fallback_reruns_stock(monkeypatch):
+@pytest.mark.parametrize(
+    "iterable, patch",
+    [
+        (dj_mint.MintModelIterable, "dj_mint.iterables.flat_spec"),
+        (dj_mint.HydrateOnlyModelIterable, "dj_mint.iterables.plain_root_columns"),
+    ],
+    ids=["mint", "hydrate_only"],
+)
+def test_unexpected_shape_falls_back_before_executing(iterable, patch, monkeypatch):
     with stock():
         expected = [state(b) for b in Book.objects.all()]
-    monkeypatch.setattr("dj_mint.iterables.flat_spec", lambda *a: None)
-    monkeypatch.setattr(dj_mint, "STRICT", False)
-    it = dj_mint.MintModelIterable(Book.objects.all())
-    assert [state(b) for b in it] == expected
-    assert it.last_reason == "post-execute fallback: unexpected select shape"
+    monkeypatch.setattr(patch, lambda *a: None)
+    it = iterable(Book.objects.all())
+    with CaptureQueriesContext(connection) as ctx:
+        got = [state(b) for b in it]
+    assert got == expected
+    assert it.last_reason == "unexpected select shape"
+    assert len(ctx.captured_queries) == 1  # validated before running, so no re-run
 
 
 def test_save_roundtrip():

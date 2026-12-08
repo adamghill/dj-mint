@@ -1,21 +1,48 @@
-"""Compiling a query once for both validation and execution."""
+"""Compile, then execute: so dj_mint can inspect the compiled select (and fall
+back to stock) before the query runs, without compiling it twice."""
+
+from django.core.exceptions import EmptyResultSet
+from django.db import DatabaseError
+from django.db.models.sql.compiler import cursor_iter
 
 
-def setup_query_once(compiler):
-    """Run compiler.setup_query() now, and skip the identical re-run in execute_sql().
+def compile_query(compiler):
+    """compiler.as_sql(), which fills compiler.select/klass_info/annotation_col_map
+    exactly as execute_sql() would, and leaves the Query as it found it.
 
-    dj_mint needs compiler.select/klass_info before executing, to validate the
-    query and build its spec. Django's as_sql() then runs setup_query() again
-    via pre_sql_setup(), and get_select() is the costliest part of compiling a
-    select_related() query; nothing dj_mint does in between can change its
-    result. Only the plain call is skipped: with_col_aliases=True (combinators,
-    subqueries) still runs Django's setup.
+    Returns (sql, params), or None when the query can't match any rows.
     """
-    compiler.setup_query()
-    setup_query = compiler.setup_query
+    try:
+        sql, params = compiler.as_sql()
+    except EmptyResultSet:
+        return None
+    return (sql, params) if sql else None
 
-    def setup_query_again(with_col_aliases=False):
-        if with_col_aliases:
-            setup_query(with_col_aliases=True)
 
-    compiler.setup_query = setup_query_again
+def execute_compiled(compiler, compiled, chunked_fetch, chunk_size):
+    """compiler.execute_sql() (multiple rows) for SQL from compile_query().
+
+    Mirrors Django's cursor handling so results, fetch timing and cursor
+    lifetime are identical; it only skips the second as_sql().
+    """
+    connection = compiler.connection
+    cursor = connection.chunked_cursor() if chunked_fetch else connection.cursor()
+    try:
+        cursor.execute(*compiled)
+    except Exception as e:
+        # Might fail for server-side cursors (e.g. connection closed)
+        try:
+            cursor.close()
+        except DatabaseError:
+            raise e from None
+        raise
+    result = cursor_iter(
+        cursor,
+        connection.features.empty_fetchmany_value,
+        compiler.col_count if compiler.has_extra_select else None,
+        chunk_size,
+    )
+    if not chunked_fetch or not connection.features.can_use_chunked_reads:
+        # Like execute_sql(): non-chunked reads are fully fetched up front.
+        return list(result)
+    return result
