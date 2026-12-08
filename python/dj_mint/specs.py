@@ -10,10 +10,12 @@ from functools import partial
 from typing import Any, NamedTuple
 
 from django.db.models.base import ModelState
+from django.db.models.expressions import Col
 from django.db.models.fields.mixins import FieldCacheMixin
 
+from ._djmint import flat_key as _native_flat_key
 from ._djmint import parse_spec
-from .conversion import _plans_generation, cached_plan, column_signature, merged_plan
+from .conversion import _plans_generation, cached_plan, merged_plan
 from .eligibility import concrete_attnames, fetch_mode, model_reason
 from .exceptions import IneligibleError
 from .hydration import state_proto
@@ -231,14 +233,7 @@ _MAX_FLAT = 256
 
 def _flat_key(compiler, qs):
     """Cache key covering everything flat_spec() and the Col-column plan depend on."""
-    annotations = compiler.annotation_col_map
-    return (
-        compiler.klass_info["model"],
-        fetch_mode(qs),
-        column_signature(compiler),
-        tuple(annotations.items()) if annotations else (),
-        _plans_generation,
-    )
+    return _native_flat_key(compiler, qs, Col, _plans_generation)
 
 
 def _related_sig(select_related):

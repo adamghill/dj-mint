@@ -14,6 +14,7 @@
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::ffi;
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 use std::ptr;
@@ -1101,6 +1102,62 @@ fn serialize_iter<'py>(
     Ok(RowIter::new(fetch, ops, helpers, Emit::Serialize(node)))
 }
 
+/// flat_key(compiler, qs, col_type, generation) -> the flat_query_plan() cache
+/// key: (model, fetch_mode, per-column attnames-or-None, annotation items,
+/// generation). One FFI call instead of ~15 Python attr reads per query.
+#[pyfunction]
+fn flat_key<'py>(
+    py: Python<'py>,
+    compiler: &Bound<'py, PyAny>,
+    qs: &Bound<'py, PyAny>,
+    col_type: &Bound<'py, PyAny>,
+    generation: u64,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let model = compiler
+        .getattr(intern!(py, "klass_info"))?
+        .get_item(intern!(py, "model"))?;
+    let fetch_mode = qs
+        .getattr(intern!(py, "_fetch_mode"))
+        .unwrap_or_else(|_| py.None().into_bound(py));
+    let select = compiler.getattr(intern!(py, "select"))?;
+    let n = compiler
+        .getattr(intern!(py, "col_count"))?
+        .extract::<usize>()?;
+    let mut sig = Vec::with_capacity(n);
+    for i in 0..n {
+        let expr = select.get_item(i)?.get_item(0)?;
+        if expr.get_type().is(col_type) {
+            sig.push(
+                expr.getattr(intern!(py, "target"))?
+                    .getattr(intern!(py, "attname"))?,
+            );
+        } else {
+            sig.push(py.None().into_bound(py));
+        }
+    }
+    let annotations = compiler.getattr(intern!(py, "annotation_col_map"))?;
+    let ann_items = match annotations.cast::<PyDict>() {
+        Ok(d) if !d.is_empty() => PyTuple::new(
+            py,
+            d.iter()
+                .map(|(k, v)| PyTuple::new(py, [k, v]).map(|t| t.into_any()))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?
+        .into_any(),
+        _ => PyTuple::empty(py).into_any(),
+    };
+    PyTuple::new(
+        py,
+        [
+            model,
+            fetch_mode,
+            PyTuple::new(py, sig)?.into_any(),
+            ann_items,
+            generation.into_pyobject(py)?.into_any(),
+        ],
+    )
+}
+
 /// fetch + serialize_tree for the non-chunked read path.
 #[pyfunction]
 fn fetch_serialize<'py>(
@@ -1153,5 +1210,6 @@ fn _djmint(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hydrate_iter, m)?)?;
     m.add_function(wrap_pyfunction!(convert_iter, m)?)?;
     m.add_function(wrap_pyfunction!(serialize_iter, m)?)?;
+    m.add_function(wrap_pyfunction!(flat_key, m)?)?;
     Ok(())
 }

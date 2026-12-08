@@ -72,3 +72,9 @@ def serialize_iter(
     ops: list[int],
     helpers: list[Any],
 ) -> Any: ...
+def flat_key(
+    compiler: Any,
+    qs: Any,
+    col_type: type,
+    generation: int,
+) -> tuple: ...  # (model, fetch_mode, column signature, annotation items, generation)
