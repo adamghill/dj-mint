@@ -5,6 +5,8 @@
 
 Django builds the `Query`, compiles the SQL, and runs it on Django's own connection, so no new backend is needed — only the per-row model construction is replaced by a Rust function that allocates the instance and fills in the data.
 
+Note: this library was made with AI/LLMs, so if that offends you, feel free to not use it!
+
 ## 🎯 Goals
 
 - **Drop-in replacement.** Same objects, same `_state`, same `fields_cache`, same lazy loading, same output.
