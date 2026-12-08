@@ -4,16 +4,24 @@ Each result column maps to an int op:
 
     PASS (0)       pass the driver value through
     BOOL (2)       int -> bool, natively
-    call_op(i)     call helpers[i](value), which runs the real Django converter(s)
+    call_op(i)     apply helpers[i], the real Django converter(s)
     json_op(i)     parse JSON natively, falling back to helpers[i] for anything
                    serde can't represent exactly (NaN, invalid JSON, lone
                    surrogates, non-str values), so output always equals
                    JSONField.from_db_value
+
+A helper is `(converters, expression, connection)`: the native side calls
+each converter as `value = converter(value, expression, connection)`, like
+apply_converters(), with no Python wrapper frame per cell. (It also accepts a
+plain one-argument callable.)
 """
 
+from functools import cache
 from typing import Any, NamedTuple
 
+from django.core.signals import setting_changed
 from django.db.models import JSONField
+from django.db.models.expressions import Col
 
 PASS = 0
 BOOL = 2
@@ -43,40 +51,93 @@ def _is_stock_bool_converter(conv):
     """A Django backend's DatabaseOperations.convert_booleanfield_value, i.e.
     `bool(value) if value in (0, 1) else value`."""
     func = getattr(conv, "__func__", None)
-    return (
-        func is not None
-        and func.__name__ == "convert_booleanfield_value"
-        and func.__module__.startswith("django.db.backends.")
+    return func is not None and _is_stock_bool_func(func)
+
+
+@cache
+def _is_stock_bool_func(func):
+    return func.__name__ == "convert_booleanfield_value" and func.__module__.startswith(
+        "django.db.backends."
     )
-
-
-def _apply_all(convs, expression, connection):
-    """One helper that runs a column's converters in order, like apply_converters()."""
-
-    def apply(value):
-        for c in convs:
-            value = c(value, expression, connection)
-        return value
-
-    return apply
 
 
 def conversion_plan(compiler):
     """The ConversionPlan for compiler's columns, or None if it can't reproduce
     apply_converters() exactly."""
-    ncols = compiler.col_count
-    fields = [s[0] for s in compiler.select[0:ncols]]
-    if compiler.has_composite_fields(fields):
+    fields = [s[0] for s in compiler.select[0 : compiler.col_count]]
+    key, others = _plan_key(fields)
+    if len(others) == len(fields):
+        return _build_plan(compiler, fields, others)
+    base = _cached_column_plan(compiler, fields, key, others)
+    if not others or base is None:
+        return base
+    # Annotations and other expressions: their converters depend on the
+    # expression itself, so look those up per query on top of the cached part.
+    return _build_plan(compiler, fields, others, base)
+
+
+# The converters of a plain model-field column (Col) depend only on its
+# target/output fields and the backend (Col.get_db_converters(),
+# ops.get_db_converters()), so that part of a plan is cached per connection.
+# Backends may consult settings when picking converters (e.g. MySQL and
+# USE_TZ), so any setting change invalidates every cached plan.
+_MAX_PLANS = 512
+_plans_generation = 0
+
+
+def _invalidate_plans(**kwargs):
+    global _plans_generation
+    _plans_generation += 1
+
+
+setting_changed.connect(_invalidate_plans, dispatch_uid="dj_mint.conversion")
+
+
+def _plan_key(fields):
+    """(cache key for the Col columns, positions of every other column)."""
+    key = [_plans_generation]
+    others = []
+    for pos, expr in enumerate(fields):
+        if type(expr) is Col:
+            key.append((expr.alias, id(expr.target), id(expr.output_field)))
+        else:
+            key.append(None)
+            others.append(pos)
+    return tuple(key), others
+
+
+def _cached_column_plan(compiler, fields, key, others):
+    """The plan for just the Col columns (other columns left as PASS)."""
+    connection = compiler.connection
+    plans = getattr(connection, "_dj_mint_plans", None)
+    if plans is None or len(plans) >= _MAX_PLANS:
+        plans = connection._dj_mint_plans = {}
+    try:
+        return plans[key][0]
+    except KeyError:
+        skip = set(others)
+        plan = _build_plan(compiler, fields, [p for p in range(len(fields)) if p not in skip])
+        # Keep the columns (and so their fields) alive while the entry exists,
+        # so the id()s in the key can't be reused by other fields.
+        plans[key] = (plan, fields)
+        return plan
+
+
+def _build_plan(compiler, fields, positions, base=None):
+    """Add the converters of fields[p] for p in positions to `base` (or to an
+    all-PASS plan)."""
+    subset = [fields[p] for p in positions]
+    if compiler.has_composite_fields(subset):
         return None
-    ops = [PASS] * ncols
-    helpers = []
-    for pos, (convs, expression) in compiler.get_converters(fields).items():
-        if pos >= ncols:
-            return None
+    ops = list(base.ops) if base else [PASS] * len(fields)
+    helpers = list(base.helpers) if base else []
+    connection = compiler.connection
+    for i, (convs, expression) in compiler.get_converters(subset).items():
+        pos = positions[i]
         if len(convs) == 1 and _is_stock_bool_converter(convs[0]):
             ops[pos] = BOOL
             continue
-        helpers.append(_apply_all(tuple(convs), expression, compiler.connection))
+        helpers.append((convs, expression, connection))
         is_json = len(convs) == 1 and _is_stock_json_converter(convs[0])
         ops[pos] = (json_op if is_json else call_op)(len(helpers) - 1)
     return ConversionPlan(ops, helpers)
