@@ -1,0 +1,116 @@
+"""Native fetch_*(): the cursor_iter() fetch loop in Rust, feeding the builders."""
+
+import pytest
+from django.db import connection
+
+from dj_mint._djmint import fetch_convert, fetch_hydrate, fetch_serialize
+from dj_mint.compiler import compile_query, execute_native
+from dj_mint.conversion import conversion_plan
+from dj_mint.specs import flat_spec, root_spec, serialize_root_spec
+from helpers import state, stock, tree
+from testapp.models import Author, Book
+
+
+def _compiled(qs):
+    compiler = qs.query.get_compiler("default")
+    return compiler, compile_query(compiler)
+
+
+def _fetch(qs, chunk_size=100):
+    compiler, compiled = _compiled(qs)
+    return compiler, execute_native(compiler, compiled, chunk_size)
+
+
+def test_fetch_hydrate_flat():
+    qs = Book.objects.order_by("pk")
+    with stock():
+        expected = [state(b) for b in qs]
+    compiler, fetch = _fetch(qs)
+    spec = flat_spec(compiler, qs, "default")
+    plan = conversion_plan(compiler)
+    assert [state(b) for b in fetch_hydrate(spec, plan.ops, plan.helpers, fetch)] == expected
+
+
+def test_fetch_hydrate_select_related():
+    qs = Book.objects.select_related("author").order_by("pk")
+    with stock():
+        expected = [tree(b) for b in qs]
+    compiler, fetch = _fetch(qs)
+    spec = root_spec(compiler, qs, "default")
+    plan = conversion_plan(compiler)
+    assert [tree(b) for b in fetch_hydrate(spec, plan.ops, plan.helpers, fetch)] == expected
+
+
+def test_fetch_hydrate_chunks():
+    """A chunk_size smaller than the row count exercises the fetchmany loop."""
+    qs = Book.objects.order_by("pk")
+    with stock():
+        expected = [state(b) for b in qs]
+    compiler, fetch = _fetch(qs, chunk_size=2)
+    spec = flat_spec(compiler, qs, "default")
+    plan = conversion_plan(compiler)
+    assert len(expected) > 2
+    assert [state(b) for b in fetch_hydrate(spec, plan.ops, plan.helpers, fetch)] == expected
+
+
+@pytest.mark.parametrize(
+    "kind, keys",
+    [(1, []), (0, ["id", "name", "city"]), (2, [])],
+    ids=["tuples", "dicts", "scalars"],
+)
+def test_fetch_convert(kind, keys):
+    qs = Author.objects.order_by("pk").values_list("id", "name", "city")
+    with stock():
+        expected = list(qs)
+    compiler, fetch = _fetch(qs)
+    plan = conversion_plan(compiler)
+    out = fetch_convert(kind, keys, plan.ops, plan.helpers, fetch)
+    if kind == 0:
+        assert [tuple(r.values()) for r in out] == expected
+    elif kind == 1:
+        assert [tuple(r) for r in out] == expected
+    else:
+        assert out == [r[0] for r in expected]
+
+
+def test_fetch_serialize():
+    qs = Book.objects.select_related("author").order_by("pk")
+    compiler, fetch = _fetch(qs)
+    spec = serialize_root_spec(compiler)
+    plan = conversion_plan(compiler)
+    out = fetch_serialize(spec, plan.ops, plan.helpers, fetch)
+    assert out[0]["title"] == "t0"
+    assert out[0]["author"]["name"] == "alice"
+
+
+def test_col_count_truncates_rows():
+    """col_count slices each fetched row, like cursor_iter's [r[:col_count]]."""
+    cursor = connection.cursor()
+    cursor.execute("SELECT 1, 2, 3 UNION ALL SELECT 4, 5, 6")
+    sentinel = connection.features.empty_fetchmany_value
+    out = fetch_convert(1, [], [0, 0], [], (cursor, 100, sentinel, 2))
+    assert [tuple(r) for r in out] == [(1, 2), (4, 5)]
+
+
+def test_cursor_closed_after_fetch():
+    qs = Book.objects.order_by("pk")
+    compiler, fetch = _fetch(qs)
+    cursor = fetch[0]
+    spec = flat_spec(compiler, qs, "default")
+    fetch_hydrate(spec, [0] * len(spec.cols), [], fetch)
+    with pytest.raises(Exception, match="closed"):
+        cursor.fetchall()
+
+
+def test_row_error_still_closes_cursor():
+    """A bad row aborts the fetch, but cursor_iter's finally still runs."""
+    cursor = connection.cursor()
+    cursor.execute("SELECT 1, 2")
+    sentinel = connection.features.empty_fetchmany_value
+    qs = Author.objects.all()
+    compiler, _ = _compiled(qs)
+    spec = flat_spec(compiler, qs, "default")  # expects 3 columns, rows have 2
+    with pytest.raises(ValueError, match="row has 2 values"):
+        fetch_hydrate(spec, [0] * len(spec.cols), [], (cursor, 100, sentinel, None))
+    with pytest.raises(Exception, match="closed"):
+        cursor.fetchall()

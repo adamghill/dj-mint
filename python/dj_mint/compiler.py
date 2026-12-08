@@ -46,3 +46,26 @@ def execute_compiled(compiler, compiled, chunked_fetch, chunk_size):
         # Like execute_sql(): non-chunked reads are fully fetched up front.
         return list(result)
     return result
+
+
+def execute_native(compiler, compiled, chunk_size):
+    """(cursor, chunk_size, sentinel, col_count) for a native fetch_*() call.
+
+    Executes `compiled` with execute_sql()'s cursor error handling; the native
+    function then owns the fetchmany loop and the cursor close, mirroring
+    cursor_iter(). Use only for the non-chunked read path (server-side chunked
+    reads need the lazy Python loop in execute_compiled()).
+    """
+    connection = compiler.connection
+    cursor = connection.cursor()
+    try:
+        cursor.execute(*compiled)
+    except Exception as e:
+        # Might fail for server-side cursors (e.g. connection closed)
+        try:
+            cursor.close()
+        except DatabaseError:
+            raise e from None
+        raise
+    col_count = compiler.col_count if compiler.has_extra_select else None
+    return cursor, chunk_size, connection.features.empty_fetchmany_value, col_count

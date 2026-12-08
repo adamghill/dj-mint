@@ -26,3 +26,22 @@ def serialize_tree(
     ops: list[int],
     helpers: list[Any],
 ) -> list[Any]: ...
+def fetch_hydrate(
+    root_spec: tuple,
+    ops: list[int],
+    helpers: list[Any],
+    fetch: tuple,
+) -> list[Any]: ...
+def fetch_convert(
+    kind: int,
+    keys: list[str],
+    ops: list[int],
+    helpers: list[Any],
+    fetch: tuple,
+) -> list[Any]: ...
+def fetch_serialize(
+    root_spec: tuple,
+    ops: list[int],
+    helpers: list[Any],
+    fetch: tuple,
+) -> list[Any]: ...

@@ -587,6 +587,36 @@ impl<'py> Ctx<'py> {
         }
     }
 
+    /// One convert_rows output row (see RowKind).
+    fn emit_row(
+        &self,
+        kind: &RowKind,
+        keys: &[Bound<'py, PyString>],
+        row: &Bound<'py, PyTuple>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Ok(match kind {
+            RowKind::Dict => {
+                let d = PyDict::new(self.py);
+                for (col, k) in keys.iter().enumerate() {
+                    self.set_converted(&d, k, row, col)?;
+                }
+                d.into_any()
+            }
+            // Like results_iter(tuple_expected=True): converters apply to
+            // the first ops.len() columns, any trailing ones pass through.
+            RowKind::Tuple => {
+                let vals = (0..row.len())
+                    .map(|i| match self.ops.get(i) {
+                        Some(op) => op.apply(cell(row, i)),
+                        None => Ok(cell(row, i).to_owned()),
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                PyTuple::new(self.py, vals)?.into_any()
+            }
+            RowKind::Scalar => self.ops[0].apply(cell(row, 0))?,
+        })
+    }
+
     fn emit_dict(
         &self,
         node: &SerNode<'py>,
@@ -715,32 +745,141 @@ fn convert_rows<'py>(
     };
     let out = rows
         .iter()
-        .map(|row| -> PyResult<Bound<'py, PyAny>> {
-            let row = row_tuple(row, ops.len())?;
-            Ok(match kind {
-                RowKind::Dict => {
-                    let d = PyDict::new(py);
-                    for (col, k) in keys.iter().enumerate() {
-                        ctx.set_converted(&d, k, &row, col)?;
-                    }
-                    d.into_any()
-                }
-                // Like results_iter(tuple_expected=True): converters apply to
-                // the first ops.len() columns, any trailing ones pass through.
-                RowKind::Tuple => {
-                    let vals = (0..row.len())
-                        .map(|i| match ctx.ops.get(i) {
-                            Some(op) => op.apply(cell(&row, i)),
-                            None => Ok(cell(&row, i).to_owned()),
-                        })
-                        .collect::<PyResult<Vec<_>>>()?;
-                    PyTuple::new(py, vals)?.into_any()
-                }
-                RowKind::Scalar => ctx.ops[0].apply(cell(&row, 0))?,
-            })
-        })
+        .map(|row| ctx.emit_row(&kind, &keys, &row_tuple(row, ops.len())?))
         .collect::<PyResult<Vec<_>>>()?;
     PyList::new(py, out)
+}
+
+// ---------------------------------------------------------------------------
+// Fetch: the cursor_iter() loop in Rust, feeding the builders directly so rows
+// never pass through a Python generator.
+// ---------------------------------------------------------------------------
+
+/// The cursor side of a fetch call: `(cursor, chunk_size, sentinel, col_count)`,
+/// matching execute_compiled()'s arguments.
+struct Fetch<'py> {
+    cursor: Bound<'py, PyAny>,
+    chunk_size: usize,
+    sentinel: Bound<'py, PyAny>,
+    col_count: Option<usize>,
+}
+
+impl<'py> FromPyObject<'py> for Fetch<'py> {
+    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+        let (cursor, chunk_size, sentinel, col_count) = ob.extract()?;
+        Ok(Fetch {
+            cursor,
+            chunk_size,
+            sentinel,
+            col_count,
+        })
+    }
+}
+
+/// `iter(lambda: cursor.fetchmany(chunk_size), sentinel)` per row, with the
+/// `[:col_count]` truncation and `finally: cursor.close()` cursor_iter() does.
+/// On error the close error replaces it, matching Python's try/finally.
+fn fetch_rows<'py>(
+    fetch: &Fetch<'py>,
+    mut emit: impl FnMut(Bound<'py, PyAny>) -> PyResult<()>,
+) -> PyResult<()> {
+    let cursor = &fetch.cursor;
+    let run = |emit: &mut dyn FnMut(Bound<'py, PyAny>) -> PyResult<()>| -> PyResult<()> {
+        loop {
+            let rows = cursor.call_method1("fetchmany", (fetch.chunk_size,))?;
+            if rows.eq(&fetch.sentinel)? {
+                return Ok(());
+            }
+            for row in rows.try_iter()? {
+                let row = row?;
+                let row = match fetch.col_count {
+                    Some(n) => {
+                        row.get_item(pyo3::types::PySlice::new(row.py(), 0, n as isize, 1))?
+                    }
+                    None => row,
+                };
+                emit(row)?;
+            }
+        }
+    };
+    let result = run(&mut emit);
+    let close = cursor.call_method0("close").map(drop);
+    match (result, close) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(e)) | (Err(_), Err(e)) => Err(e),
+        (Err(e), Ok(())) => Err(e),
+    }
+}
+
+/// fetch + hydrate for the non-chunked read path: mirrors execute_sql()'s
+/// cursor_iter loop, hydrating each row as it's fetched.
+#[pyfunction]
+fn fetch_hydrate<'py>(
+    py: Python<'py>,
+    root_spec: RawModelNode<'py>,
+    ops: Vec<i64>,
+    helpers: &Bound<'py, PyList>,
+    fetch: Fetch<'py>,
+) -> PyResult<Bound<'py, PyList>> {
+    let ctx = Ctx::new(py, &ops, helpers)?;
+    let root = ModelNode::parse(root_spec, ops.len())?;
+    let out = PyList::empty(py);
+    fetch_rows(&fetch, |row| {
+        out.append(ctx.build_obj(&root, &row_tuple(row, ops.len())?)?)
+    })?;
+    Ok(out)
+}
+
+/// fetch + convert_rows for the non-chunked read path.
+#[pyfunction]
+fn fetch_convert<'py>(
+    py: Python<'py>,
+    kind: u8,
+    keys: Vec<Bound<'py, PyString>>,
+    ops: Vec<i64>,
+    helpers: &Bound<'py, PyList>,
+    fetch: Fetch<'py>,
+) -> PyResult<Bound<'py, PyList>> {
+    let kind = RowKind::try_from(kind)?;
+    let needed = match kind {
+        RowKind::Dict => keys.len(),
+        RowKind::Tuple => ops.len(),
+        RowKind::Scalar => 1,
+    };
+    if ops.len() < needed {
+        return Err(PyValueError::new_err(format!(
+            "ops has {} entries, need at least {needed}",
+            ops.len()
+        )));
+    }
+    let ctx = Ctx::new(py, &ops, helpers)?;
+    let keys = match kind {
+        RowKind::Dict => intern_all(&keys),
+        _ => Vec::new(),
+    };
+    let out = PyList::empty(py);
+    fetch_rows(&fetch, |row| {
+        out.append(ctx.emit_row(&kind, &keys, &row_tuple(row, ops.len())?)?)
+    })?;
+    Ok(out)
+}
+
+/// fetch + serialize_tree for the non-chunked read path.
+#[pyfunction]
+fn fetch_serialize<'py>(
+    py: Python<'py>,
+    root_spec: RawSerNode<'py>,
+    ops: Vec<i64>,
+    helpers: &Bound<'py, PyList>,
+    fetch: Fetch<'py>,
+) -> PyResult<Bound<'py, PyList>> {
+    let ctx = Ctx::new(py, &ops, helpers)?;
+    let root = SerNode::parse(root_spec, ops.len())?;
+    let out = PyList::empty(py);
+    fetch_rows(&fetch, |row| {
+        out.append(ctx.emit_dict(&root, &row_tuple(row, ops.len())?)?)
+    })?;
+    Ok(out)
 }
 
 /// Emit nested dicts straight from RAW rows - the serialize side of hydrate_tree's spec idea,
@@ -768,5 +907,8 @@ fn _djmint(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hydrate_tree, m)?)?;
     m.add_function(wrap_pyfunction!(convert_rows, m)?)?;
     m.add_function(wrap_pyfunction!(serialize_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(fetch_hydrate, m)?)?;
+    m.add_function(wrap_pyfunction!(fetch_convert, m)?)?;
+    m.add_function(wrap_pyfunction!(fetch_serialize, m)?)?;
     Ok(())
 }
