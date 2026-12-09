@@ -25,6 +25,18 @@ use std::ptr;
 
 /// `d[k] = v` without pyo3's generic conversion machinery (this is the per-cell hot path).
 #[inline]
+/// PyDict::new presized to `n` entries: dicts filled all at once (values()
+/// rows, serialize dicts, JSON objects) skip the growth-resize pass.
+/// (_PyDict_NewPresized is private but stable since 3.5; there's no public
+/// presize API.)
+fn dict_new(py: Python<'_>, n: usize) -> PyResult<Bound<'_, PyDict>> {
+    unsafe {
+        Bound::from_owned_ptr_or_err(py, ffi::_PyDict_NewPresized(n as ffi::Py_ssize_t))?
+            .cast_into::<PyDict>()
+            .map_err(|e| e.into())
+    }
+}
+
 fn dict_set<T>(d: &Bound<'_, PyDict>, k: &Bound<'_, PyString>, v: &Bound<'_, T>) -> PyResult<()> {
     // SAFETY: all three pointers are live, owned by the Bounds borrowed for this call.
     // PyDict_SetItem takes its own references to k and v.
@@ -302,7 +314,7 @@ fn json_to_py<'py>(py: Python<'py>, v: &serde_json::Value) -> PyResult<Bound<'py
             PyList::new(py, out)?.into_any()
         }
         Value::Object(map) => {
-            let d = PyDict::new(py);
+            let d = dict_new(py, map.len())?;
             for (k, val) in map {
                 d.set_item(PyString::new(py, k), json_to_py(py, val)?)?;
             }
@@ -601,7 +613,7 @@ impl<'py> Ctx<'py> {
     ) -> PyResult<Bound<'py, PyAny>> {
         Ok(match kind {
             RowKind::Dict => {
-                let d = PyDict::new(self.py);
+                let d = dict_new(self.py, keys.len())?;
                 for (col, k) in keys.iter().enumerate() {
                     self.set_converted(&d, k.bind(self.py), row, col)?;
                 }
@@ -626,7 +638,7 @@ impl<'py> Ctx<'py> {
     }
 
     fn emit_dict(&self, node: &SerNode, row: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(self.py);
+        let d = dict_new(self.py, node.keys.len() + node.children.len())?;
         for (k, &col) in node.keys.iter().zip(&node.cols) {
             self.set_converted(&d, k.bind(self.py), row, col)?;
         }
