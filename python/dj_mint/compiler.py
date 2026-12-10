@@ -2,8 +2,13 @@
 back to stock) before the query runs, without compiling it twice."""
 
 from django.core.exceptions import EmptyResultSet
-from django.db import DatabaseError
+from django.core.signals import setting_changed
+from django.db import DatabaseError, connections
+from django.db.models.expressions import Col
+from django.db.models.lookups import In, IntegerFieldOverflow, IsNull, Lookup
 from django.db.models.sql.compiler import cursor_iter
+from django.db.models.sql.where import WhereNode
+from django.utils.datastructures import OrderedSet
 
 
 def compile_query(compiler):
@@ -209,3 +214,258 @@ def execute_native(compiler, compiled, chunked_fetch, chunk_size):
         raise
     col_count = compiler.col_count if compiler.has_extra_select else None
     return cursor, chunk_size, connection.features.empty_fetchmany_value, col_count
+
+
+# --- shape-keyed compiled-SQL cache -------------------------------------------
+#
+# cached_compile() above reuses SQL for the same Query object (repeat
+# iterator()); this cache reuses it across DIFFERENT queryset objects of the
+# same shape - the common per-request pattern: `Model.objects.filter(x=n)`
+# builds a fresh Query each call but produces identical SQL with different
+# params. So the key is structural (model + leaf structure + ordering +
+# limits + selected columns, never object ids), and params are re-derived
+# per hit by the same process_rhs() calls as_sql() makes.
+#
+# Safety: a shape only enters the cache when (a) it survives the whitelist
+# (single-table concrete-field lookups, no joins/annotations/extra/etc.) and
+# (b) the extracted params equal Django's own params, value by value and type
+# by type (same_values()). A mismatch marks the shape LEFT_TO_DJANGO forever:
+# a wrong guess can never serve wrong SQL, it just stops caching. The idea is
+# the same as djox's fast lane (djox._fast_lane.statements), applied to an
+# already-built Query rather than a deferred query note.
+
+_LEFT_TO_DJANGO = "left to django"
+_MAX_SHAPES = 2000
+_SHAPE_CACHE = {}
+
+
+def _dfs_leaves(node):
+    """Every Lookup in the where tree, in the order compile() visits them."""
+    for child in node.children:
+        if isinstance(child, WhereNode):
+            yield from _dfs_leaves(child)
+        else:
+            yield child
+
+
+def _leaf_sig(leaf, base_table, connection):
+    """(class, attname, detail) for a whitelist leaf, or None to bail.
+
+    detail holds what, besides class+field, changes the SQL: the deduplicated
+    count for `in` (`IN (%s,%s)` varies by count), the rhs for `isnull`
+    (IS NULL vs IS NOT NULL) and for booleans (some versions write
+    `WHERE "flag"` with no param at all).
+    """
+    if (
+        not isinstance(leaf, Lookup)
+        or leaf.bilateral_transforms
+        or not leaf.rhs_is_direct_value()
+        or not isinstance(leaf.lhs, Col)
+        or leaf.lhs.alias != base_table
+    ):
+        return None
+    rhs = leaf.rhs
+    if isinstance(leaf, IsNull):
+        detail = ("isnull", rhs)
+    elif isinstance(leaf, In):
+        try:
+            deduped = OrderedSet(rhs)
+            deduped.discard(None)
+        except TypeError:
+            return None  # unhashable values: Django keeps duplicates
+        detail = ("in", len(deduped))
+    elif isinstance(rhs, bool):
+        detail = ("bool", rhs)
+    else:
+        detail = None
+    if issubclass(type(leaf), IntegerFieldOverflow):
+        # Integer lookups answer out-of-range values without SQL (an
+        # EmptyResultSet or a tautology) - inside get_db_prep_lookup(), at
+        # COMPILE time. Their shape would otherwise collide with the in-range
+        # queries that share it: bail to Django instead.
+        field = leaf.lhs.output_field
+        field = getattr(field, "target_field", None) or field
+        smallest, largest = connection.ops.integer_field_range(field.get_internal_type())
+        values = rhs if isinstance(leaf, In) else (rhs,)
+        try:
+            for v in values:
+                if v is None:
+                    continue
+                if (smallest is not None and v < smallest) or (largest is not None and v > largest):
+                    return None
+        except TypeError:
+            return None
+    return (type(leaf), leaf.lhs.target.attname, detail)
+
+
+def _where_sig(node, base_table, connection):
+    """(connector, negated, child sigs) for a where tree, or None to bail."""
+    if not isinstance(node, WhereNode):
+        return None
+    sigs = []
+    for child in node.children:
+        if isinstance(child, WhereNode):
+            sig = _where_sig(child, base_table, connection)
+        else:
+            sig = _leaf_sig(child, base_table, connection)
+        if sig is None:
+            return None
+        sigs.append(sig)
+    return (node.connector, node.negated, tuple(sigs))
+
+
+def _query_shape(query, connection):
+    """The structural fingerprint of a cacheable query, or None to compile
+    normally. Everything not covered by the key is required to be absent:
+    joins, annotations, select_related, extra, combinators, DISTINCT/GROUP
+    BY, FOR UPDATE, subquery/prefetch internals. alias_map must hold at most
+    the base table (joined lookups add theirs eagerly).
+    """
+    if (
+        query.select_related
+        or query.annotations
+        or query.extra
+        or query.combinator
+        or query.group_by
+        or query.distinct
+        or query.distinct_fields
+        or query.select_for_update
+        or query.select_for_update_nowait
+        or query.select_for_update_skip_locked
+        or query.select_for_update_of
+        or getattr(query, "select_for_no_key_update", False)
+        or getattr(query, "set_returning", False)
+        or query.filter_is_sticky
+        or query.subquery
+        or getattr(query, "_filtered_relations", None)
+        or getattr(query, "explain_info", None)
+        or len(query.alias_map) > 1
+    ):
+        return None
+    base_table = query.model._meta.db_table
+    where = _where_sig(query.where, base_table, connection)
+    if where is None:
+        return None
+    # values()/values_list() put their columns in select; anything not a
+    # base-table column is out of the whitelist's understanding.
+    for expr in query.select:
+        if not isinstance(expr, Col) or expr.alias != base_table:
+            return None
+    if not all(isinstance(n, str) for n in (*query.order_by, *query.extra_order_by)):
+        return None
+    return (
+        query.default_cols,
+        tuple(query.values_select),
+        tuple(query.selected) if query.selected is not None else None,
+        (frozenset(query.deferred_loading[0]), query.deferred_loading[1]),
+        tuple(getattr(query, "_lookup_joins", ())),
+        frozenset(query.used_aliases),
+        frozenset(query.external_aliases),
+        where,
+        tuple(query.order_by),
+        query.default_ordering,
+        query.standard_ordering,
+        query.low_mark,
+        query.high_mark,
+    )
+
+
+def _extract_params(compiler, where):
+    """The params as_sql() would produce for a whitelist where-tree: each
+    leaf's process_rhs() (the very call as_sql() makes), except IsNull, whose
+    rhs lands in the SQL text rather than the params."""
+    connection = compiler.connection
+    params = []
+    for leaf in _dfs_leaves(where):
+        if isinstance(leaf, IsNull):
+            continue
+        _, ps = leaf.process_rhs(compiler, connection)
+        params.extend(ps)
+    return params
+
+
+def _shape_matches_nothing(shape):
+    """Whether the shape itself proves the query returns no rows: an `in` with
+    no values or a [n:n] slice - the only provable cases, so a value-dependent
+    EmptyResultSet can never be cached against a shape it shares."""
+    low_high = shape[-2:]  # low_mark, high_mark
+    if low_high[1] is not None and low_high[0] == low_high[1]:
+        return True
+    return any(sig[2] == ("in", 0) for sig in _sig_leaves(shape[7]))
+
+
+def _sig_leaves(sig):
+    """Leaf sigs within a where sig tree."""
+    for child in sig[2]:
+        if child[0] in ("AND", "OR"):  # nested WhereNode sig: (connector, negated, sigs)
+            yield from _sig_leaves(child)
+        else:
+            yield child
+
+
+def same_values(first, second):
+    """Whether two param lists are equal, value by value and type by type
+    (`True == 1` in Python, but they are not the same parameter)."""
+    if len(first) != len(second):
+        return False
+    return all(type(a) is type(b) and a == b for a, b in zip(first, second, strict=True))
+
+
+def shaped_compile(query, db):
+    """(compiler, compiled) for a whitelist-shape query, or None to compile
+    normally.
+
+    On a shape miss the query is compiled once with the regular pipeline and
+    (compiler, sql) cached against the shape; the compiler rides along
+    because as_sql() fills select/klass_info/col_count on it and the plan
+    layer needs those. Before a shape is trusted, the extracted params are
+    compared to Django's own (same_values()): a mismatch - a lookup that
+    transforms its rhs, a backend quirk - marks the shape LEFT_TO_DJANGO and
+    every later query of it compiles normally. Only provably-empty results
+    (in=[], [n:n]) cache a None compiled; a value-dependent empty answer can
+    never be served to a different value.
+    """
+    connection = connections[db]
+    shape = _query_shape(query, connection)
+    if shape is None:
+        return None
+    key = (query.model, db, shape)
+    entry = _SHAPE_CACHE.get(key)
+    if entry is _LEFT_TO_DJANGO:
+        return None
+    if entry is not None:
+        compiler, sql = entry
+        if sql is None:
+            return compiler, None
+        try:
+            params = _extract_params(compiler, query.where)
+        except EmptyResultSet:
+            return compiler, None
+        return compiler, (sql, tuple(params))
+    compiler = query.get_compiler(using=db)
+    compiled = compile_query(compiler)
+    if len(_SHAPE_CACHE) >= _MAX_SHAPES:
+        _SHAPE_CACHE.clear()
+    if compiled is None:
+        if _shape_matches_nothing(shape):
+            _SHAPE_CACHE[key] = (compiler, None)
+        return compiler, None
+    sql, params = compiled
+    try:
+        extracted = _extract_params(compiler, query.where)
+    except EmptyResultSet:
+        extracted = None
+    if extracted is not None and same_values(params, extracted):
+        _SHAPE_CACHE[key] = (compiler, sql)
+    else:
+        _SHAPE_CACHE[key] = _LEFT_TO_DJANGO
+    return compiler, compiled
+
+
+def _forget_shapes(**_details):
+    """Drop every cached statement when test settings change: SQL or field
+    preparation can change with them."""
+    _SHAPE_CACHE.clear()
+
+
+setting_changed.connect(_forget_shapes)

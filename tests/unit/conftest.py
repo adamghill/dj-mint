@@ -44,3 +44,14 @@ def data():
     with connection.schema_editor() as ed:
         for m in reversed(MODELS):
             ed.delete_model(m)
+
+
+@pytest.fixture(autouse=True)
+def clear_shape_cache():
+    """The compiled-SQL shape cache is global; each test starts empty so a
+    hit from an earlier test can't mask a compile it's asserting on."""
+    from dj_mint.compiler import _SHAPE_CACHE
+
+    _SHAPE_CACHE.clear()
+    yield
+    _SHAPE_CACHE.clear()

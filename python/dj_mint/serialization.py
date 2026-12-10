@@ -5,7 +5,7 @@ import json
 from django.core.serializers.json import DjangoJSONEncoder
 
 from ._djmint import fetch_serialize
-from .compiler import compile_query, execute_native
+from .compiler import compile_query, execute_native, shaped_compile
 from .conversion import conversion_plan
 from .exceptions import IneligibleError
 from .specs import serialize_root_spec
@@ -21,8 +21,12 @@ def serialize(qs, chunk_size=2000):
     understands; anything else raises IneligibleError. Callers wanting
     guaranteed fallback should use MintQuerySet.serialize() instead.
     """
-    compiler = qs.query.get_compiler(using=qs.db)
-    if (compiled := compile_query(compiler)) is None:
+    if (hit := shaped_compile(qs.query, qs.db)) is not None:
+        compiler, compiled = hit
+    else:
+        compiler = qs.query.get_compiler(using=qs.db)
+        compiled = compile_query(compiler)
+    if compiled is None:
         return
     spec = serialize_root_spec(compiler)
     if (plan := conversion_plan(compiler)) is None:

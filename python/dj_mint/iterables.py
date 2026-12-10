@@ -24,7 +24,13 @@ from ._djmint import (
     hydrate_iter,
     hydrate_tree,
 )
-from .compiler import cached_compile, compile_query, execute_compiled, execute_native
+from .compiler import (
+    cached_compile,
+    compile_query,
+    execute_compiled,
+    execute_native,
+    shaped_compile,
+)
 from .conversion import (
     PASS,
     _plans_generation,
@@ -116,9 +122,13 @@ def _model_plan(iterable):
     if reason := ineligible_reason(qs, allow_select_related=True, allow_annotations=True):
         return reason
     db, query = qs.db, qs.query
-    # iterator() recompiles the same Query on every call (no _result_cache);
-    # the chunked path goes through the per-query compile cache.
-    if iterable.chunked_fetch:
+    # The shape cache covers cross-queryset reuse (the common case: a fresh
+    # queryset per request). Shape-ineligible queries fall back to the
+    # per-query cache (iterator() recompiles the same Query on every call) or
+    # a plain compile.
+    if (hit := shaped_compile(query, db)) is not None:
+        compiler, compiled = hit
+    elif iterable.chunked_fetch:
         compiler, compiled = cached_compile(query, db)
     else:
         compiler = query.get_compiler(using=db)
@@ -216,7 +226,9 @@ def _values_plan(iterable, kind):
     the conversion plan can't reproduce apply_converters(), or None when the
     query can't match any rows."""
     qs = iterable.queryset
-    if iterable.chunked_fetch:
+    if (hit := shaped_compile(qs.query, qs.db)) is not None:
+        compiler, compiled = hit
+    elif iterable.chunked_fetch:
         compiler, compiled = cached_compile(qs.query, qs.db)
     else:
         compiler = qs.query.get_compiler(qs.db)

@@ -122,9 +122,10 @@ def test_iterator_reuses_compiled_sql(monkeypatch):
 
 def test_iterator_compile_cache_is_per_query():
     """A cache entry lives on its Query object; clones and other querysets
-    don't share it."""
-    qs1 = Book.objects.order_by("pk")
-    qs2 = Book.objects.order_by("pk")
+    don't share it. (select_related: shape-ineligible, so the per-query
+    cache is the one that runs.)"""
+    qs1 = Book.objects.select_related("author").order_by("pk")
+    qs2 = Book.objects.select_related("author").order_by("pk")
     list(qs1.iterator())
     assert qs1.query._dj_mint_compile is not None
     assert not hasattr(qs2.query, "_dj_mint_compile")
