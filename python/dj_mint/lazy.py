@@ -21,11 +21,13 @@ from Django's own as_sql() on the miss.
 """
 
 import copy
+import warnings
+from itertools import chain
 
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet, FieldDoesNotExist
 from django.db import connections
-from django.db.models import Field, Model, Q
+from django.db.models import Field, FilteredRelation, Model, Q
 from django.db.models.constants import LOOKUP_SEP
 from django.db.models.expressions import Col, Value
 from django.db.models.fields.json import JSONField
@@ -86,6 +88,8 @@ _STOCK_VALUES = QuerySet.values
 _STOCK_VALUES_LIST = QuerySet.values_list
 _STOCK_REVERSE = QuerySet.reverse
 _STOCK_GETITEM = QuerySet.__getitem__
+_STOCK_ANNOTATE = QuerySet.annotate
+_STOCK_ALIAS = QuerySet.alias
 
 
 _REALIZE = object()
@@ -762,6 +766,8 @@ def _lazy_build(lqs, connection):
 
     shape is in _query_shape()'s exact format so the miss path can verify
     equality against the realized query's shape."""
+    if any(op[0] == "annotate" for op in lqs._lazy_ops):
+        return _lazy_build_ann(lqs, connection)
     base = lqs.model._meta.db_table
     children = []
     leafs = []
@@ -893,12 +899,41 @@ def _lazy_build(lqs, connection):
         standard_ordering,
         _sr_sig(sr),  # query.select_related
         alias_map,  # alias_map names
-        (),  # ann_sig: no lazy annotate op (annotate() realizes)
+        (),  # ann_sig: annotate-bearing chains go through _lazy_build_ann
         None,  # group_sig: group_by stays unset without annotations
         low,
         high,
     )
-    return shape, tuple(leafs), vkind
+    return shape, tuple(leafs), vkind, ()
+
+
+def _lazy_build_ann(lqs, connection):
+    """(shape, leaf_specs, vkind, ann_exprs) for annotate-bearing chains.
+
+    add_annotation()'s bookkeeping (LOUTER join promotion, alias refcounts,
+    group_by, annotation masks) is deep enough that replaying the ops onto
+    the real queryset once - memoized through _BUILD_MEMO like every other
+    build - is both cheaper and more faithful than mirroring it. The shape
+    comes from the REAL query, so _lazy_fill()'s real_shape == lazy_shape
+    check holds trivially; ann_exprs are the resolved select-clause
+    expressions in as_sql() emission order for _lazy_params()."""
+    qs = lqs._realize()
+    shape = _query_shape(qs.query, connection)
+    if shape is None:
+        return _NO_SHAPE
+    ann = qs.query.annotation_select
+    selected = qs.query.selected
+    if selected is None:
+        ann_exprs = tuple(ann.values())
+    else:
+        ann_exprs = tuple(ann[name] for name in selected.values() if name in ann)
+    kind = _VALUES_KINDS.get(qs._iterable_class)
+    return (
+        shape,
+        _ops_leafs(lqs._lazy_ops),
+        kind[1] if kind is not None else None,
+        ann_exprs,
+    )
 
 
 # (model, db, ops_sig) -> (shape, vkind) | _NO_SHAPE. _lazy_build() output is
@@ -953,6 +988,19 @@ def _ops_sig(lqs, connection):
             if isig is _BAD_DETAIL:
                 return _BAD_DETAIL
             parts.append((kind, isig))
+        elif kind == "annotate":
+            sig = (
+                kind,
+                op[2],
+                tuple((a, _expr_key(raw), _expr_key(res)) for a, raw, res in op[1]),
+            )
+            if any(k is _BAD_DETAIL or r is _BAD_DETAIL for _a, k, r in sig[2]):
+                return _BAD_DETAIL
+            try:
+                hash(sig)
+            except TypeError:
+                return _BAD_DETAIL
+            parts.append(sig)
         else:
             parts.append(op)
     return tuple(parts)
@@ -984,12 +1032,12 @@ def _lazy_built(lqs, connection, db):
         built = lqs._lazy_built = _lazy_build(lqs, connection)
         if len(_BUILD_MEMO) >= _MAX_SHAPES:
             _BUILD_MEMO.clear()
-        _BUILD_MEMO[bkey] = built if built is _NO_SHAPE else (built[0], built[2])
+        _BUILD_MEMO[bkey] = built if built is _NO_SHAPE else (built[0], built[2], built[3])
         return built
     if built is _NO_SHAPE:
         return _NO_SHAPE
-    shape, vkind = built
-    built = (shape, _ops_leafs(lqs._lazy_ops), vkind)
+    shape, vkind, ann_exprs = built
+    built = (shape, _ops_leafs(lqs._lazy_ops), vkind, ann_exprs)
     lqs._lazy_built = built
     return built
 
@@ -1014,18 +1062,23 @@ def _param_vkey(value):
     return value
 
 
-def _lazy_params(leaf_specs, compiler, connection, db):
+def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
     """_extract_params() over freshly re-instantiated leaf objects - a leaf
     must not be re-processed (process_rhs() can mutate rhs, e.g. UUID
     lookups wrap it in another Replace() every call). compiler must already
     be a throwaway copy; params for (spec, db, value) triples are memoized
-    so repeat evals skip the compile entirely."""
+    so repeat evals skip the compile entirely. ann_exprs are the resolved
+    annotation_select exprs in emission order - as_sql() emits their
+    select-clause params before the where tree's."""
     compiler.connection = connection
     # Extract/Trunc transforms emit the *current* timezone's name as a
     # param (datetime_extract_sql/_convert_tznames_to_sql); params computed
     # under one timezone would otherwise be served under another.
     tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
     params = []
+    for expr in ann_exprs:
+        _, ps = compiler.compile(expr)
+        params.extend(ps)
     for spec in leaf_specs:
         struct, value = spec
         try:
@@ -1052,7 +1105,7 @@ def _lazy_params(leaf_specs, compiler, connection, db):
     return params
 
 
-def _lazy_fill(lqs, key, lazy_shape, leafs, connection):
+def _lazy_fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
     """Shape-miss path: replay the ops onto a real queryset, verify the lazy
     key reproduces _query_shape() and lazy params reproduce as_sql()'s
     params, then store Django's own (sql, spec, plan, compiler)."""
@@ -1085,7 +1138,7 @@ def _lazy_fill(lqs, key, lazy_shape, leafs, connection):
         keys, plan, compiler, compiled = planned
         spec = ("values", vkeys[0], keys)
     try:
-        params = _lazy_params(leafs, copy.copy(compiler), connection, connection.alias)
+        params = _lazy_params(leafs, copy.copy(compiler), connection, connection.alias, ann_exprs)
     except EmptyResultSet:
         params = _UNEXTRACTABLE
     if params is _UNEXTRACTABLE or not same_values(list(compiled[1]), params):
@@ -1125,7 +1178,7 @@ def _lazy_entry(lqs, db):
     built = _lazy_built(lqs, connection, db)
     if built is _NO_SHAPE:
         return _REALIZE
-    shape, leafs, vkind = built
+    shape, leafs, vkind, ann_exprs = built
     # _fetch_mode is qs-level state (not on the Query) that changes what the
     # cached spec hydrates (state.fetch_mode/peers tracking) - key on it.
     # vkind distinguishes values()/values_list()/flat, which share a shape.
@@ -1134,10 +1187,10 @@ def _lazy_entry(lqs, db):
         return _REALIZE
     entry = _SHAPE_CACHE.get(key)
     if entry is None:
-        entry = _lazy_fill(lqs, key, shape, leafs, connection)
+        entry = _lazy_fill(lqs, key, shape, leafs, connection, ann_exprs)
         if entry is None:
             return _REALIZE
-    return shape, leafs, entry, connection
+    return shape, leafs, ann_exprs, entry, connection
 
 
 def _lazy_rows(lqs):
@@ -1145,13 +1198,13 @@ def _lazy_rows(lqs):
     resolved = _lazy_entry(lqs, lqs.db)
     if resolved is _REALIZE:
         return _REALIZE
-    _shape, leafs, entry, connection = resolved
+    _shape, leafs, ann_exprs, entry, connection = resolved
     sql, spec, plan, compiler = entry
     if sql is None:
         return []
     compiler = copy.copy(compiler)
     try:
-        params = _lazy_params(leafs, compiler, connection, connection.alias)
+        params = _lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
     except EmptyResultSet:
         return []
     if isinstance(spec, tuple) and spec[0] == "values":
@@ -1175,13 +1228,13 @@ def _lazy_iter(lqs, db, chunk_size):
     resolved = _lazy_entry(lqs, db)
     if resolved is _REALIZE:
         return None
-    _shape, leafs, entry, connection = resolved
+    _shape, leafs, ann_exprs, entry, connection = resolved
     sql, spec, plan, compiler = entry
     if sql is None:
         return iter(())
     compiler = copy.copy(compiler)
     try:
-        params = _lazy_params(leafs, compiler, connection, connection.alias)
+        params = _lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
     except EmptyResultSet:
         return iter(())
     compiled = (sql, tuple(params))
@@ -1274,7 +1327,12 @@ def _lazy_single(lqs, kind):
     if built is _NO_SHAPE:
         qs = lqs._realize()
         return qs.count() if kind == "count" else qs.exists()
-    shape, leafs, _vkind = built
+    shape, leafs, _vkind, ann_exprs = built
+    if ann_exprs:
+        # count()/exists() over annotated queries wraps the GROUP BY in a
+        # subquery - stock machinery handles the rewrite.
+        qs = lqs._realize()
+        return qs.count() if kind == "count" else qs.exists()
     if kind == "count":
         if shape[-2] or shape[-1] is not None:
             # Sliced counts wrap in an aggregate subquery - stock machinery.
@@ -1413,6 +1471,33 @@ class LazyQuerySet(QuerySet):
                 self._fields = op[1]
                 self._iterable_class = FlatValuesListIterable if op[2] else ValuesListIterable
 
+    # Query-set state _realize() copies onto the realized qs. If the realize
+    # already happened (stock internals chain through clone.query.set_values,
+    # then assign clone._iterable_class), writes must propagate or the
+    # realized qs keeps a stale iterable/mask pair.
+    _REALIZED_ATTRS = frozenset(
+        {
+            "_fields",
+            "_fetch_mode",
+            "_known_related_objects",
+            "_prefetch_related_lookups",
+            "_for_write",
+            "_db",
+            "_hints",
+            "_iterable_class",
+            "_sticky_filter",
+            "_defer_next_filter",
+            "_result_cache",
+            "_prefetch_done",
+        }
+    )
+
+    def __setattr__(self, name, value):
+        realized = self.__dict__.get("_realized")
+        if realized is not None and name in LazyQuerySet._REALIZED_ATTRS:
+            setattr(realized, name, value)
+        super().__setattr__(name, value)
+
     @property
     def query(self):
         if self._lazy_query is None:
@@ -1429,6 +1514,8 @@ class LazyQuerySet(QuerySet):
     @query.setter
     def query(self, q):
         self._lazy_query = q
+        if self._realized is not None:
+            self._realized.query = q
 
     def _realize(self):
         """Replay the recorded ops onto a real queryset."""
@@ -1457,6 +1544,24 @@ class LazyQuerySet(QuerySet):
                     qs = _STOCK_SELECT_RELATED(qs, *op[1])
                 elif kind == "sr_clear":
                     qs = _STOCK_SELECT_RELATED(qs, None)
+                elif kind == "annotate":
+                    # The record path already ran check_alias()/add_annotation
+                    # validation (and emitted its warnings) on a scratch
+                    # query; replaying onto the real qs mustn't re-warn.
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        for alias, raw, resolved in op[1]:
+                            try:
+                                qs = (_STOCK_ANNOTATE if op[2] else _STOCK_ALIAS)(
+                                    qs, **{alias: raw}
+                                )
+                            except Exception:
+                                # Raw F() refs consumed call-time state
+                                # (register_lookup contexts, ...) - replay the
+                                # record-time resolved expr instead.
+                                qs = (_STOCK_ANNOTATE if op[2] else _STOCK_ALIAS)(
+                                    qs, **{alias: resolved}
+                                )
             # State mutated on this lazy qs itself (e.g. related descriptors
             # assign qs._fetch_mode after get_queryset()) must survive into
             # the realized chain the same way _clone() copies it forward.
@@ -1497,12 +1602,20 @@ class LazyQuerySet(QuerySet):
             return self._realized.ordered
         order_by = ()
         default_ordering = True
+        # An aggregate annotation sets query.group_by, which cancels default
+        # ordering's guarantee in QuerySet.ordered.
+        has_group_by = False
         for op in self._lazy_ops:
             if op[0] == "order_by":
                 order_by = op[1]
                 if not op[1]:
                     default_ordering = False
-        return bool(order_by or (default_ordering and (self.model._meta.ordering or ())))
+            elif op[0] == "annotate" and not has_group_by:
+                has_group_by = any(getattr(e, "contains_aggregate", False) for _a, _r, e in op[1])
+        return bool(
+            order_by
+            or (default_ordering and not has_group_by and (self.model._meta.ordering or ()))
+        )
 
     def _fetch_all(self):
         if self._result_cache is None:
@@ -1709,6 +1822,162 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
     return LazyQuerySet(qs, (op,))
 
 
+def mint_annotate(self, *args, **kwargs):
+    return _lazy_annotate(self, args, kwargs, True)
+
+
+def mint_alias(self, *args, **kwargs):
+    return _lazy_annotate(self, args, kwargs, False)
+
+
+_FIELD_NAMES = {}
+
+
+def _field_names(model):
+    """_annotate()'s `names` set: every (name, attname) pair on the model,
+    for the annotation-alias-vs-field conflict check."""
+    names = _FIELD_NAMES.get(model)
+    if names is None:
+        names = _FIELD_NAMES[model] = set(
+            chain.from_iterable(
+                (f.name, f.attname) if hasattr(f, "attname") else (f.name,)
+                for f in model._meta.get_fields()
+            )
+        )
+    return names
+
+
+def _expr_key(expr):
+    """(type, identity) - Expression.identity is Django's constructor-args
+    signature, so Trunc(kind)/Extract(tzinfo) variants don't collide.
+    _BAD_DETAIL when identity is missing or unhashable - such ops_sig keys
+    simply aren't memoized."""
+    try:
+        return (type(expr), expr.identity)
+    except (AttributeError, TypeError):
+        return _BAD_DETAIL
+
+
+# (model, prior aliases+expr keys, new aliases+expr keys, select) ->
+# exception | None: add_annotation()'s resolve_expression() raises at
+# .annotate() call time (bad F refs, aggregate-in-aggregate, unresolvable
+# names), so replaying it on a scratch Query reproduces the exact raises.
+_ANN_CHECK = {}
+
+
+def _check_annotations(model, prior, items, select):
+    """Resolve the new annotations on a scratch Query, or raise whatever
+    add_annotation() raises. Returns {alias: resolved_expr} for the new
+    items.
+
+    Two reasons the op must store the RESOLVED exprs rather than the raw
+    user args:
+    - resolve_expression() runs at annotate() call time in stock; time-bound
+    state it consumes (register_lookup contexts, the current queryset's
+      annotations) is gone by eval, so the replay must re-resolve already-
+      resolved exprs, not raw F() strings.
+    - resolve_ref() hands other exprs the entries of query.annotations;
+      raw F() objects there lack output_field/contains_aggregate and break
+      downstream resolution.
+    prior = (alias, expr, select) triples from earlier annotate ops."""
+    key = (
+        model,
+        tuple((a, _expr_key(e), s) for a, e, s in prior),
+        tuple((a, _expr_key(e)) for a, e in items),
+        select,
+    )
+    try:
+        ent = _ANN_CHECK.get(key, _MISS)
+    except TypeError:
+        key = None
+        ent = _MISS
+    if ent is _MISS:
+        q = Query(model)
+        try:
+            # add_annotation() warns/raises per call (check_alias, % alias
+            # deprecation); the record path handles that timing - suppress
+            # the scratch's copies so only the raises are reproduced here.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for a, e, s in prior:
+                    q.add_annotation(e, a, select=s)
+                for a, e in items:
+                    q.add_annotation(e, a, select=select)
+        except Exception as exc:  # replay whatever stock raises, verbatim
+            ent = exc
+        else:
+            ent = q.annotations
+        if key is not None:
+            if len(_ANN_CHECK) >= _MAX_SHAPES:
+                _ANN_CHECK.clear()
+            _ANN_CHECK[key] = ent
+    if isinstance(ent, dict):
+        return ent
+    raise ent
+
+
+def _lazy_annotate(qs, args, kwargs, select):
+    stock = _STOCK_ANNOTATE if select else _STOCK_ALIAS
+    if getattr(qs, "_defer_next_filter", False):
+        target = qs._realize() if isinstance(qs, LazyQuerySet) else qs
+        target._defer_next_filter = True
+        return stock(target, *args, **kwargs)
+    if isinstance(qs, LazyQuerySet):
+        if not qs._cloning_enabled or qs._realized is not None or qs._lazy_base is None:
+            return stock(qs._realize(), *args, **kwargs)
+        ops = qs._lazy_ops
+        # annotate() after values()/values_list() re-masks the select, and
+        # after a slice it wraps the limited query - realize either way.
+        if _ops_sliced(ops) or any(op[0] in ("values", "values_list") for op in ops):
+            return stock(qs._realize(), *args, **kwargs)
+        prior = tuple((a, e, op[2]) for op in ops if op[0] == "annotate" for a, _raw, e in op[1])
+    else:
+        if not qs._cloning_enabled or qs.query.is_sliced or not _base_is_clean(qs):
+            return stock(qs, *args, **kwargs)
+        ops = ()
+        prior = ()
+    # _annotate()'s call-time raises, in stock order.
+    invalid = sorted(
+        str(a) for a in args + tuple(kwargs.values()) if not hasattr(a, "resolve_expression")
+    )
+    if invalid:
+        raise TypeError(f"QuerySet.annotate() received non-expression(s): {', '.join(invalid)}.")
+    annotations = {}
+    for arg in args:
+        try:
+            if arg.default_alias in kwargs:
+                raise ValueError(
+                    f"The named annotation '{arg.default_alias}' conflicts with the "
+                    "default name for another annotation."
+                )
+        except (TypeError, AttributeError):
+            raise TypeError("Complex annotations require an alias") from None
+        annotations[arg.default_alias] = arg
+    annotations.update(kwargs)
+    names = _field_names(qs.model)
+    for alias, annotation in annotations.items():
+        if alias in names:
+            raise ValueError(f"The annotation '{alias}' conflicts with a field on the model.")
+        if isinstance(annotation, FilteredRelation):
+            # Filtered-relation joins are their own bookkeeping - stock.
+            target = qs._realize() if isinstance(qs, LazyQuerySet) else qs
+            return stock(target, *args, **kwargs)
+    # check_alias()'s pattern rejection + % deprecation warning run per
+    # call in stock - not memoizable.
+    scratch = Query(qs.model)
+    for alias in annotations:
+        scratch.check_alias(alias)
+    resolved = _check_annotations(qs.model, prior, tuple(annotations.items()), select)
+    op = (
+        "annotate",
+        tuple((alias, expr, resolved[alias]) for alias, expr in annotations.items()),
+        select,
+    )
+    if isinstance(qs, LazyQuerySet):
+        return LazyQuerySet(qs._lazy_base, ops + (op,))
+    return LazyQuerySet(qs, (op,))
+
+
 def mint_order_by(self, *field_names):
     if isinstance(self, LazyQuerySet):
         if not self._cloning_enabled:
@@ -1862,6 +2131,8 @@ def install_lazy():
     )
     QuerySet.values = _name_like(mint_values, _STOCK_VALUES, "values")
     QuerySet.values_list = _name_like(mint_values_list, _STOCK_VALUES_LIST, "values_list")
+    QuerySet.annotate = _name_like(mint_annotate, _STOCK_ANNOTATE, "annotate")
+    QuerySet.alias = _name_like(mint_alias, _STOCK_ALIAS, "alias")
 
 
 def uninstall_lazy():
@@ -1873,3 +2144,5 @@ def uninstall_lazy():
     QuerySet.select_related = _STOCK_SELECT_RELATED
     QuerySet.values = _STOCK_VALUES
     QuerySet.values_list = _STOCK_VALUES_LIST
+    QuerySet.annotate = _STOCK_ANNOTATE
+    QuerySet.alias = _STOCK_ALIAS

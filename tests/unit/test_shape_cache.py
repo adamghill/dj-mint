@@ -8,7 +8,7 @@ import threading
 
 import pytest
 from django.db import connection, connections
-from django.db.models import Count, Q, Sum, Value
+from django.db.models import Count, F, Q, Sum, Value
 from django.db.models.sql.compiler import SQLCompiler
 from django.test.utils import CaptureQueriesContext
 
@@ -808,3 +808,107 @@ def test_select_transform_sig_distinguishes_ctor_args():
     tz_a = _lhs_sig(Extract(col, "year", tzinfo=__import__("zoneinfo").ZoneInfo("UTC")))
     tz_b = _lhs_sig(Extract(col, "year", tzinfo=__import__("zoneinfo").ZoneInfo("US/Central")))
     assert tz_a is not None and tz_b is not None and tz_a != tz_b
+
+
+def test_lazy_annotate_op(monkeypatch):
+    """annotate() records a lazy op; the first eval realizes once to fill the
+    shape cache, and later same-structure evals skip both the build and
+    as_sql() entirely."""
+    from dj_mint.lazy import LazyQuerySet
+
+    qs = Author.objects.annotate(n=Count("books"))
+    assert isinstance(qs, LazyQuerySet)
+    assert qs._lazy_ops[0][0] == "annotate"
+    with stock():
+        expected = [(a.pk, a.n) for a in Author.objects.annotate(n=Count("books"))]
+    assert [(a.pk, a.n) for a in qs] == expected
+    calls = counting_as_sql(monkeypatch)
+    assert [(a.pk, a.n) for a in Author.objects.annotate(n=Count("books"))] == expected
+    assert len(calls) == 0  # build memo + shape cache: no resolve, no as_sql
+
+
+def test_lazy_annotate_call_time_raises():
+    """Stock _annotate() raises at call time; the lazy op must reproduce the
+    same exceptions (not defer them to eval)."""
+    from django.core.exceptions import FieldError
+
+    from dj_mint.lazy import mint_annotate
+
+    with pytest.raises(TypeError, match="non-expression"):
+        mint_annotate(Author.objects.all(), x=1)
+    with pytest.raises(TypeError, match="require an alias"):
+        mint_annotate(Author.objects.all(), Count("books") + 1)
+    with pytest.raises(ValueError, match="conflicts with a field"):
+        mint_annotate(Author.objects.all(), name=Value(1))
+    with pytest.raises(FieldError):
+        mint_annotate(Author.objects.all(), n=Count("nosuch"))
+
+
+def test_lazy_annotate_combos():
+    """Filter/slice/order ops compose with annotate ops on one lazy chain;
+    annotation-name filters and values() masks take the stock path."""
+    from dj_mint.lazy import LazyQuerySet
+
+    qs = Author.objects.annotate(n=Count("books")).filter(name="alice")[:5]
+    assert isinstance(qs, LazyQuerySet)
+    with stock():
+        expected = [
+            (a.pk, a.n) for a in Author.objects.annotate(n=Count("books")).filter(name="alice")[:5]
+        ]
+    assert [(a.pk, a.n) for a in qs] == expected
+    # Filtering on the annotation name can't resolve a leaf - realizes
+    # (HAVING) and still returns stock results.
+    with stock():
+        having = [a.pk for a in Author.objects.annotate(n=Count("books")).filter(n__gte=1)]
+    assert [a.pk for a in Author.objects.annotate(n=Count("books")).filter(n__gte=1)] == having
+    # alias() records too; values()/count() over annotated chains stay
+    # correct (mask/aggregate rewrites realize).
+    with stock():
+        vls = list(Author.objects.alias(n=Count("books")).values_list("pk", flat=True))
+        cnt = Author.objects.annotate(n=Count("books")).count()
+    assert list(Author.objects.alias(n=Count("books")).values_list("pk", flat=True)) == vls
+    assert Author.objects.annotate(n=Count("books")).count() == cnt
+
+
+def test_lazy_annotate_stock_internal_calls():
+    """values_list()/values() annotate internally for duplicate/expression
+    fields; the LazyQuerySet mint_annotate hands back must absorb stock's
+    post-annotate mutations (_fields, query.set_values, _iterable_class)."""
+    with stock():
+        dup = list(Book.objects.values_list("pages", "pages"))
+        expr = list(Book.objects.values_list(F("pages") + 1))
+        vexpr = list(Book.objects.values(p2=F("pages") + 1))
+    assert list(Book.objects.values_list("pages", "pages")) == dup
+    assert list(Book.objects.values_list(F("pages") + 1)) == expr
+    assert list(Book.objects.values(p2=F("pages") + 1)) == vexpr
+
+
+def test_lazy_annotate_call_time_state():
+    """resolve_expression() runs at annotate() time in stock - lookups
+    registered inside a with-block are gone by eval, so the recorded op must
+    fall back to the record-time resolved expr."""
+    from django.db.models import IntegerField
+    from django.db.models.lookups import Transform
+    from django.test.utils import register_lookup
+
+    class Doubled(Transform):
+        lookup_name = "doubled"
+
+        def as_sql(self, compiler, connection):
+            lhs, params = compiler.compile(self.lhs)
+            return f"{lhs} * 2", params
+
+    with register_lookup(IntegerField, Doubled):
+        qs = Book.objects.annotate(dp=F("pages__doubled"))
+    with stock():
+        with register_lookup(IntegerField, Doubled):
+            expected = list(Book.objects.annotate(dp=F("pages__doubled")).values_list("dp", flat=True))
+    assert list(qs.values_list("dp", flat=True)) == expected
+
+
+def test_lazy_annotate_ordered_property():
+    """qs.ordered checks query.group_by: an aggregate annotation cancels the
+    default-ordering guarantee even when Meta.ordering exists."""
+    assert Author.objects.annotate(n=Count("books")).ordered is False
+    qs = Author.objects.annotate(n=Count("books")).order_by("name")
+    assert qs.ordered is True

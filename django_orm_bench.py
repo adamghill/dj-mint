@@ -353,7 +353,7 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None, annotat
                 # mint_filter must be called by hand for the same reason:
                 # without install()'s patch, .filter() on a LazyQuerySet is
                 # stock QuerySet.filter and would realize the queryset.
-                from dj_mint.lazy import mint_filter, mint_order_by
+                from dj_mint.lazy import mint_annotate, mint_filter, mint_order_by
 
                 q = mint_order_by(model._default_manager.using(db), "pk")
                 if select_related:
@@ -361,10 +361,7 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None, annotat
                 if filter_kwargs:
                     q = mint_filter(q, **filter_kwargs(n))
                 if annotate_kwargs:
-                    # annotate() isn't a lazy op: LazyQuerySet.__getattr__
-                    # forwards to the realized queryset, matching how an
-                    # installed chain behaves (stock annotate build).
-                    q = q.annotate(**annotate_kwargs(n))
+                    q = mint_annotate(q, **annotate_kwargs(n))
                 return q
 
             def _with_execute_sql(fn):
