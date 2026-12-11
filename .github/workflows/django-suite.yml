@@ -15,13 +15,12 @@ on:
         default: ""
         type: string
 
-env:
-  DJANGO_SRC: ${{ runner.temp }}/django-src
-
 jobs:
   sqlite:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      DJANGO_SRC: ${{ runner.temp }}/django-src
     strategy:
       fail-fast: false
       matrix:
@@ -82,8 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      # The suite creates its own test_* databases on the service.
-      POSTGRES_HOST: localhost
+      DJANGO_SRC: ${{ runner.temp }}/django-src
     services:
       postgres:
         image: postgres:15
