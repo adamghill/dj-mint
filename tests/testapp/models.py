@@ -1,9 +1,14 @@
 from django.db import models
 
 
+class Tag(models.Model):
+    label = models.CharField(max_length=20)
+
+
 class Author(models.Model):
     name = models.CharField(max_length=20)
     city = models.CharField(max_length=20, null=True)
+    tags = models.ManyToManyField(Tag, related_name="authors", blank=True)
 
 
 class Book(models.Model):

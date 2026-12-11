@@ -18,9 +18,9 @@ configure(["dj_mint", "testapp"])
 
 from django.db import connection
 
-from testapp.models import Attachment, Author, Book, CustomInit, Profile
+from testapp.models import Attachment, Author, Book, CustomInit, Profile, Tag
 
-MODELS = (Author, Book, Profile, Attachment, CustomInit)
+MODELS = (Tag, Author, Book, Profile, Attachment, CustomInit)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -29,7 +29,11 @@ def data():
         for m in MODELS:
             ed.create_model(m)
     a1 = Author.objects.create(name="alice", city="nyc")
-    Author.objects.create(name="bob")
+    a2 = Author.objects.create(name="bob")
+    t1 = Tag.objects.create(label="django")
+    t2 = Tag.objects.create(label="orm")
+    a1.tags.add(t1, t2)
+    a2.tags.add(t2)
     Profile.objects.create(author=a1, bio="hello")
     Book.objects.bulk_create(
         [

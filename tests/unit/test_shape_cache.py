@@ -12,9 +12,9 @@ from django.db.models import Count, Q
 from django.db.models.sql.compiler import SQLCompiler
 from django.test.utils import CaptureQueriesContext
 
-from dj_mint.compiler import _LEFT_TO_DJANGO, _SHAPE_CACHE, cached_compile, shaped_compile
+from dj_mint.compiler import _SHAPE_CACHE, cached_compile, shaped_compile
 from helpers import stock
-from testapp.models import Author, Book
+from testapp.models import Author, Book, Tag
 
 
 @pytest.fixture(autouse=True)
@@ -132,17 +132,13 @@ def test_q_args_cache_and_hit(monkeypatch):
     with stock():
         expected = [
             b.pk
-            for b in Book.objects.filter(
-                Q(author__name="alice") | Q(pages__gt=100)
-            ).order_by("pk")
+            for b in Book.objects.filter(Q(author__name="alice") | Q(pages__gt=100)).order_by("pk")
         ]
     calls = counting_as_sql(monkeypatch)
     for _ in range(2):
         got = [
             b.pk
-            for b in Book.objects.filter(
-                Q(author__name="alice") | Q(pages__gt=100)
-            ).order_by("pk")
+            for b in Book.objects.filter(Q(author__name="alice") | Q(pages__gt=100)).order_by("pk")
         ]
         assert got == expected
     assert len(calls) == 1
@@ -184,9 +180,7 @@ def test_select_related_caches_and_hits(monkeypatch):
     for _ in range(2):
         rows = list(Book.objects.select_related("author").order_by("pk"))
         assert [(b.pk, b.author_id) for b in rows] == expected
-        assert all(
-            b.author_id is None or "author" in b._state.fields_cache for b in rows
-        )
+        assert all(b.author_id is None or "author" in b._state.fields_cache for b in rows)
     assert len(calls) == 1
 
 
@@ -561,9 +555,7 @@ def test_lazy_joined_leaf_chains():
     # Multi-hop and exclude chains stay lazy too.
     qs2 = Book.objects.exclude(author__name="alice")
     assert isinstance(qs2, LazyQuerySet)
-    assert [b.pk for b in qs2] == [
-        b.pk for b in Book.objects.all() if b.pk not in expected
-    ]
+    assert [b.pk for b in qs2] == [b.pk for b in Book.objects.all() if b.pk not in expected]
 
 
 def test_lazy_select_related_ops():
@@ -580,9 +572,7 @@ def test_lazy_select_related_ops():
             (b.pk, b.author.name if b.author_id else None)
             for b in Book.objects.select_related("author")
         ]
-    assert [
-        (b.pk, b.author.name if b.author_id else None) for b in rows
-    ] == expected
+    assert [(b.pk, b.author.name if b.author_id else None) for b in rows] == expected
     assert all(b.author_id is None or "author" in b._state.fields_cache for b in rows)
     # Chained + cleared variants.
     qs2 = Book.objects.filter(pages__gt=0).select_related("author")
@@ -614,11 +604,59 @@ def test_lazy_joined_count_and_exists():
         assert Book.objects.filter(author__name="alice").exists() == expected_exists
 
 
-def test_reverse_relation_leaf_isnt_lazy():
-    """author__books traverses a reverse relation - no lazy leaf, stock path."""
+def test_reverse_relation_leaf_is_lazy():
+    """author__books traverses a reverse relation - the hop is modeled."""
     from dj_mint.lazy import LazyQuerySet
 
-    assert not isinstance(Author.objects.filter(books__title="x"), LazyQuerySet)
+    assert isinstance(Author.objects.filter(books__title="x"), LazyQuerySet)
     # And a non-field name still surfaces stock's FieldError.
-    with pytest.raises(Exception):
+    from django.core.exceptions import FieldError
+
+    with pytest.raises(FieldError):
         Book.objects.filter(nosuchfield=1)
+
+
+def test_reverse_relation_caches_and_hits(monkeypatch):
+    with stock():
+        expected = [a.pk for a in Author.objects.filter(books__title="t0")]
+    calls = counting_as_sql(monkeypatch)
+    for _ in range(2):
+        assert [a.pk for a in Author.objects.filter(books__title="t0")] == expected
+    assert len(calls) == 1
+
+
+def test_m2m_leaf_and_hop_cache_and_hit(monkeypatch):
+    tag = Tag.objects.get(label="orm")
+    with stock():
+        hop = [a.pk for a in Author.objects.filter(tags__label="orm")]
+        leaf = [a.pk for a in Author.objects.filter(tags=tag)]
+        pk = [a.pk for a in Author.objects.filter(tags__pk=tag.pk)]
+    calls = counting_as_sql(monkeypatch)
+    for expected, make in (
+        (hop, lambda: Author.objects.filter(tags__label="orm")),
+        (leaf, lambda: Author.objects.filter(tags=tag)),
+        (pk, lambda: Author.objects.filter(tags__pk=tag.pk)),
+    ):
+        for _ in range(2):
+            assert [a.pk for a in make()] == expected
+    # One compile each: first call per shape verifies, the rest hit.
+    assert len(calls) == 3
+
+
+def test_m2m_exclude_matches_stock():
+    """exclude() across m2m splits into a pk-subquery - either way stock wins."""
+    with stock():
+        expected = [a.pk for a in Author.objects.exclude(tags__label="orm")]
+    assert [a.pk for a in Author.objects.exclude(tags__label="orm")] == expected
+    assert [a.pk for a in Author.objects.exclude(tags__label="orm")] == expected
+
+
+def test_reverse_then_forward_t_alias_caches(monkeypatch):
+    """books__author traverses a reverse hop onto a table the base model's
+    field also joins - T%d aliasing must reproduce, not collide."""
+    with stock():
+        expected = [a.pk for a in Author.objects.filter(books__author__name="alice")]
+    calls = counting_as_sql(monkeypatch)
+    for _ in range(2):
+        assert [a.pk for a in Author.objects.filter(books__author__name="alice")] == expected
+    assert len(calls) == 1
