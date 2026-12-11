@@ -324,7 +324,12 @@ def _query_shape(query, connection):
     if (
         query.select_related
         or query.annotations
+        or query.annotation_select_mask
         or query.extra
+        or query.extra_select
+        or query.extra_select_mask
+        or query.extra_tables
+        or query.extra_order_by
         or query.combinator
         or query.group_by
         or query.distinct
@@ -437,6 +442,12 @@ def shaped_compile(query, db):
         compiler, sql = entry
         if sql is None:
             return compiler, None
+        # setup_query() joins the base table as as_sql()'s first side
+        # effect; a hit must leave the query's alias bookkeeping in the
+        # same state (alias_map/alias_refcount are read by later filters,
+        # clones and whitebox users like len(qs.query.alias_map)).
+        if all(query.alias_refcount[a] == 0 for a in query.alias_map):
+            query.get_initial_alias()
         try:
             params = _extract_params(compiler, query.where)
         except EmptyResultSet:

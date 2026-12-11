@@ -248,6 +248,11 @@ def _values_plan(iterable, kind):
     base, others = cached_plan(compiler.connection, "_dj_mint_col_plans", key, compiler)
     if (plan := merged_plan(compiler, base, others)) is None:
         return "fallback"
+    if kind is ValuesKind.DICT and len(plan.ops) < len(keys):
+        # The select carried more output names than the plan has columns
+        # for (e.g. a combinator query's annotation ordering column);
+        # fetch_convert() requires ops >= keys. Stock handles it.
+        return "fallback"
     return keys, plan, compiler, compiled
 
 

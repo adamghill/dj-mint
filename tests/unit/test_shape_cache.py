@@ -207,6 +207,50 @@ def test_nested_q_objects_hit(monkeypatch):
     assert len(calls) == 1
 
 
+def test_extra_parts_are_shape_ineligible(monkeypatch):
+    """.extra() puts tables/order_by in extra_tables/extra_order_by, not
+    query.extra: all of it must bail the shape cache. (Django suite:
+    queries.tests.Queries5Tests.test_ordering_with_extra)"""
+    calls = counting_as_sql(monkeypatch)
+    list(Book.objects.filter(pages__gte=0).extra(order_by=["-pages"]))
+    list(Book.objects.filter(pages__gte=0).extra(tables=["testapp_author"]))
+    list(Book.objects.filter(pages__gte=0).extra(order_by=["pages"]))
+    assert len(calls) == 3
+    assert not _SHAPE_CACHE
+
+
+def test_shape_hit_replays_alias_bookkeeping():
+    """as_sql() joins the base table into alias_map/alias_refcount; a hit
+    must leave the query identically bookkept. (Django suite:
+    queries.tests.Queries1Tests.test_tickets_2076_7256)"""
+    list(Book.objects.order_by("pk"))  # warm the shape
+    qs = Book.objects.order_by("pk")
+    list(qs)  # hit: as_sql skipped
+    assert len(qs.query.alias_map) == 1
+    assert qs.query.alias_refcount[qs.query.model._meta.db_table] == 1
+
+
+def test_combinator_values_falls_back(monkeypatch):
+    """union().values() selects more columns than a col-plan can express;
+    must fall back to stock, not crash. (Django suite:
+    queries.test_qs_combinators...order_on_annotation)"""
+    with stock():
+        expected = [
+            d["pages"]
+            for d in Book.objects.filter(pages__gte=6)
+            .union(Book.objects.filter(pages__lte=5))
+            .order_by("pages")
+            .values("pages")
+        ]
+    assert [
+        d["pages"]
+        for d in Book.objects.filter(pages__gte=6)
+        .union(Book.objects.filter(pages__lte=5))
+        .order_by("pages")
+        .values("pages")
+    ] == expected
+
+
 def test_results_match_stock_broadly():
     """Every whitelisted shape produces stock-identical output."""
     shapes = [
