@@ -463,7 +463,8 @@ def _single_capture(self, stock, key, shape, prefix_exprs):
             extracted = (
                 _UNEXTRACTABLE
                 if prefix is _UNEXTRACTABLE
-                else prefix + _extract_params(compiler, self.query.where)
+                else prefix
+                + _extract_params(compiler, self.query.where, self.query.group_by is not None)
             )
         except EmptyResultSet:
             extracted = None
@@ -493,7 +494,9 @@ def _single_hit(self, connection, sql, prefix_exprs):
         return _UNEXTRACTABLE
     compiler = self.query.get_compiler(using=self.db)
     try:
-        params = prefix + _extract_params(compiler, self.query.where)
+        params = prefix + _extract_params(
+            compiler, self.query.where, self.query.group_by is not None
+        )
     except EmptyResultSet:
         return None
     return _fetch_one(connection, sql, params)

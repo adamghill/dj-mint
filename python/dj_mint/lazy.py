@@ -29,7 +29,7 @@ from django.core.exceptions import EmptyResultSet, FieldDoesNotExist
 from django.db import connections
 from django.db.models import Field, FilteredRelation, Model, Q
 from django.db.models.constants import LOOKUP_SEP
-from django.db.models.expressions import Col, Value
+from django.db.models.expressions import Col, Expression, Value
 from django.db.models.fields.json import JSONField
 from django.db.models.fields.reverse_related import ForeignObjectRel
 from django.db.models.lookups import In, IsNull
@@ -60,6 +60,7 @@ from .compiler import (
     _lhs_sig,
     _lookup_detail,
     _query_shape,
+    _select_exprs,
     _shape_matches_nothing,
     _sr_sig,
     execute_native,
@@ -111,6 +112,7 @@ def _forget_lazy_shapes(**_details):
     _PARAM_COMPILERS.clear()
     _LEAF_MEMO.clear()
     _BUILD_MEMO.clear()
+    _ANN_PARAMS_MEMO.clear()
     _PARAMS_MEMO.clear()
     _PREFIX_MEMO.clear()
     _VFIELD_MEMO.clear()
@@ -231,8 +233,22 @@ def _pure_accessors(owner):
 
 def _accessor_owner(lhs):
     """The object lhs.get_lookup/get_transform delegates to: a Col forwards
-    to its output_field, transforms answer on themselves."""
-    return lhs.output_field if isinstance(lhs, Col) else lhs
+    to its output_field, transforms answer on themselves, and a plain
+    Expression's accessors delegate to its output_field too (annotation-ref
+    leafs). An expr overriding either accessor answers on itself - probing
+    it would fire custom behavior _pure_accessors() exists to avoid."""
+    if isinstance(lhs, Col):
+        return lhs.output_field
+    t = type(lhs)
+    if (
+        getattr(t, "get_lookup", None) is Expression.get_lookup
+        and getattr(t, "get_transform", None) is Expression.get_transform
+    ):
+        try:
+            return lhs.output_field or lhs
+        except Exception:
+            return lhs
+    return lhs
 
 
 def _resolve_leaf(model, name, value):
@@ -270,8 +286,32 @@ def _resolve_leaf(model, name, value):
     # it if alias bookkeeping resolved a reuse or T%d alias instead.
     alias = emitted[active_n - 1][0] if active_n else model._meta.db_table
     col = targets[0].get_col(alias, field)
+    related = field.related_model if field.is_relation else None
+    if related is not None:
+        # check_related_objects(): model instances must be instances of the
+        # field's related model - mismatches are stock's ValueError.
+        vals = value if isinstance(value, (list, tuple)) else (value,)
+        for v in vals:
+            if isinstance(v, Model) and not isinstance(v, related):
+                return None
+    return _leaf_tail(col, rest, value, tuple(emitted), active_n, related)
+
+
+def _leaf_tail(lhs_base, rest, value, emitted, active_n, related):
+    """The transform/lookup tail of leaf resolution, shared by field leafs
+    (_resolve_leaf) and annotation-ref leafs (_resolve_ann_spec): resolve
+    the `__tail` into transforms + a lookup class on lhs_base, gate the
+    rhs, and produce the spec. lhs_base is what _spec_leaf() rebuilds from
+    - a Col for field leafs, the resolved annotation expr for aggrefs."""
+    is_aggref = emitted[:1] == (_AGGREF_EMIT,)
+    if is_aggref:
+        try:
+            # The expr lands in _items_sig() - it must hash for memoizing.
+            hash(lhs_base.identity)
+        except (AttributeError, TypeError):
+            return None
     transforms = []
-    lhs = col
+    lhs = lhs_base
     # Lookups/transforms resolve on the lhs expression itself (Col -> the
     # field's; transforms like JSON KeyTransform override their registry).
     for tname in rest[:-1]:
@@ -337,16 +377,13 @@ def _resolve_leaf(model, name, value):
     elif isinstance(value, (list, tuple)) and any(hasattr(v, "resolve_expression") for v in value):
         # has_keys=[KeyTransform(...)] and friends: same non-param SQL.
         return None
-    if field.is_relation and field.related_model is not None:
-        # check_related_objects(): model instances must be instances of the
-        # field's related model - mismatches are stock's ValueError.
-        related = field.related_model
-        vals = value if isinstance(value, (list, tuple)) else (value,)
-        for v in vals:
-            if isinstance(v, Model) and not isinstance(v, related):
-                return None
-    spec_tail = (tuple(emitted), active_n, lhs.output_field)
-    related = field.related_model if field.is_relation else None
+    try:
+        output_field = lhs.output_field
+    except Exception:
+        # Unresolvable output_field (CombinedExpression over mismatched
+        # types) - stock raises FieldError through its own resolve path.
+        return None
+    spec_tail = (emitted, active_n, output_field)
     try:
         leaf = lookup_cls(lhs, value)
     except Exception:
@@ -363,10 +400,38 @@ def _resolve_leaf(model, name, value):
         if not isinstance(lookup_cls, type):
             return None
         leaf = lookup_cls(lhs, True)
-        return ((lookup_cls, col, tuple(transforms), *spec_tail, related), True)
-    if not leaf.rhs_is_direct_value() or _lhs_sig(leaf.lhs) is None:
+        return ((lookup_cls, lhs_base, tuple(transforms), *spec_tail, related), True)
+    if not leaf.rhs_is_direct_value() or (not is_aggref and _lhs_sig(leaf.lhs) is None):
         return None
-    return ((lookup_cls, col, tuple(transforms), *spec_tail, related), value)
+    return ((lookup_cls, lhs_base, tuple(transforms), *spec_tail, related), value)
+
+
+# Marks an annotation-ref leaf's struct in the emitted slot alongside its
+# split_having_qualify() flags (field leafs store join hops there, and
+# ann-chain specs never reach _walk_level's emitted bookkeeping).
+def _resolve_ann_spec(ann_exprs, name, value):
+    """_resolve_leaf() for `ann_alias__lookup=value` leafs: solve_lookup_type()
+    resolves a name prefix against query.annotations BEFORE names_to_path,
+    so a filter() on an annotation makes the resolved expr the leaf lhs.
+    ann_exprs = {alias: resolved expr} from the chain's annotate ops."""
+    parts = name.split("__")
+    expr = ann_exprs.get(parts[0])
+    if expr is None:
+        return None
+    emitted = (
+        _AGGREF_EMIT,
+        expr.contains_aggregate,
+        expr.contains_over_clause,
+    )
+    return _leaf_tail(expr, parts[1:], value, emitted, 0, None)
+
+
+_AGGREF_EMIT = "aggref"
+
+
+def _ann_exprs(ops):
+    """{alias: resolved expr} the chain's annotate ops record, record order."""
+    return {a: res for op in ops if op[0] == "annotate" for a, _raw, res in op[1]}
 
 
 def _spec_leaf(spec, col=None):
@@ -432,14 +497,19 @@ def _resolve_spec(model, name, value):
     return (struct, value)
 
 
-def _resolve_specs(model, kwargs):
+def _resolve_specs(model, kwargs, ann=None):
     """(specs, kwargs) - [(struct, value), ...] in Q's sorted-kwargs
     order, plus kwargs with any single-use iterables materialized for the
-    replay path - or None to fall back to stock."""
+    replay path - or None to fall back to stock. ann = the chain's
+    {alias: resolved expr} - solve_lookup_type() checks annotations before
+    names_to_path, so an alias colliding with a field resolves to the
+    annotation."""
     specs = []
     norm = None
     for name, value in sorted(kwargs.items()):
-        spec = _resolve_spec(model, name, value)
+        spec = _resolve_ann_spec(ann, name, value) if ann else None
+        if spec is None:
+            spec = _resolve_spec(model, name, value)
         if spec is None:
             return None
         specs.append(spec)
@@ -452,7 +522,7 @@ def _resolve_specs(model, kwargs):
     return specs, (norm if norm is not None else dict(kwargs))
 
 
-def _resolve_q(model, q):
+def _resolve_q(model, q, ann=None):
     """(connector, negated, items, n_children) spec tree for a Q object, or
     None. items hold leaf specs or nested trees; n_children is the real
     len(q.children) (empty subtrees count for JoinPromoter voting).
@@ -463,7 +533,7 @@ def _resolve_q(model, q):
     items = []
     for child in q.children:
         if isinstance(child, Q):
-            sub = _resolve_q(model, child)
+            sub = _resolve_q(model, child, ann)
             if sub is None:
                 return None
             cconn, cneg, citems, _ = sub
@@ -473,7 +543,9 @@ def _resolve_q(model, q):
                 else:
                     items.append(sub)
         elif isinstance(child, tuple) and len(child) == 2:
-            spec = _resolve_spec(model, child[0], child[1])
+            spec = _resolve_ann_spec(ann, child[0], child[1]) if ann else None
+            if spec is None:
+                spec = _resolve_spec(model, child[0], child[1])
             # spec[1] is not child[1] means the rhs was materialized (an
             # iterator consumed for __in) - replaying the original Q would
             # then see an exhausted generator: let stock resolve it.
@@ -921,16 +993,14 @@ def _lazy_build_ann(lqs, connection):
     shape = _query_shape(qs.query, connection)
     if shape is None:
         return _NO_SHAPE
-    ann = qs.query.annotation_select
-    selected = qs.query.selected
-    if selected is None:
-        ann_exprs = tuple(ann.values())
-    else:
-        ann_exprs = tuple(ann[name] for name in selected.values() if name in ann)
+    # Select-clause exprs in get_select() emission order: annotations plus
+    # whatever values() put in query.select - _lazy_params() compiles them
+    # for the params that precede the where tree's.
+    ann_exprs = tuple(_select_exprs(qs.query))
     kind = _VALUES_KINDS.get(qs._iterable_class)
     return (
         shape,
-        _ops_leafs(lqs._lazy_ops),
+        _ops_leafs_ann(lqs._lazy_ops),
         kind[1] if kind is not None else None,
         ann_exprs,
     )
@@ -940,6 +1010,11 @@ def _lazy_build_ann(lqs, connection):
 # a pure function of the ops' structure; memoizing it skips the bookkeeping
 # walk on every same-structure chain.
 _BUILD_MEMO = {}
+
+# expr -> compiled select-clause params, for the ann_exprs side of
+# _lazy_params(). Keyed on the expr objects held alive by _BUILD_MEMO's
+# entries (hash is Expression.identity - structural, so equal exprs share).
+_ANN_PARAMS_MEMO = {}
 
 
 def _spec_detail(struct, value, connection):
@@ -1013,6 +1088,84 @@ def _ops_leafs(ops):
     )
 
 
+def _spec_flags(spec):
+    """A leaf spec's (contains_aggregate, contains_over_clause) - aggref
+    specs carry the resolved annotation's flags in the emitted slot; field
+    leafs are never aggregate/over (rhs is a direct value)."""
+    emitted = spec[0][3]
+    if emitted and emitted[0] == _AGGREF_EMIT:
+        return emitted[1], emitted[2]
+    return False, False
+
+
+def _items_flags(items):
+    """A spec tree's aggregate/over clause flags (any descendant leaf)."""
+    agg = over = False
+    for item in items:
+        if isinstance(item[0], str):
+            ca, co = _items_flags(item[2])
+        else:
+            ca, co = _spec_flags(item)
+        agg = agg or ca
+        over = over or co
+        if agg and over:
+            break
+    return agg, over
+
+
+def _specs_split(items, in_negated, connector):
+    """WhereNode.split_having_qualify() mirrored over a spec tree: returns
+    (where, having, qualify) leaf lists in each clause's param order.
+    items are the children of a node whose own in_negated was already
+    folded by the caller."""
+    has_agg, has_over = _items_flags(items)
+    if not has_agg and not has_over:
+        return list(_iter_specs(items)), [], []
+    must_connected = (
+        (in_negated and connector == "AND")
+        or (not in_negated and connector == "OR")
+        or connector == "XOR"
+    )
+    if must_connected and has_agg and not has_over:
+        # split_having_qualify()'s whole-node-to-HAVING shortcut.
+        return [], list(_iter_specs(items)), []
+    w, h, q = [], [], []
+    for item in items:
+        if isinstance(item[0], str):
+            cconn, cneg, citems, _n = item
+            cw, ch, cq = _specs_split(citems, in_negated ^ cneg, cconn)
+            w += cw
+            h += ch
+            q += cq
+        else:
+            agg, over = _spec_flags(item)
+            (q if over else h if agg else w).append(item)
+    if must_connected and q:
+        # Disjunctive heterogeneous predicates -> the whole node qualifies.
+        return [], [], list(_iter_specs(items))
+    return w, h, q
+
+
+def _ops_leafs_ann(ops):
+    """Leaf specs in as_sql() param order for annotate-bearing chains:
+    where-part leafs, then having, then qualify - split_having_qualify()
+    semantics over the recorded spec trees."""
+    w, h, q = [], [], []
+    for op in ops:
+        if op[0] == "filter":
+            ow, oh, oq = _specs_split(op[3], False, "AND")
+        elif op[0] == "exclude":
+            # exclude() adds ~Q - its items live under a negated AND node
+            # whose in_negated is True (root where isn't negated).
+            ow, oh, oq = _specs_split(op[3], True, "AND")
+        else:
+            continue
+        w += ow
+        h += oh
+        q += oq
+    return tuple(w + h + q)
+
+
 def _lazy_built(lqs, connection, db):
     """(shape, leaf_specs, vkind) for the recorded ops, or _NO_SHAPE.
 
@@ -1037,7 +1190,12 @@ def _lazy_built(lqs, connection, db):
     if built is _NO_SHAPE:
         return _NO_SHAPE
     shape, vkind, ann_exprs = built
-    built = (shape, _ops_leafs(lqs._lazy_ops), vkind, ann_exprs)
+    leafs = (
+        _ops_leafs_ann(lqs._lazy_ops)
+        if any(op[0] == "annotate" for op in lqs._lazy_ops)
+        else _ops_leafs(lqs._lazy_ops)
+    )
+    built = (shape, leafs, vkind, ann_exprs)
     lqs._lazy_built = built
     return built
 
@@ -1077,8 +1235,22 @@ def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
     tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
     params = []
     for expr in ann_exprs:
-        _, ps = compiler.compile(expr)
-        params.extend(ps)
+        # ann_exprs are the memoized built entry's own expr objects - their
+        # params are a pure function of (expr, db, tz), so compile once.
+        try:
+            akey = (expr, db, tzname)
+            ent = _ANN_PARAMS_MEMO.get(akey, _MISS)
+        except TypeError:
+            akey = None
+            ent = _MISS
+        if ent is _MISS:
+            _, ps = compiler.compile(expr)
+            ent = tuple(ps)
+            if akey is not None:
+                if len(_ANN_PARAMS_MEMO) >= _MAX_SHAPES:
+                    _ANN_PARAMS_MEMO.clear()
+                _ANN_PARAMS_MEMO[akey] = ent
+        params.extend(ent)
     for spec in leaf_specs:
         struct, value = spec
         try:
@@ -1774,6 +1946,36 @@ def mint_exclude(self, *args, **kwargs):
     return _lazy_or_stock(self, "exclude", _STOCK_EXCLUDE, args, kwargs)
 
 
+def _is_iterator(v):
+    """A self-iterable (generator, map, iter()) - one pass, then exhausted.
+    Leaf resolution probes instantiate lookups whose prep iterates the rhs;
+    if resolution then bails - or the op records - stock must still see the
+    values, so iterators are materialized before resolution."""
+    return hasattr(v, "__next__") and hasattr(v, "__iter__")
+
+
+def _norm_q(q):
+    """q, or a clone with iterator leaf rhs replaced by lists. The clone
+    keeps the user's Q untouched (it may be reused)."""
+    need = False
+    children = []
+    for child in q.children:
+        if isinstance(child, Q):
+            sub = _norm_q(child)
+            children.append(sub)
+            need = need or sub is not child
+        elif isinstance(child, tuple) and len(child) == 2 and _is_iterator(child[1]):
+            children.append((child[0], list(child[1])))
+            need = True
+        else:
+            children.append(child)
+    if not need:
+        return q
+    clone = q.copy()
+    clone.children = children
+    return clone
+
+
 def _lazy_or_stock(qs, kind, stock, args, kwargs):
     # A queryset in the deferred-filter pipeline (related_descriptors) or
     # with cloning disabled keeps stock semantics; flags travel to the
@@ -1792,14 +1994,23 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
             return stock(qs._realize(), *args, **kwargs)
         sliced = _ops_sliced(qs._lazy_ops)
         clean = True
+        ann = _ann_exprs(qs._lazy_ops)
     else:
         if not qs._cloning_enabled:
             return stock(qs, *args, **kwargs)
         sliced = qs.query.is_sliced
         clean = _base_is_clean(qs)
+        ann = None
     if (args or kwargs) and sliced:
         raise TypeError("Cannot filter a query once a slice has been taken.")
-    resolved = _resolve_specs(qs.model, kwargs) if kwargs else ((), dict(kwargs))
+    # Materialize iterator rhs before resolution: spec probes (In, Range and
+    # friends iterate the rhs in their ctor) would otherwise leave exhausted
+    # iterators for the stock fallback or the recorded op's replay.
+    if kwargs and any(_is_iterator(v) for v in kwargs.values()):
+        kwargs = {name: list(v) if _is_iterator(v) else v for name, v in kwargs.items()}
+    if args:
+        args = tuple(_norm_q(a) if isinstance(a, Q) else a for a in args)
+    resolved = _resolve_specs(qs.model, kwargs, ann) if kwargs else ((), dict(kwargs))
     ok = resolved is not None
     if ok:
         q_items = []
@@ -1807,7 +2018,7 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
             if not isinstance(arg, Q):
                 ok = False
                 break
-            tree = _resolve_q(qs.model, arg)
+            tree = _resolve_q(qs.model, arg, ann)
             if tree is None:
                 ok = False
                 break
@@ -1926,9 +2137,8 @@ def _lazy_annotate(qs, args, kwargs, select):
         if not qs._cloning_enabled or qs._realized is not None or qs._lazy_base is None:
             return stock(qs._realize(), *args, **kwargs)
         ops = qs._lazy_ops
-        # annotate() after values()/values_list() re-masks the select, and
-        # after a slice it wraps the limited query - realize either way.
-        if _ops_sliced(ops) or any(op[0] in ("values", "values_list") for op in ops):
+        # annotate() after a slice wraps the limited query - realize.
+        if _ops_sliced(ops):
             return stock(qs._realize(), *args, **kwargs)
         prior = tuple((a, e, op[2]) for op in ops if op[0] == "annotate" for a, _raw, e in op[1])
     else:
@@ -1954,7 +2164,10 @@ def _lazy_annotate(qs, args, kwargs, select):
             raise TypeError("Complex annotations require an alias") from None
         annotations[arg.default_alias] = arg
     annotations.update(kwargs)
-    names = _field_names(qs.model)
+    # _annotate() checks conflicts against qs._fields when set - a values()
+    # mask shrinks the namespace (annotate(num=...) after values('pk') is
+    # legal because 'num' isn't selected).
+    names = qs._fields if qs._fields is not None else _field_names(qs.model)
     for alias, annotation in annotations.items():
         if alias in names:
             raise ValueError(f"The annotation '{alias}' conflicts with a field on the model.")

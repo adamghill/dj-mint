@@ -4,11 +4,22 @@ back to stock) before the query runs, without compiling it twice."""
 import copy
 import threading
 
-from django.core.exceptions import EmptyResultSet
+from django.core.exceptions import EmptyResultSet, FieldError
 from django.core.signals import setting_changed
 from django.db import DatabaseError, connections
 from django.db.models.aggregates import Aggregate
-from django.db.models.expressions import Col, Star, Value
+from django.db.models.expressions import (
+    Case,
+    Col,
+    CombinedExpression,
+    ExpressionWrapper,
+    NegatedExpression,
+    OrderBy,
+    OrderByList,
+    Star,
+    Value,
+    When,
+)
 from django.db.models.lookups import In, IntegerFieldOverflow, IsNull, Lookup, Transform
 from django.db.models.sql.compiler import (
     GET_ITERATOR_CHUNK_SIZE,
@@ -353,15 +364,20 @@ def _lookup_detail(lookup_cls, output_field, rhs, connection):
     return detail
 
 
-def _leaf_sig(leaf, base_table, connection):
-    """(class, lhs sig, detail) for a whitelist leaf, or None."""
-    lhs_sig = _lhs_sig(leaf.lhs) if isinstance(leaf, Lookup) else None
-    if (
-        not isinstance(leaf, Lookup)
-        or leaf.bilateral_transforms
-        or not leaf.rhs_is_direct_value()
-        or lhs_sig is None
-    ):
+def _leaf_sig(leaf, base_table, connection, alias_map=None):
+    """(class, lhs sig, detail) for a whitelist leaf, or None.
+
+    A Col/Transform lhs sigs by column; anything else (a resolved aggregate
+    or select-expression lhs - filtering on an annotation lands such leafs
+    in the where tree, and the compiler pushes aggregate ones to HAVING)
+    sigs through _expr_sig()."""
+    if not isinstance(leaf, Lookup) or leaf.bilateral_transforms or not leaf.rhs_is_direct_value():
+        return None
+    if isinstance(leaf.lhs, (Col, Transform)):
+        lhs_sig = _lhs_sig(leaf.lhs)
+    else:
+        lhs_sig = _expr_sig(leaf.lhs, base_table, alias_map or {}, connection)
+    if lhs_sig is None:
         return None
     detail = _lookup_detail(type(leaf), leaf.lhs.output_field, leaf.rhs, connection)
     if detail is _BAD_DETAIL:
@@ -369,16 +385,16 @@ def _leaf_sig(leaf, base_table, connection):
     return (type(leaf), lhs_sig, detail)
 
 
-def _where_sig(node, base_table, connection):
+def _where_sig(node, base_table, connection, alias_map=None):
     """(connector, negated, child sigs) for a where tree, or None to bail."""
     if not isinstance(node, WhereNode):
         return None
     sigs = []
     for child in node.children:
         if isinstance(child, WhereNode):
-            sig = _where_sig(child, base_table, connection)
+            sig = _where_sig(child, base_table, connection, alias_map)
         else:
-            sig = _leaf_sig(child, base_table, connection)
+            sig = _leaf_sig(child, base_table, connection, alias_map)
         if sig is None:
             return None
         sigs.append(sig)
@@ -416,9 +432,9 @@ def _query_shape(query, connection):
     by the key itself: leaf sigs carry their resolved lhs alias, and
     _lookup_joins/used_aliases/alias_map/sig of select_related pin down the
     join structure. Annotations are whitelisted per expression by
-    _agg_expr_sig() (bare Value/Col/Transform/Aggregate over whitelisted
-    aliases), group_by is sig'd too, and their select-clause params are
-    re-derived like the where's.
+    _expr_sig() (Value/Col/Transform/Aggregate/Case/When/combined exprs
+    over whitelisted aliases), group_by is sig'd too, and their
+    select-clause params are re-derived like the where's.
     """
     if (
         query.extra
@@ -450,27 +466,36 @@ def _query_shape(query, connection):
     for join in query.alias_map.values():
         if not isinstance(join, (BaseTable, Join)) or getattr(join, "filtered_relation", None):
             return None
-    where = _where_sig(query.where, base_table, connection)
+    where = _where_sig(query.where, base_table, connection, query.alias_map)
     if where is None:
         return None
-    # values()/values_list() put their columns in select; anything not a
-    # base-table column is out of the whitelist's understanding.
+    # values()/values_list() put their columns in select; each must be a
+    # whitelisted select-clause expr (Cols over booked aliases, Values,
+    # expression trees _expr_sig() understands).
     for expr in query.select:
-        if not isinstance(expr, Col) or expr.alias != base_table:
+        if _expr_sig(expr, base_table, query.alias_map, connection) is None:
             return None
     if not all(isinstance(n, str) for n in (*query.order_by, *query.extra_order_by)):
         return None
-    # Selected annotations: bare Value/Col/Transform/Aggregate exprs over
-    # whitelisted aliases only. Anything in annotations but unselected
-    # (a mask narrowing annotation_select) is out of scope.
-    if set(query.annotations) != set(query.annotation_select):
+    # Selected annotations sig through _expr_sig(). Annotations masked out
+    # of annotation_select (annotate().values() subsets) are still keyed:
+    # resolved joins live in alias_map and the selected mask is in the key.
+    if not set(query.annotation_select) <= set(query.annotations):
         return None
     ann_sig = []
     for alias, expr in query.annotation_select.items():
-        sig = _agg_expr_sig(expr, base_table, query.alias_map)
+        sig = _expr_sig(expr, base_table, query.alias_map, connection)
         if sig is None:
             return None
         ann_sig.append((alias, sig))
+    if query.selected is not None:
+        # Mask entries holding expr objects directly bypass the select and
+        # annotation_select loops - sig them too.
+        for expr in query.selected.values():
+            if not isinstance(expr, (str, int)) and (
+                _expr_sig(expr, base_table, query.alias_map, connection) is None
+            ):
+                return None
     # group_by: True = all select cols (aggregates), a tuple of exprs
     # (values().annotate()), None/empty = no grouping.
     group_by = query.group_by
@@ -479,7 +504,9 @@ def _query_shape(query, connection):
     elif not group_by:
         group_sig = None
     elif isinstance(group_by, tuple):
-        group_sig = tuple(_select_col_sig(expr, base_table, query.alias_map) for expr in group_by)
+        group_sig = tuple(
+            _expr_sig(expr, base_table, query.alias_map, connection) for expr in group_by
+        )
         if any(sig is None for sig in group_sig):
             return None
     else:
@@ -510,41 +537,63 @@ def _query_shape(query, connection):
     )
 
 
-def _extract_params(compiler, where):
+def _extract_params(compiler, where, must_group_by=False):
     """The params as_sql() produces for a whitelist where-tree: compile each
     leaf and take its whole param tuple. Compiling the leaf - not lhs and
     rhs separately - is what reproduces lookups whose as_sql() restructures
     the pieces (YearExact compiles lhs.lhs and skips its own transform, a
-    JSON IsNull folds the rhs into the SQL text)."""
+    JSON IsNull folds the rhs into the SQL text).
+
+    When the tree mixes aggregates in, as_sql() splits it first: WHERE
+    parts emit before HAVING parts before QUALIFY parts, whatever the DFS
+    order was. split_having_qualify() gives the same partition (the split
+    is deterministic per tree shape, which the sig covers)."""
     params = []
-    for leaf in _dfs_leaves(where):
-        _, ps = compiler.compile(leaf)
-        params.extend(ps)
+    if where.contains_aggregate or where.contains_over_clause:
+        parts = where.split_having_qualify(must_group_by=must_group_by)
+    else:
+        parts = (where, None, None)
+    for part in parts:
+        if part is None:
+            continue
+        for leaf in _dfs_leaves(part):
+            _, ps = compiler.compile(leaf)
+            params.extend(ps)
     return params
+
+
+def _select_exprs(query):
+    """Select-clause exprs in get_select() emission order.
+
+    With no mask: query.select then annotation_select. With a `selected`
+    mask (values()/annotate()): mask order, where each entry names an
+    annotation (str), indexes the column list (int), or holds an expr.
+    Default columns are always param-free Cols, so int refs only matter
+    when query.select carries the column list."""
+    if query.selected is None:
+        return [*query.select, *query.annotation_select.values()]
+    exprs = []
+    for expr in query.selected.values():
+        if isinstance(expr, str):
+            exprs.append(query.annotations[expr])
+        elif isinstance(expr, int):
+            if not query.default_cols:
+                exprs.append(query.select[expr])
+        else:
+            exprs.append(expr)
+    return exprs
 
 
 def _select_params(compiler, query):
     """Params the SELECT clause emits before WHERE's, in get_select() order.
 
-    Only annotation_select exprs can contribute params on whitelisted
-    queries (Value literals, expression trees containing Values); model and
-    values() columns are Cols. Emission order is annotation_select order,
-    or `selected` order when a values()/annotate mask exists - compiling
-    each expr (not just Value) reproduces lookups that fold rhs params into
-    SQL text the same way _extract_params does for where leafs.
-    """
-    if not query.annotation_select:
-        return []
-    if query.selected is None:
-        exprs = query.annotation_select.values()
-    else:
-        exprs = [
-            query.annotation_select[name]
-            for name in query.selected.values()
-            if name in query.annotation_select
-        ]
+    Whitelisted select exprs contribute params (Value literals, aggregate
+    FILTER clauses, expression trees containing Values); plain model and
+    values() columns are Cols. Compiling each expr - not just Value -
+    reproduces lookups that fold rhs params into SQL text the same way
+    _extract_params does for where leafs."""
     params = []
-    for expr in exprs:
+    for expr in _select_exprs(query):
         _, ps = compiler.compile(expr)
         params.extend(ps)
     return params
@@ -552,8 +601,11 @@ def _select_params(compiler, query):
 
 def _row_params(compiler, query):
     """The full param list as_sql() emits: select-clause params first,
-    then the where tree's."""
-    return [*_select_params(compiler, query), *_extract_params(compiler, query.where)]
+    then the where/having/qualify tree's."""
+    return [
+        *_select_params(compiler, query),
+        *_extract_params(compiler, query.where, query.group_by is not None),
+    ]
 
 
 def _shape_matches_nothing(shape):
@@ -683,20 +735,6 @@ def _col_alias(expr):
     return expr.alias if isinstance(expr, Col) else None
 
 
-def _select_col_sig(expr, base_table, alias_map):
-    """_lhs_sig for a bare column/transform select expr on a whitelisted
-    alias, or None. The base table may have no alias_map entry yet
-    (setup_query materializes it at compile time); every other alias must
-    already be a plain Join/BaseTable in alias_map."""
-    if not isinstance(expr, (Col, Transform)):
-        return None
-    sig = _lhs_sig(expr)
-    alias = _col_alias(expr)
-    if sig is None or (alias != base_table and alias not in alias_map):
-        return None
-    return sig
-
-
 def _value_placeholder_safe(expr):
     """False when a Value's output_field wraps the %s marker in SQL text
     (get_placeholder_sql, e.g. %s::jsonb): that text varies per field, which
@@ -705,42 +743,172 @@ def _value_placeholder_safe(expr):
     return field is None or not hasattr(field, "get_placeholder_sql")
 
 
-def _agg_expr_sig(expr, base_table, alias_map):
-    """Sig for one annotation_select expression of a query, or None."""
-    if isinstance(expr, Value):
+def _field_sig(field):
+    """Conversion-relevant fingerprint of an output_field: the plan binds
+    field-derived converters per shape, so two exprs differing only in
+    output_field must not share one."""
+    if field is None:
+        return None
+    try:
+        internal = field.get_internal_type()
+    except Exception:
+        internal = None
+    return (type(field), internal)
+
+
+def _of_sig(expr):
+    """_field_sig() of an expr's output_field. _output_field_or_none is NOT
+    None-safe - it calls output_field, which resolves and can raise
+    FieldError (mixed-type F-arithmetic); an expr whose field can't be
+    resolved just gets no field sig (stock defers that raise to eval)."""
+    try:
+        field = expr._output_field_or_none
+    except FieldError:
+        return None
+    return _field_sig(field)
+
+
+# Aggregates whose SQL the whitelist understands: the stock classes only.
+# A custom subclass can override as_<vendor>()/template to emit anything
+# under a colliding sig - stock path for those.
+_AGGREGATE_TYPES = set()
+
+
+def _collect_aggregates(cls):
+    for sub in cls.__subclasses__():
+        if sub.__module__ == "django.db.models.aggregates":
+            _AGGREGATE_TYPES.add(sub)
+        _collect_aggregates(sub)
+
+
+_collect_aggregates(Aggregate)
+
+# Constructor-arg names _expr_sig()'s aggregate branch models structurally;
+# every other bound arg (StdDev's sample, custom extras) goes into the sig
+# verbatim via Expression.identity.
+_AGG_MODELED_ARGS = {
+    "expression",
+    "expressions",
+    "filter",
+    "order_by",
+    "distinct",
+    "default",
+}
+
+
+def _expr_sig(expr, base_table, alias_map, connection):
+    """Structural sig for a whitelisted select-clause expression, or None.
+
+    Covers the resolved exprs that can appear in annotation_select, select
+    (values(**exprs)) and group_by, plus as lookup lhs's (annotation refs):
+    Value/Col/Transform columns, stock aggregates (optionally FILTER-ed and
+    ORDER-ed), Case/When, and combined/wrapped expressions. The sig must
+    capture everything that changes the emitted SQL text for equal inputs -
+    rhs params are the callers' job (they come out of compile())."""
+    if type(expr) is Value:
         # The value lands in params (SELECT %s AS "a"), not the SQL - as
-        # long as no placeholder SQL text depends on the output_field.
-        return ("value",) if _value_placeholder_safe(expr) else None
-    if isinstance(expr, Aggregate):
+        # long as no placeholder SQL text depends on the output_field and
+        # the value isn't None (None folds into a NULL literal in the text).
+        if not _value_placeholder_safe(expr):
+            return None
+        return ("value", expr.value is None, _of_sig(expr))
+    if isinstance(expr, (Col, Transform)):
+        sig = _lhs_sig(expr)
+        alias = _col_alias(expr)
+        if sig is None or (alias != base_table and alias not in alias_map):
+            return None
+        return ("lhs", sig)
+    if type(expr) is Star:
+        return ("star",)
+    if type(expr) in _AGGREGATE_TYPES:
         srcs = expr.get_source_expressions()
-        # source_expressions is (source, filter, order_by); only a bare
-        # column/star/value source is understood - filtered or ordered
-        # aggregates contribute SQL (and params) outside this whitelist.
-        if len(srcs) != 3 or srcs[1] is not None or srcs[2] is not None:
+        # source_expressions is (*sources, filter, order_by). FILTER's
+        # condition is a resolved WhereNode (sig'd like the query where);
+        # order_by is an OrderByList of OrderBy exprs.
+        if len(srcs) < 2:
             return None
-        if getattr(expr, "extra", None):
-            return None
-        # default= contributes COALESCE SQL + params outside the model.
+        # default= resolves to Coalesce before reaching here - reject the
+        # raw attr anyway so un-resolved exprs can't slip through.
         if getattr(expr, "default", None) is not None:
             return None
-        src = srcs[0]
-        if isinstance(src, (Col, Transform)):
-            src_sig = _select_col_sig(src, base_table, alias_map)
-            if src_sig is None:
+        *src_exprs, agg_filter, agg_order = srcs
+        src_sigs = []
+        for src in src_exprs:
+            sig = _expr_sig(src, base_table, alias_map, connection)
+            if sig is None:
                 return None
-        elif isinstance(src, Star):
-            src_sig = ("star",)
-        elif isinstance(src, Value):
-            if not _value_placeholder_safe(src):
+            src_sigs.append(sig)
+        filter_sig = None
+        if agg_filter is not None:
+            filter_sig = _where_sig(agg_filter.condition, base_table, connection, alias_map)
+            if filter_sig is None:
                 return None
-            src_sig = ("value",)
-        else:
+        order_sig = None
+        if agg_order is not None:
+            order_sig = _expr_sig(agg_order, base_table, alias_map, connection)
+            if order_sig is None:
+                return None
+        try:
+            extra_args = tuple(kv for kv in expr.identity[1:] if kv[0] not in _AGG_MODELED_ARGS)
+        except (AttributeError, TypeError):
             return None
-        # repr distinguishes per-instance kwargs that change the emitted SQL
-        # (StdDev(sample=...), distinct=, ...) but aren't part of src_sig.
-        return (type(expr), src_sig, getattr(expr, "distinct", False), repr(expr))
-    if (sig := _select_col_sig(expr, base_table, alias_map)) is not None:
-        return ("lhs", sig)
+        return (
+            type(expr),
+            tuple(src_sigs),
+            getattr(expr, "distinct", False),
+            filter_sig,
+            order_sig,
+            extra_args,
+            _of_sig(expr),
+        )
+    if type(expr) is Case:
+        sigs = [
+            _expr_sig(src, base_table, alias_map, connection)
+            for src in expr.get_source_expressions()
+        ]
+        if not all(sigs):
+            return None
+        return (type(expr), tuple(sigs), _of_sig(expr))
+    if type(expr) is When:
+        cond, then = expr.get_source_expressions()
+        cond_sig = _where_sig(cond, base_table, connection, alias_map)
+        then_sig = _expr_sig(then, base_table, alias_map, connection)
+        if cond_sig is None or then_sig is None:
+            return None
+        return (type(expr), cond_sig, then_sig)
+    if type(expr) is CombinedExpression:
+        lhs_sig = _expr_sig(expr.lhs, base_table, alias_map, connection)
+        rhs_sig = _expr_sig(expr.rhs, base_table, alias_map, connection)
+        if lhs_sig is None or rhs_sig is None:
+            return None
+        return (
+            type(expr),
+            expr.connector,
+            lhs_sig,
+            rhs_sig,
+            _of_sig(expr),
+        )
+    if type(expr) is NegatedExpression:
+        (src,) = expr.get_source_expressions()
+        sig = _expr_sig(src, base_table, alias_map, connection)
+        return (type(expr), sig) if sig is not None else None
+    if type(expr) is ExpressionWrapper:
+        (src,) = expr.get_source_expressions()
+        sig = _expr_sig(src, base_table, alias_map, connection)
+        if sig is None:
+            return None
+        return (type(expr), sig, _of_sig(expr))
+    if type(expr) is OrderBy:
+        sig = _expr_sig(expr.expression, base_table, alias_map, connection)
+        if sig is None:
+            return None
+        return (type(expr), sig, expr.descending, expr.nulls_first, expr.nulls_last)
+    if isinstance(expr, OrderByList):
+        sigs = [
+            _expr_sig(src, base_table, alias_map, connection)
+            for src in expr.get_source_expressions()
+        ]
+        return (type(expr), tuple(sigs)) if all(sigs) else None
     return None
 
 
@@ -786,14 +954,14 @@ def _single_shape(query, connection):
     for join in query.alias_map.values():
         if not isinstance(join, (BaseTable, Join)) or getattr(join, "filtered_relation", None):
             return None
-    where = _where_sig(query.where, base_table, connection)
+    where = _where_sig(query.where, base_table, connection, query.alias_map)
     if where is None:
         return None
     if not all(isinstance(n, str) for n in (*query.order_by, *query.extra_order_by)):
         return None
     select_sig = []
     for alias, expr in query.annotation_select.items():
-        sig = _agg_expr_sig(expr, base_table, query.alias_map)
+        sig = _expr_sig(expr, base_table, query.alias_map, connection)
         if sig is None:
             return None
         select_sig.append((alias, sig))
@@ -840,7 +1008,7 @@ def _single_params(compiler, query):
     for expr in query.annotation_select.values():
         _, ps = compiler.compile(expr)
         params.extend(ps)
-    params.extend(_extract_params(compiler, query.where))
+    params.extend(_extract_params(compiler, query.where, query.group_by is not None))
     return params
 
 

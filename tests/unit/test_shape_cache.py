@@ -8,7 +8,7 @@ import threading
 
 import pytest
 from django.db import connection, connections
-from django.db.models import Count, F, Q, Sum, Value
+from django.db.models import Case, Count, F, FloatField, IntegerField, Q, Sum, Value, When
 from django.db.models.sql.compiler import SQLCompiler
 from django.test.utils import CaptureQueriesContext
 
@@ -175,9 +175,10 @@ def test_aggregate_over_join_caches(monkeypatch):
     assert len(calls) == 1
 
 
-def test_filter_on_annotation_stays_stock(monkeypatch):
+def test_filter_on_annotation_caches(monkeypatch):
     """filter() on an annotation resolves to an aggregate lhs - a HAVING
-    clause outside the leaf whitelist. Never cached, still correct."""
+    clause, whose leaf sigs through _expr_sig() and whose params follow
+    split_having_qualify() order."""
     with stock():
         expected = [
             (a.name, a.n)
@@ -189,7 +190,7 @@ def test_filter_on_annotation_stays_stock(monkeypatch):
             (a.name, a.n)
             for a in Author.objects.annotate(n=Count("books")).filter(n__gt=0).order_by("pk")
         ] == expected
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
 def test_joined_leaf_caches_and_hits(monkeypatch):
@@ -900,9 +901,8 @@ def test_lazy_annotate_call_time_state():
 
     with register_lookup(IntegerField, Doubled):
         qs = Book.objects.annotate(dp=F("pages__doubled"))
-    with stock():
-        with register_lookup(IntegerField, Doubled):
-            expected = list(Book.objects.annotate(dp=F("pages__doubled")).values_list("dp", flat=True))
+    with stock(), register_lookup(IntegerField, Doubled):
+        expected = list(Book.objects.annotate(dp=F("pages__doubled")).values_list("dp", flat=True))
     assert list(qs.values_list("dp", flat=True)) == expected
 
 
@@ -912,3 +912,169 @@ def test_lazy_annotate_ordered_property():
     assert Author.objects.annotate(n=Count("books")).ordered is False
     qs = Author.objects.annotate(n=Count("books")).order_by("name")
     assert qs.ordered is True
+
+
+def test_annotate_p6c_shapes_cache(monkeypatch):
+    """P6c coverage: filtered aggregates, Case/When, F arithmetic and
+    values().annotate() group-bys all produce whitelisted shapes."""
+    with stock():
+        expected = {
+            "filtered": list(
+                Book.objects.annotate(n=Count("pk", filter=Q(pages__gte=0))).values_list(
+                    "n", flat=True
+                )
+            ),
+            "case": list(
+                Book.objects.annotate(
+                    s=Case(When(pages__gte=0, then=Value("big")), default=Value("sm"))
+                ).values_list("s", flat=True)
+            ),
+            "arith": list(Book.objects.annotate(d=F("pages") * 2).values_list("d", flat=True)),
+            "grouped": list(Book.objects.values("author").annotate(n=Count("pk"))),
+            "masked": list(Book.objects.annotate(n=Count("pk")).values("author")),
+            "joined_values": list(Book.objects.values("author__name").annotate(n=Count("pk"))),
+        }
+    calls = counting_as_sql(monkeypatch)
+    got = {
+        "filtered": list(
+            Book.objects.annotate(n=Count("pk", filter=Q(pages__gte=0))).values_list("n", flat=True)
+        ),
+        "case": list(
+            Book.objects.annotate(
+                s=Case(When(pages__gte=0, then=Value("big")), default=Value("sm"))
+            ).values_list("s", flat=True)
+        ),
+        "arith": list(Book.objects.annotate(d=F("pages") * 2).values_list("d", flat=True)),
+        "grouped": list(Book.objects.values("author").annotate(n=Count("pk"))),
+        "masked": list(Book.objects.annotate(n=Count("pk")).values("author")),
+        "joined_values": list(Book.objects.values("author__name").annotate(n=Count("pk"))),
+    }
+    assert got == expected
+    calls.clear()
+    got_again = {
+        "filtered": list(
+            Book.objects.annotate(n=Count("pk", filter=Q(pages__gte=0))).values_list("n", flat=True)
+        ),
+        "case": list(
+            Book.objects.annotate(
+                s=Case(When(pages__gte=0, then=Value("big")), default=Value("sm"))
+            ).values_list("s", flat=True)
+        ),
+        "arith": list(Book.objects.annotate(d=F("pages") * 2).values_list("d", flat=True)),
+        "grouped": list(Book.objects.values("author").annotate(n=Count("pk"))),
+        "masked": list(Book.objects.annotate(n=Count("pk")).values("author")),
+        "joined_values": list(Book.objects.values("author__name").annotate(n=Count("pk"))),
+    }
+    assert got_again == expected
+    assert len(calls) == 0
+
+
+def test_having_param_order(monkeypatch):
+    """as_sql() emits WHERE params before HAVING's whatever the children
+    order was - _extract_params() must follow split_having_qualify()."""
+    with stock():
+        expected = list(Book.objects.annotate(n=Count("pk")).filter(n__gt=0).filter(flag=True))
+    calls = counting_as_sql(monkeypatch)
+    for _ in range(2):
+        assert (
+            list(Book.objects.annotate(n=Count("pk")).filter(n__gt=0).filter(flag=True)) == expected
+        )
+        # The reverse op order produces the same SQL text with swapped
+        # where/having leaf positions - a distinct shape, same guarantee.
+        assert (
+            list(Book.objects.annotate(n=Count("pk")).filter(flag=True).filter(n__gt=0)) == expected
+        )
+        assert list(Book.objects.annotate(n=Count("pk")).filter(Q(n__gt=2) | Q(flag=True)))
+    assert len(calls) == 3
+
+
+def test_value_none_sig_distinct(monkeypatch):
+    """Value(None) folds into a NULL literal in SQL text while Value(2) is a
+    param - the two must not share a shape."""
+    with stock():
+        lit = list(Book.objects.annotate(r=F("pages") + None).values_list("r", flat=True))
+        param = list(Book.objects.annotate(r=F("pages") + 2).values_list("r", flat=True))
+    assert list(Book.objects.annotate(r=F("pages") + None).values_list("r", flat=True)) == lit
+    assert list(Book.objects.annotate(r=F("pages") + 2).values_list("r", flat=True)) == param
+
+
+def test_masked_field_annotation_allowed():
+    """annotate(alias=field_name) is legal when values()/values_list()
+    masked the field out - stock checks qs._fields, not the model."""
+    with stock():
+        expected = list(Book.objects.values("author").annotate(pages=Count("pk")))
+    assert list(Book.objects.values("author").annotate(pages=Count("pk"))) == expected
+    # ...while an alias colliding with a SELECTED field still raises.
+    with pytest.raises(ValueError):
+        Book.objects.values("author").annotate(author=Count("pk"))
+
+
+def test_custom_aggregate_subclass_stays_stock():
+    """A user Aggregate subclass can override as_<vendor>/template to emit
+    anything - the whitelist only covers the stock classes."""
+    from django.db.models import Sum as _Sum
+
+    class MySum(_Sum):
+        pass
+
+    with stock():
+        expected = list(Book.objects.annotate(s=MySum("pages")).values_list("s", flat=True))
+    assert list(Book.objects.annotate(s=MySum("pages")).values_list("s", flat=True)) == expected
+
+
+def test_output_field_distinct_sig():
+    """Sum(..., output_field=IntegerField vs FloatField): same SQL text,
+    different converters - the sig must keep them apart."""
+    with stock():
+        as_int = list(
+            Book.objects.annotate(s=Sum(F("pages") + 0, output_field=IntegerField())).values_list(
+                "s", flat=True
+            )
+        )
+        as_float = list(
+            Book.objects.annotate(s=Sum(F("pages") + 0, output_field=FloatField())).values_list(
+                "s", flat=True
+            )
+        )
+    i = list(
+        Book.objects.annotate(s=Sum(F("pages") + 0, output_field=IntegerField())).values_list(
+            "s", flat=True
+        )
+    )
+    f = list(
+        Book.objects.annotate(s=Sum(F("pages") + 0, output_field=FloatField())).values_list(
+            "s", flat=True
+        )
+    )
+    assert i == as_int
+    assert f == as_float
+    assert type(i[0]) is int and type(f[0]) is float
+
+
+def test_iterator_rhs_materialized_before_resolve():
+    """Spec probes consume iterator rhs (In/Range prep iterates). The op
+    record, evals and any stock fallback must all see the values."""
+    with stock():
+        expected = list(Book.objects.filter(pages__in=iter([110, 111])))
+    assert list(Book.objects.filter(pages__in=iter([110, 111]))) == expected
+    # Expression items inside an __in force the stock fallback - the
+    # iterator must already be a list by then or the replay sees IN ().
+    with stock():
+        expected = list(Book.objects.filter(pages__in=iter([110, Value(111)])))
+    assert list(Book.objects.filter(pages__in=iter([110, Value(111)]))) == expected
+    with stock():
+        expected = list(Book.objects.filter(pages__range=iter([100, 149])))
+    assert list(Book.objects.filter(pages__range=iter([100, 149]))) == expected
+
+
+def test_iterator_rhs_in_q_and_ann_ref():
+    """The same iterator handling inside Q() children and on annotation
+    refs - the clone normalizes without mutating the user's Q."""
+    with stock():
+        q = Q(pages__in=iter([110, 111]))
+        expected = list(Book.objects.filter(q))
+    q = Q(pages__in=iter([110, 111]))
+    assert list(Book.objects.filter(q)) == expected
+    with stock():
+        expected = list(Book.objects.alias(pid=F("pk")).filter(pid__in=iter([1, 2])))
+    assert list(Book.objects.alias(pid=F("pk")).filter(pid__in=iter([1, 2]))) == expected
