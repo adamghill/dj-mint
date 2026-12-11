@@ -72,6 +72,12 @@ VARIANT_ORDER = [
     "list_qs",
     "iterator",
     "mint_iterator",
+    "qs_build",
+    "mint_qs_build",
+    "qs_count",
+    "mint_count",
+    "qs_exists",
+    "mint_exists",
     "from_db_loop",
     "fast_new_loop",
     "rust_hydrate_loop",
@@ -277,6 +283,15 @@ def make_variants(model, n, db, select_related=None):
     def list_qs():
         return list(sliced(qs()))
 
+    def qs_build():
+        return qs()
+
+    def qs_count():
+        return qs().count()
+
+    def qs_exists():
+        return qs().exists()
+
     def iterator():
         return list(sliced(qs()).iterator(chunk_size=2000))
 
@@ -320,6 +335,45 @@ def make_variants(model, n, db, select_related=None):
                 q._iterable_class = dj_mint.MintModelIterable
                 return list(q.iterator(chunk_size=2000))
 
+            def mint_qs():
+                # The LazyQuerySet chain install() would produce: order_by on a
+                # pristine base records an op instead of building a Query.
+                from dj_mint.lazy import mint_order_by
+
+                q = mint_order_by(model._default_manager.using(db), "pk")
+                if select_related:
+                    q = q.select_related(*select_related)
+                return q
+
+            def mint_qs_build():
+                return mint_qs()
+
+            def _with_execute_sql(fn):
+                # install() patches SQLCompiler.execute_sql, which the
+                # LazyQuerySet count/exists capture needs on a shape miss
+                # (hits never reach it). Patch only for the call so the
+                # stock variants above stay genuinely stock.
+                from django.db.models.sql.compiler import SQLCompiler
+
+                from dj_mint.compiler import _STOCK_EXECUTE_SQL, mint_execute_sql
+
+                def run():
+                    if SQLCompiler.execute_sql is mint_execute_sql:
+                        return fn()
+                    SQLCompiler.execute_sql = mint_execute_sql
+                    try:
+                        return fn()
+                    finally:
+                        SQLCompiler.execute_sql = _STOCK_EXECUTE_SQL
+
+                return run
+
+            def mint_count():
+                return _with_execute_sql(lambda: mint_qs().count())()
+
+            def mint_exists():
+                return _with_execute_sql(lambda: mint_qs().exists())()
+
             def end_to_end(iterable_cls):
                 def run():
                     q = sliced(qs())
@@ -331,6 +385,9 @@ def make_variants(model, n, db, select_related=None):
             if select_related:
                 variants_extra = {
                     "mint_iterator": mint_iterator,
+                    "mint_qs_build": mint_qs_build,
+                    "mint_count": mint_count,
+                    "mint_exists": mint_exists,
                     "fast_iter_rust": end_to_end(dj_mint.HydrateOnlyModelIterable),
                     "rust_fetch_loop": end_to_end(dj_mint.MintModelIterable),
                 }
@@ -348,6 +405,9 @@ def make_variants(model, n, db, select_related=None):
 
                 variants_extra = {
                     "mint_iterator": mint_iterator,
+                    "mint_qs_build": mint_qs_build,
+                    "mint_count": mint_count,
+                    "mint_exists": mint_exists,
                     "values_list_fast": values_list_fast,
                     "values_fast": values_fast,
                     "rust_hydrate_loop": rust_hydrate_loop,
@@ -362,6 +422,9 @@ def make_variants(model, n, db, select_related=None):
         "values": values,
         "list_qs": list_qs,
         "iterator": iterator,
+        "qs_build": qs_build,
+        "qs_count": qs_count,
+        "qs_exists": qs_exists,
     }
     if "djox" in connections:
 
@@ -549,6 +612,9 @@ def print_table(workload, res, verbose, verified):
         ("qs.iterator()", "iterator", "mint_iterator", None),
         ("values_list()", "values_list", "values_list_fast", None),
         ("values()", "values", "values_fast", None),
+        ("qs() build", "qs_build", "mint_qs_build", None),
+        ("qs.count()", "qs_count", "mint_count", None),
+        ("qs.exists()", "qs_exists", "mint_exists", None),
     ]
     for label, dj, mint, djox in rows:
         if dj not in res:

@@ -365,10 +365,15 @@ def _query_shape(query, connection):
         or query.subquery
         or getattr(query, "_filtered_relations", None)
         or getattr(query, "explain_info", None)
-        or len(query.alias_map) > 1
     ):
         return None
     base_table = query.model._meta.db_table
+    # alias_map may list tables that were joined for bookkeeping but never
+    # promoted into SQL (filter(author_id=1) records the FK's table); every
+    # extra alias must be lookup-join bookkeeping, and _where_sig() below
+    # still rejects any leaf whose lhs actually lands on one of them.
+    if set(query.alias_map) - {base_table} - set(getattr(query, "_lookup_joins", ())):
+        return None
     where = _where_sig(query.where, base_table, connection)
     if where is None:
         return None
@@ -594,11 +599,14 @@ def _single_shape(query, connection):
         # left in annotations but unselected is outside the whitelist.
         or set(query.annotations) != set(query.annotation_select)
         or not query.annotation_select
-        or len(query.alias_map) != 1
     ):
         return None
     base_table = query.model._meta.db_table
-    if next(iter(query.alias_map)) != base_table:
+    # Same allowance as _query_shape: bookkeeping-only joined tables are OK
+    # (their leafs' lhs still must resolve to the base table). An empty
+    # alias_map means no joins were ever resolved - the base table only
+    # appears during as_sql().
+    if set(query.alias_map) - {base_table} - set(getattr(query, "_lookup_joins", ())):
         return None
     where = _where_sig(query.where, base_table, connection)
     if where is None:

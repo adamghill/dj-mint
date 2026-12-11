@@ -502,6 +502,8 @@ def _single_hit(self, connection, sql, prefix_exprs):
 def mint_count(self):
     """QuerySet.count() that skips get_aggregation() + as_sql() on cached
     shapes (see the note above)."""
+    if self._result_cache is not None:
+        return len(self._result_cache)
     query = self.query
     if query.is_sliced:
         # A sliced count wraps the query in a subquery; its LIMIT params are
@@ -534,6 +536,8 @@ def mint_count(self):
 def mint_exists(self):
     """QuerySet.exists() that skips the exists() clone + as_sql() on cached
     shapes."""
+    if self._result_cache is not None:
+        return bool(self._result_cache)
     query = self.query
     db = self.db
     connection = connections[db]

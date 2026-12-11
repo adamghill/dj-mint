@@ -57,7 +57,9 @@ class Book(models.Model):
 - **`only()` / `defer()`** — deferred fields stay deferred and lazy-load on access, exactly like normal Django.
 - **`annotate()`** — selected annotations (`Count`, expressions, ...) are set on the instance in Rust, matching `ModelIterable`'s `setattr` loop.
 - **`values()` / `values_list()` / `flat=True`** — dicts, tuples, and scalars emitted in Rust. `named=True` stays on the normal Python path (namedtuples are already cheap).
-- **Compiled-SQL reuse across querysets** — queries with the same shape (`filter(pages=N)` vs `filter(pages=M)`, same order/slice/columns) share the first compile's SQL and compiler; params are re-derived per call and verified against Django's own once per shape. SQL still always comes from `as_sql()` — anything outside the whitelist (joins, `extra()`, annotations, subqueries, ...) just compiles normally.
+- **Compiled-SQL reuse across querysets** — queries with the same shape (`filter(pages=N)` vs `filter(pages=M)`, same order/slice/columns) share the first compile's SQL and compiler; params are re-derived per call and verified against Django's own once per shape. SQL still always comes from `as_sql()` — anything outside the whitelist (joins across relations, `extra()`, annotations, subqueries, ...) just compiles normally.
+- **Deferred queryset construction** — `filter()` / `exclude()` / `order_by()` / `reverse()` / `[a:b]` on a fresh queryset record the operation instead of building a `Query` (a `LazyQuerySet` — a real `QuerySet` subclass, so `isinstance` checks and unlisted methods still work; `.query` materializes on demand). The first evaluation of each op-shape verifies the recorded ops produce the same SQL/params the real `Query` would before the cache entry is trusted.
+- **`count()` / `exists()` / `aggregate()`** — single-result queries go through the same shape cache, skipping `get_aggregation()`'s clone and `as_sql()` on hits. On a lazy chain, `count()`/`exists()` capture Django's own aggregate SQL the first time, so a cached shape never builds a `Query` at all.
 - **Serialization** — `dj_mint.serialize(qs)` emits dicts straight from raw rows, no model objects ever built; `select_related()` becomes nested dicts. 
 - **JSON output** — `dj_mint.to_json(qs)` outputs a ready-to-serve response body via `json.dumps(DjangoJSONEncoder)`. Or use `to_json(qs, encoder=lambda r: orjson.dumps(r, default=str).decode())` to swap in a faster codec with the same behavior as `DjangoJSONEncoder`.
 
@@ -96,6 +98,22 @@ worst case lands within a few tens of microseconds of stock.
 | wide model | ~1.0x |
 | wide + `select_related` | ~1.3x |
 | `values_list()` | ~0.9–1.1x |
+
+Op-level numbers, SQLite in-memory (where the compile/construction
+overhead lives — the shapes here are `order_by('pk')` chains on the bench
+models):
+
+| op | `dj-mint` vs normal Django |
+|---|---|
+| `qs()` build | ~1.3x |
+| `qs().count()` | ~4.3–4.5x |
+| `qs().exists()` | ~2.2x |
+| `list(qs)` narrow, 10k rows | ~2.3x |
+| `list(qs)` wide, 10k rows | ~1.7x |
+| `qs.iterator()` | ~1.7–2.4x |
+
+`select_related` count/exists chains realize the queryset (stock speed) —
+joins aren't in the shape whitelist yet.
 
 ```bash
 uv run python django_orm_bench.py                        # SQLite
@@ -152,7 +170,13 @@ per fetchmany() chunk:  # same fetch timing as stock
 ```
 
 `install()` patches `__iter__` on Django's own `ModelIterable` /
-`ValuesIterable` / `ValuesListIterable` / `FlatValuesListIterable` in place.
+`ValuesIterable` / `ValuesListIterable` / `FlatValuesListIterable` in place,
+plus `QuerySet.filter` / `exclude` / `order_by` / `reverse` / `__getitem__`
+(deferral to `LazyQuerySet`), `QuerySet.count` / `exists`, and
+`SQLCompiler.execute_sql` (the `SINGLE` interception that serves
+`count`/`exists`/`aggregate` from the shape cache and captures aggregate SQL
+for lazy chains).
+
 Class identity doesn't change, so `issubclass()` checks (`in_bulk()`,
 `prefetch_related()`), third-party iterable subclasses, and pickled
 querysets behave exactly as before.
@@ -246,7 +270,7 @@ cargo fmt --check && cargo clippy -- -D warnings
 Layout:
 
 - `src/lib.rs` — `hydrate`, `hydrate_tree`, `convert_rows`, `serialize_tree` plus `fetch_*` variants that also run the `cursor_iter` fetch loop in Rust (PyO3, unsafe CPython API; spec column indexes are bounds-checked at parse time)
-- `python/dj_mint/` — `__init__.py` re-exports the public API from: `iterables` (the QuerySet iterables), `patching` (`install`/`uninstall`), `queryset` (`MintQuerySet`), `serialization` (`serialize`/`to_json`), `eligibility`, `conversion` (per-column op plan, cached per connection by column layout), `specs` (column layouts for the native module, cached per connection for non-select_related queries), `compiler` (compile, validate, then execute the compiled SQL or hand it to a native fetch loop), `hydration` and `exceptions` (`IneligibleError`); `_djmint.pyi` is the stub for the native module
+- `python/dj_mint/` — `__init__.py` re-exports the public API from: `iterables` (the QuerySet iterables + `mint_count`/`mint_exists`), `patching` (`install`/`uninstall`), `queryset` (`MintQuerySet`), `serialization` (`serialize`/`to_json`), `eligibility`, `conversion` (per-column op plan, cached per connection by column layout), `specs` (column layouts for the native module, cached per connection for non-select_related queries), `compiler` (shape-keyed compile cache + `mint_execute_sql`), `lazy` (`LazyQuerySet` op recording + lazy shape keys), `hydration` and `exceptions` (`IneligibleError`); `_djmint.pyi` is the stub for the native module
 - `tests/unit/` — pytest suite: queryset-level parity with stock Django (`test_install`, `test_hydrate`, `test_serialize`) and direct tests of the native module (`test_native_*`)
 - `tests/bench/` — pytest-benchmark suite
 - `tests/testapp/` — the models and shared Django settings both suites use

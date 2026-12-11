@@ -24,7 +24,7 @@ import copy
 
 from django.core.exceptions import EmptyResultSet
 from django.db import connections
-from django.db.models import Q
+from django.db.models import Field, Model, Q
 from django.db.models.expressions import Expression, Value
 from django.db.models.lookups import In, IsNull
 from django.db.models.query import (
@@ -102,11 +102,21 @@ def _resolve_leaf(model, name, value):
     field_name = parts[0]
     lookup_name = parts[1] if len(parts) == 2 else "exact"
     try:
-        field = model._meta.pk if field_name == "pk" else model._meta.get_field(field_name)
+        # get_field() resolves attnames too (author_id -> the author FK).
+        field = (
+            model._meta.pk
+            if field_name == "pk"
+            else model._meta.get_field(field_name)
+        )
     except Exception:
         return None  # stock raises the canonical FieldError
-    if getattr(field, "is_relation", False):
-        return None  # author=/author_id= build a JOIN; shape-ineligible
+    if not isinstance(field, Field):
+        # get_field() also returns reverse relations (ManyToOneRel &
+        # friends): no base-table lhs - always stock.
+        return None
+    # A relational field isn't rejected outright: author_id=1, author=1 and
+    # author__in=[...] emit WHERE "book"."author_id" ... without a join.
+    # Leafs whose lhs lands on a joined table are filtered by _leaf_sig().
     try:
         if len(parts) == 2:
             if field.get_transform(lookup_name) is not None:
@@ -131,7 +141,18 @@ def _resolve_leaf(model, name, value):
             value = list(value)
         except TypeError:
             return None
-    col = field.get_col(model._meta.db_table)
+    if field.is_relation:
+        # check_related_objects(): model instances must be instances of the
+        # field's related model - mismatches are stock's ValueError.
+        related = field.related_model
+        vals = value if isinstance(value, (list, tuple)) else (value,)
+        for v in vals:
+            if isinstance(v, Model) and not isinstance(v, related):
+                return None
+    # _get_col() builds leaf lhs as target.get_col(alias, final_field) - the
+    # explicit output_field matters for relations (RelatedExact's prep reads
+    # lhs.output_field.path_infos; output_field must be the FK itself).
+    col = field.get_col(model._meta.db_table, field)
     try:
         leaf = lookup_cls(col, value)
     except Exception:
@@ -252,16 +273,23 @@ def _lazy_build(lqs, connection):
     default_ordering = True
     standard_ordering = True
     low, high = 0, None
+    joins = []
     for op in lqs._lazy_ops:
         kind = op[0]
         if kind == "filter" or kind == "exclude":
             specs = op[3]
             sigs = []
             for lookup_cls, col, value in specs:
-                sig = _leaf_sig(lookup_cls(col, value), base, connection)
+                leaf = lookup_cls(col, value)
+                sig = _leaf_sig(leaf, base, connection)
                 if sig is None:
                     return _NO_SHAPE
                 sigs.append(sig)
+                target = getattr(leaf.lhs, "target", None)
+                if getattr(target, "is_relation", False):
+                    # setup_joins() bookkeeps the related table even when no
+                    # JOIN is emitted (author_id=1) - _lookup_joins parity.
+                    joins.append(target.related_model._meta.db_table)
             if kind == "exclude":
                 children.append(("AND", True, tuple(sigs)))
             else:
@@ -276,14 +304,16 @@ def _lazy_build(lqs, connection):
             standard_ordering = not standard_ordering
         elif kind == "slice":
             low, high = _apply_limits(low, high, op[1], op[2])
-    joins = (base,) if leafs else ()
     used = frozenset({base}) if leafs else frozenset()
+    # _lookup_joins lists the base table only once a lookup ran, plus each
+    # leaf's related table, deduplicated.
+    joined = tuple(dict.fromkeys((base, *joins))) if leafs else ()
     shape = (
         True,  # default_cols
         (),  # values_select
         None,  # selected
         (frozenset(), True),  # deferred_loading
-        joins,  # _lookup_joins
+        joined,  # _lookup_joins
         used,  # used_aliases
         frozenset(),  # external_aliases
         ("AND", False, tuple(children)),
@@ -537,6 +567,11 @@ def _lazy_single(lqs, kind):
                     _SHAPE_CACHE.clear()
                     _LAZY_LEFT.clear()
                 _SHAPE_CACHE[key] = (None,)
+            else:
+                # mint_execute_sql never captured - it's unpatched or the
+                # inner query isn't SINGLE-shapeable; either way this key
+                # can never hit, so don't pay the verify again.
+                _LAZY_LEFT.add(key)
             return result
         _LAZY_LEFT.add(key)
     qs = qs if qs is not None else lqs._realize()
@@ -717,11 +752,15 @@ class LazyQuerySet(QuerySet):
         return self._realize().iterator(chunk_size)
 
     def count(self):
+        if self._result_cache is not None:
+            return len(self._result_cache)
         if self._realized is None:
             return _lazy_single(self, "count")
         return self._realized.count()
 
     def exists(self):
+        if self._result_cache is not None:
+            return bool(self._result_cache)
         if self._realized is None:
             return _lazy_single(self, "exists")
         return self._realized.exists()
