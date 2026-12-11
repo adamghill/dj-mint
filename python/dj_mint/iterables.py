@@ -191,12 +191,19 @@ class MintModelIterable(HydrateOnlyModelIterable):
             # Server-side chunked reads: RowIter keeps stock's laziness - the
             # cursor is created+executed on the first next() (inside this
             # generator), chunks are fetched on demand, close on exhaustion.
-            yield from hydrate_iter(
+            it = hydrate_iter(
                 execute_native(compiler, compiled, self.chunked_fetch, self.chunk_size),
                 spec,
                 plan.ops,
                 plan.helpers,
             )
+            try:
+                yield from it
+            finally:
+                # cursor_iter's finally: close on abandonment too (a suspended
+                # generator is closed by the GC - RowIter.drop() can't touch
+                # Python, so the finally has to).
+                it.close()
         else:
             yield from fetch_hydrate(
                 spec,
@@ -290,13 +297,17 @@ def _values_iter(kind, stock_cls):
             return
         keys, plan, compiler, compiled = planned
         if self.chunked_fetch and compiler.connection.features.can_use_chunked_reads:
-            yield from convert_iter(
+            it = convert_iter(
                 execute_native(compiler, compiled, self.chunked_fetch, self.chunk_size),
                 kind,
                 keys,
                 plan.ops,
                 plan.helpers,
             )
+            try:
+                yield from it
+            finally:
+                it.close()
         else:
             yield from fetch_convert(
                 kind,

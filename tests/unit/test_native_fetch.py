@@ -169,17 +169,40 @@ def test_hydrate_iter_lazy_chunks_and_close():
     with pytest.raises(StopIteration):
         next(it)
 
-    # Abandoned mid-stream: the cursor is closed too (the Drop impl).
+    # Abandoned mid-stream: close() shuts the cursor (wrapped generators
+    # call it from a finally; RowIter.drop() can't touch Python safely).
     fetch2 = execute_native(*_compiled(qs), True, 50)
     cursor2 = fetch2[0]
     it2 = hydrate_iter(fetch2, spec, plan.ops, plan.helpers)
     next(iter(it2))
-    del it2
-    import gc
-
-    gc.collect()
+    it2.close()
     with pytest.raises(Exception, match="closed"):
         cursor2.fetchall()
+    it2.close()  # idempotent
+
+
+def test_iterator_abandoned_generator_closes_cursor(monkeypatch):
+    """A suspended iterator() generator closed by GC must close its cursor,
+    like stock's cursor_iter finally (RowIter.drop() can't call Python)."""
+    import gc
+
+    cursors = []
+    chunked = connection.chunked_cursor
+
+    def capture():
+        c = chunked()
+        cursors.append(c)
+        return c
+
+    monkeypatch.setattr(connection, "chunked_cursor", capture)
+    Book.objects.bulk_create([Book(title=f"x{i}", pages=i) for i in range(300)])
+    gen = Book.objects.iterator(chunk_size=10)
+    next(gen)  # pull one row; generator (and cursor) stay live
+    del gen
+    gc.collect()
+    assert cursors
+    with pytest.raises(Exception, match="closed"):
+        cursors[-1].fetchall()
 
 
 def test_hydrate_iter_row_error_closes():

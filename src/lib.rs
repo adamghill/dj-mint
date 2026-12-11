@@ -1042,14 +1042,28 @@ impl RowIter {
             ok => ok,
         }
     }
+
+    /// Explicit close, mirroring generator close() on stock's cursor_iter:
+    /// wrapped generators call it from a finally on early abandonment.
+    /// Idempotent.
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        if !self.done {
+            self.done = true;
+            self.buf.clear();
+            self.close_cursor(py)?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for RowIter {
     fn drop(&mut self) {
-        if !self.done {
-            self.done = true;
-            Python::attach(|py| drop(self.close_cursor(py)));
-        }
+        // Never call back into Python here: Drop can run during Py_Finalize,
+        // where attaching the GIL is UB (segfault on teardown). The Python
+        // generators wrapping this iterator call close() from a finally like
+        // stock's cursor_iter does; anything else gets the cursor's own
+        // driver-level dealloc, which closes it anyway.
+        self.done = true;
     }
 }
 
