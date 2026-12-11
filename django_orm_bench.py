@@ -72,8 +72,6 @@ VARIANT_ORDER = [
     "list_qs",
     "iterator",
     "mint_iterator",
-    "qs_build",
-    "mint_qs_build",
     "qs_count",
     "mint_count",
     "qs_exists",
@@ -283,9 +281,6 @@ def make_variants(model, n, db, select_related=None):
     def list_qs():
         return list(sliced(qs()))
 
-    def qs_build():
-        return qs()
-
     def qs_count():
         return qs().count()
 
@@ -345,9 +340,6 @@ def make_variants(model, n, db, select_related=None):
                     q = q.select_related(*select_related)
                 return q
 
-            def mint_qs_build():
-                return mint_qs()
-
             def _with_execute_sql(fn):
                 # install() patches SQLCompiler.execute_sql, which the
                 # LazyQuerySet count/exists capture needs on a shape miss
@@ -385,7 +377,6 @@ def make_variants(model, n, db, select_related=None):
             if select_related:
                 variants_extra = {
                     "mint_iterator": mint_iterator,
-                    "mint_qs_build": mint_qs_build,
                     "mint_count": mint_count,
                     "mint_exists": mint_exists,
                     "fast_iter_rust": end_to_end(dj_mint.HydrateOnlyModelIterable),
@@ -405,7 +396,6 @@ def make_variants(model, n, db, select_related=None):
 
                 variants_extra = {
                     "mint_iterator": mint_iterator,
-                    "mint_qs_build": mint_qs_build,
                     "mint_count": mint_count,
                     "mint_exists": mint_exists,
                     "values_list_fast": values_list_fast,
@@ -422,7 +412,6 @@ def make_variants(model, n, db, select_related=None):
         "values": values,
         "list_qs": list_qs,
         "iterator": iterator,
-        "qs_build": qs_build,
         "qs_count": qs_count,
         "qs_exists": qs_exists,
     }
@@ -612,7 +601,6 @@ def print_table(workload, res, verbose, verified):
         ("qs.iterator()", "iterator", "mint_iterator", None),
         ("values_list()", "values_list", "values_list_fast", None),
         ("values()", "values", "values_fast", None),
-        ("qs() build", "qs_build", "mint_qs_build", None),
         ("qs.count()", "qs_count", "mint_count", None),
         ("qs.exists()", "qs_exists", "mint_exists", None),
     ]

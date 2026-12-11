@@ -201,16 +201,6 @@ def cached_compile(query, db):
     return compiler, compiled
 
 
-def _rel_sig(select_related):
-    """(field_name, children) fingerprint for a select_related dict."""
-    return tuple(
-        sorted(
-            (name, _rel_sig(sub) if isinstance(sub, dict) else sub)
-            for name, sub in select_related.items()
-        )
-    )
-
-
 def execute_native(compiler, compiled, chunked_fetch, chunk_size):
     """(cursor, chunk_size, sentinel, col_count) for a native fetch_*() call.
 
@@ -270,7 +260,7 @@ def _dfs_leaves(node):
 
 
 def _leaf_sig(leaf, base_table, connection):
-    """(class, attname, detail) for a whitelist leaf, or None to bail.
+    """(class, lhs alias, attname, detail) for a whitelist leaf, or None.
 
     detail holds what, besides class+field, changes the SQL: the deduplicated
     count for `in` (`IN (%s,%s)` varies by count), the rhs for `isnull`
@@ -282,7 +272,6 @@ def _leaf_sig(leaf, base_table, connection):
         or leaf.bilateral_transforms
         or not leaf.rhs_is_direct_value()
         or not isinstance(leaf.lhs, Col)
-        or leaf.lhs.alias != base_table
     ):
         return None
     rhs = leaf.rhs
@@ -316,7 +305,7 @@ def _leaf_sig(leaf, base_table, connection):
                     return None
         except TypeError:
             return None
-    return (type(leaf), leaf.lhs.target.attname, detail)
+    return (type(leaf), leaf.lhs.alias, leaf.lhs.target.attname, detail)
 
 
 def _where_sig(node, base_table, connection):
@@ -335,16 +324,40 @@ def _where_sig(node, base_table, connection):
     return (node.connector, node.negated, tuple(sigs))
 
 
+def _sr_sig(select_related):
+    """Hashable fingerprint of query.select_related: nested dict of relation
+    names, or False/True for none/all."""
+    if isinstance(select_related, dict):
+        return tuple(sorted((name, _sr_sig(sub)) for name, sub in select_related.items()))
+    return select_related
+
+
+def _join_spec(query):
+    """(alias, parent_alias, join_type, join_cols) per alias_map entry - the
+    JOIN conditions distinguish same-table-different-column joins
+    (poll__x vs related_poll__x) that alias-name lists alone collide on."""
+    return tuple(
+        (
+            alias,
+            getattr(join, "parent_alias", None),
+            getattr(join, "join_type", None),
+            tuple(getattr(join, "join_cols", ()) or ()),
+        )
+        for alias, join in query.alias_map.items()
+    )
+
+
 def _query_shape(query, connection):
     """The structural fingerprint of a cacheable query, or None to compile
     normally. Everything not covered by the key is required to be absent:
-    joins, annotations, select_related, extra, combinators, DISTINCT/GROUP
-    BY, FOR UPDATE, subquery/prefetch internals. alias_map must hold at most
-    the base table (joined lookups add theirs eagerly).
+    annotations, extra, combinators, DISTINCT/GROUP BY, FOR UPDATE,
+    subquery/prefetch internals. Joins - from select_related or lookups
+    spanning relations - are covered by the key itself: leaf sigs carry
+    their resolved lhs alias, and _lookup_joins/used_aliases/alias_map/sig
+    of select_related pin down the join structure.
     """
     if (
-        query.select_related
-        or query.annotations
+        query.annotations
         or query.annotation_select_mask
         or query.extra
         or query.extra_select
@@ -369,9 +382,9 @@ def _query_shape(query, connection):
         return None
     base_table = query.model._meta.db_table
     # alias_map may list tables that were joined for bookkeeping but never
-    # promoted into SQL (filter(author_id=1) records the FK's table); every
-    # extra alias must be lookup-join bookkeeping, and _where_sig() below
-    # still rejects any leaf whose lhs actually lands on one of them.
+    # Extra aliases are lookup-join bookkeeping only (filter(author_id=1)
+    # records the FK's table without emitting a JOIN); any other origin -
+    # a join Django built on its own initiative - is out of scope.
     if set(query.alias_map) - {base_table} - set(getattr(query, "_lookup_joins", ())):
         return None
     where = _where_sig(query.where, base_table, connection)
@@ -400,6 +413,9 @@ def _query_shape(query, connection):
         tuple(getattr(query.get_meta(), "ordering", None) or ()),
         query.default_ordering,
         query.standard_ordering,
+        _sr_sig(query.select_related),
+        _join_spec(query),
+        # low/high stay last: _shape_matches_nothing() reads shape[-2:].
         query.low_mark,
         query.high_mark,
     )
@@ -426,7 +442,7 @@ def _shape_matches_nothing(shape):
     low_high = shape[-2:]  # low_mark, high_mark
     if low_high[1] is not None and low_high[0] == low_high[1]:
         return True
-    return any(sig[2] == ("in", 0) for sig in _sig_leaves(shape[7]))
+    return any(sig[3] == ("in", 0) for sig in _sig_leaves(shape[7]))
 
 
 def _sig_leaves(sig):
@@ -629,6 +645,7 @@ def _single_shape(query, connection):
         query.default_ordering,
         where,  # index 7: _shape_matches_nothing() reads it there
         query.standard_ordering,
+        _join_spec(query),
         query.low_mark,
         query.high_mark,
     )

@@ -57,8 +57,8 @@ class Book(models.Model):
 - **`only()` / `defer()`** — deferred fields stay deferred and lazy-load on access, exactly like normal Django.
 - **`annotate()`** — selected annotations (`Count`, expressions, ...) are set on the instance in Rust, matching `ModelIterable`'s `setattr` loop.
 - **`values()` / `values_list()` / `flat=True`** — dicts, tuples, and scalars emitted in Rust. `named=True` stays on the normal Python path (namedtuples are already cheap).
-- **Compiled-SQL reuse across querysets** — queries with the same shape (`filter(pages=N)` vs `filter(pages=M)`, same order/slice/columns) share the first compile's SQL and compiler; params are re-derived per call and verified against Django's own once per shape. SQL still always comes from `as_sql()` — anything outside the whitelist (joins across relations, `extra()`, annotations, subqueries, ...) just compiles normally.
-- **Deferred queryset construction** — `filter()` / `exclude()` / `order_by()` / `reverse()` / `[a:b]` on a fresh queryset record the operation instead of building a `Query` (a `LazyQuerySet` — a real `QuerySet` subclass, so `isinstance` checks and unlisted methods still work; `.query` materializes on demand). The first evaluation of each op-shape verifies the recorded ops produce the same SQL/params the real `Query` would before the cache entry is trusted.
+- **Compiled-SQL reuse across querysets** — queries with the same shape (`filter(pages=N)` vs `filter(pages=M)`, same order/slice/columns) share the first compile's SQL and compiler; params are re-derived per call and verified against Django's own once per shape. SQL still always comes from `as_sql()` — anything outside the whitelist (`extra()`, annotations, subqueries, M2M/reverse lookups, ...) just compiles normally.
+- **Deferred queryset construction** — `filter()` / `exclude()` / `order_by()` / `reverse()` / `[a:b]` / `select_related()` on a fresh queryset record the operation instead of building a `Query` (a `LazyQuerySet` — a real `QuerySet` subclass, so `isinstance` checks and unlisted methods still work; `.query` materializes on demand). The first evaluation of each op-shape verifies the recorded ops produce the same SQL/params the real `Query` would before the cache entry is trusted.
 - **`count()` / `exists()` / `aggregate()`** — single-result queries go through the same shape cache, skipping `get_aggregation()`'s clone and `as_sql()` on hits. On a lazy chain, `count()`/`exists()` capture Django's own aggregate SQL the first time, so a cached shape never builds a `Query` at all.
 - **Serialization** — `dj_mint.serialize(qs)` emits dicts straight from raw rows, no model objects ever built; `select_related()` becomes nested dicts. 
 - **JSON output** — `dj_mint.to_json(qs)` outputs a ready-to-serve response body via `json.dumps(DjangoJSONEncoder)`. Or use `to_json(qs, encoder=lambda r: orjson.dumps(r, default=str).decode())` to swap in a faster codec with the same behavior as `DjangoJSONEncoder`.
@@ -105,15 +105,16 @@ models):
 
 | op | `dj-mint` vs normal Django |
 |---|---|
-| `qs()` build | ~1.3x |
-| `qs().count()` | ~4.3–4.5x |
-| `qs().exists()` | ~2.2x |
-| `list(qs)` narrow, 10k rows | ~2.3x |
+| `qs().count()` | ~4.2–4.5x |
+| `qs().exists()` | ~2.1–2.2x |
+| `list(qs)` narrow, 10k rows | ~2.1x |
 | `list(qs)` wide, 10k rows | ~1.7x |
-| `qs.iterator()` | ~1.7–2.4x |
+| `list(qs)` wide + `select_related`, 10k rows | ~1.8x |
+| `qs.iterator()` | ~1.8–2.5x |
 
-`select_related` count/exists chains realize the queryset (stock speed) —
-joins aren't in the shape whitelist yet.
+Joined where-leafs (`filter(author__name=...)`, multi-hop chains) and
+`select_related` chains are part of the shape key — they cache and hit like
+everything else.
 
 ```bash
 uv run python django_orm_bench.py                        # SQLite

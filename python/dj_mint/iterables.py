@@ -546,7 +546,7 @@ def mint_exists(self):
         return _STOCK_EXISTS(self)
     # exists() clears ordering but keeps low_mark and clamps high_mark to 1
     # (min), so the source limits stay in the key.
-    key = (query.model, db, "exists", shape[:8] + (shape[12], shape[13]))
+    key = (query.model, db, "exists", shape[:8] + shape[-2:])
     entry = _SHAPE_CACHE.get(key)
     if entry is not None:
         if entry is _LEFT_TO_DJANGO:

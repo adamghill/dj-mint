@@ -104,13 +104,41 @@ def test_empty_in_is_cached_as_empty(monkeypatch):
 
 
 def test_ineligible_shapes_fall_back(monkeypatch):
-    """Joins, select_related and annotations compile normally and never cache."""
+    """Annotations, extra() and DISTINCT compile normally and never cache."""
     calls = counting_as_sql(monkeypatch)
-    list(Book.objects.filter(author__name="alice"))
-    list(Book.objects.select_related("author")[:5])
     list(Author.objects.annotate(n=Count("books")).order_by("pk"))
+    list(Book.objects.extra(select={"x": "1"}))
+    list(Book.objects.filter(pages__gt=0).distinct())
     assert len(calls) == 3
     assert not _SHAPE_CACHE  # nothing was even marked
+
+
+def test_joined_leaf_caches_and_hits(monkeypatch):
+    """filter(author__name=...) resolves the joined leaf: the shape caches
+    and a second identical chain hits without as_sql."""
+    with stock():
+        expected = [b.pk for b in Book.objects.filter(author__name="alice")]
+    calls = counting_as_sql(monkeypatch)
+    for _ in range(2):
+        assert [b.pk for b in Book.objects.filter(author__name="alice")] == expected
+    assert len(calls) == 1
+
+
+def test_select_related_caches_and_hits(monkeypatch):
+    """select_related is part of the shape key: hydration reuses the cached
+    plan, and related objects populate fields_cache."""
+    with stock():
+        expected = [
+            (b.pk, b.author_id) for b in Book.objects.select_related("author").order_by("pk")
+        ]
+    calls = counting_as_sql(monkeypatch)
+    for _ in range(2):
+        rows = list(Book.objects.select_related("author").order_by("pk"))
+        assert [(b.pk, b.author_id) for b in rows] == expected
+        assert all(
+            b.author_id is None or "author" in b._state.fields_cache for b in rows
+        )
+    assert len(calls) == 1
 
 
 def test_transforming_lookup_cached_when_params_check_out(monkeypatch):
@@ -462,3 +490,84 @@ def test_patched_method_names():
     assert Book.objects.exists.__name__ == "exists"
     assert Book.objects.order_by.__name__ == "order_by"
     assert Book.objects.reverse.__name__ == "reverse"
+    assert Book.objects.select_related.__name__ == "select_related"
+
+
+def test_lazy_joined_leaf_chains():
+    """Joined where-leafs resolve through the lazy op path: filter() records
+    the leaf spec and the eval reproduces the joined SQL from the cache."""
+    from dj_mint.lazy import LazyQuerySet
+
+    qs = Book.objects.filter(author__name="alice")
+    assert isinstance(qs, LazyQuerySet)
+    assert qs._lazy_ops[0][0] == "filter"
+    # The leaf spec resolves to a col on the joined table.
+    spec = qs._lazy_ops[0][3][0]
+    assert spec[1].alias == "testapp_author"
+    with stock():
+        expected = [b.pk for b in Book.objects.filter(author__name="alice")]
+    assert [b.pk for b in qs] == expected
+    # Multi-hop and exclude chains stay lazy too.
+    qs2 = Book.objects.exclude(author__name="alice")
+    assert isinstance(qs2, LazyQuerySet)
+    assert [b.pk for b in qs2] == [
+        b.pk for b in Book.objects.all() if b.pk not in expected
+    ]
+
+
+def test_lazy_select_related_ops():
+    """select_related() records ops instead of building a Query; the eval
+    hydrates related objects into fields_cache like stock."""
+    from dj_mint.lazy import LazyQuerySet
+
+    qs = Book.objects.select_related("author")
+    assert isinstance(qs, LazyQuerySet)
+    assert qs._lazy_ops == (("select_related", ("author",)),)
+    rows = list(qs)
+    with stock():
+        expected = [
+            (b.pk, b.author.name if b.author_id else None)
+            for b in Book.objects.select_related("author")
+        ]
+    assert [
+        (b.pk, b.author.name if b.author_id else None) for b in rows
+    ] == expected
+    assert all(b.author_id is None or "author" in b._state.fields_cache for b in rows)
+    # Chained + cleared variants.
+    qs2 = Book.objects.filter(pages__gt=0).select_related("author")
+    assert isinstance(qs2, LazyQuerySet)
+    with stock():
+        assert [b.pk for b in qs2] == [
+            b.pk for b in Book.objects.filter(pages__gt=0).select_related("author")
+        ]
+    qs3 = Book.objects.select_related("author").select_related(None)
+    assert qs3._lazy_ops[-1] == ("sr_clear",)
+    assert all("author" not in b._state.fields_cache for b in qs3)
+    # select_related() with no args is deprecated: stock path, warns once.
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        qs4 = Book.objects.select_related()
+    assert not isinstance(qs4, LazyQuerySet)
+    assert any("no arguments" in str(w.message) for w in caught)
+
+
+def test_lazy_joined_count_and_exists():
+    """count()/exists() on joined-leaf lazy chains reuse the SINGLE cache."""
+    with stock():
+        expected_count = Book.objects.filter(author__name="alice").count()
+        expected_exists = Book.objects.filter(author__name="alice").exists()
+    for _ in range(2):
+        assert Book.objects.filter(author__name="alice").count() == expected_count
+        assert Book.objects.filter(author__name="alice").exists() == expected_exists
+
+
+def test_reverse_relation_leaf_isnt_lazy():
+    """author__books traverses a reverse relation - no lazy leaf, stock path."""
+    from dj_mint.lazy import LazyQuerySet
+
+    assert not isinstance(Author.objects.filter(books__title="x"), LazyQuerySet)
+    # And a non-field name still surfaces stock's FieldError.
+    with pytest.raises(Exception):
+        Book.objects.filter(nosuchfield=1)
