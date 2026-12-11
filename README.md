@@ -5,7 +5,7 @@
 
 Django builds the `Query`, compiles the SQL, and runs it on Django's own connection, so no new backend is needed — only the per-row model construction is replaced by a Rust function that allocates the instance and fills in the data.
 
-Note: this library was made with AI/LLMs, so if that offends you, feel free to not use it!
+Note: this library was made with the help of AI/LLMs, although I wouldn't call it vibe-coded. In any event, if that offends your sensibilities, feel free to not use it. 😎
 
 ## 🎯 Goals
 
@@ -57,6 +57,7 @@ class Book(models.Model):
 - **`only()` / `defer()`** — deferred fields stay deferred and lazy-load on access, exactly like normal Django.
 - **`annotate()`** — selected annotations (`Count`, expressions, ...) are set on the instance in Rust, matching `ModelIterable`'s `setattr` loop.
 - **`values()` / `values_list()` / `flat=True`** — dicts, tuples, and scalars emitted in Rust. `named=True` stays on the normal Python path (namedtuples are already cheap).
+- **Compiled-SQL reuse across querysets** — queries with the same shape (`filter(pages=N)` vs `filter(pages=M)`, same order/slice/columns) share the first compile's SQL and compiler; params are re-derived per call and verified against Django's own once per shape. SQL still always comes from `as_sql()` — anything outside the whitelist (joins, `extra()`, annotations, subqueries, ...) just compiles normally.
 - **Serialization** — `dj_mint.serialize(qs)` emits dicts straight from raw rows, no model objects ever built; `select_related()` becomes nested dicts. 
 - **JSON output** — `dj_mint.to_json(qs)` outputs a ready-to-serve response body via `json.dumps(DjangoJSONEncoder)`. Or use `to_json(qs, encoder=lambda r: orjson.dumps(r, default=str).decode())` to swap in a faster codec with the same behavior as `DjangoJSONEncoder`.
 
@@ -192,17 +193,38 @@ nox -s lint    # ruff
 nox -s rust    # cargo fmt + clippy
 ```
 
-Django's own test suite, with the fast path installed globally:
+**Testing policy.** Every fast-path evaluation must produce output identical
+to stock Django on the same inputs — same objects, same SQL, same side
+effects. The acceptable diffs are whitebox-only: tests that mock internals
+`dj-mint` legitimately replaces (e.g. `compiler.cursor_iter`, which the Rust
+fetch path doesn't call) are listed in `ci/django_suite_allow.txt`. Anything
+else — a different row, a different query, a different error — is a bug.
+
+**Verifying against Django's own test suite.** The suite runs with
+`dj_mint.install()` applied, for the exact Django version that's installed:
+
+```bash
+just test-django-suite                  # full suite on SQLite
+just test-django-suite queries lookup   # a subset
+```
+
+It clones the matching django source into `.cache/` once, runs
+`runtests.py` under `dj_mint`, and — only if mint reports failures — runs
+the stock baseline and diffs the failure sets (`ci/compare_django_suite.py`).
+Comparing against stock on the same run means environment gaps (missing
+postgis/geoip/whatever) can never mask a real regression. CI has the same
+flow as a manually-triggered workflow (`django-suite`) across the whole
+python × django matrix, plus a Postgres leg.
 
 ```python
-# tests/dj_mint_sqlite.py inside a django checkout
+# ci/djmint_sqlite.py — copied into the django checkout's tests/
 from test_sqlite import *  # noqa
 import dj_mint
 dj_mint.install()
 ```
 
 ```bash
-python runtests.py --settings=dj_mint_sqlite --parallel 8   # the whole suite
+python runtests.py --settings=djmint_sqlite --parallel 8   # the whole suite
 ```
 
 Whole-suite status (19,749 tests, Django 6.1; same failures as stock):
@@ -234,7 +256,9 @@ hydration-only → end-to-end → djox)
 ## ⚠️ Caveats
 
 - No async (`aiter`, `aget`, ...) — those route through stock iteration.
-- No prepared-statement / query-plan caching across clones.
+- Compiled SQL is cached per *shape* (structure, not values) for the
+  whitelisted query forms — same-shape querysets skip `as_sql()` after the
+  first compile, self-checked against Django's own params on first use.
 - `Cargo.lock` pins `indexmap` 2.7.x so the crate builds with older stable
 cargo (newer indexmap needs edition 2024 / cargo >= 1.85).
 - Status: prototype. The Django suite is green, but it hasn't survived
