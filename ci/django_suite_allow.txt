@@ -1,0 +1,5 @@
+# Dotted test names allowed to fail under dj_mint while passing stock.
+# These assert on stock internals (compiler.cursor_iter plumbing) that the
+# fast fetch path doesn't call; RowIter honors chunk_size via fetchmany.
+queries.test_iterator.QuerySetIteratorTests.test_default_iterator_chunk_size
+queries.test_iterator.QuerySetIteratorTests.test_iterator_chunk_size

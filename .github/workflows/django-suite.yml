@@ -1,0 +1,140 @@
+name: django-suite
+
+# Manual run of Django's own test suite under dj_mint.install(). For each
+# python x django pair, the matching django source is cloned at the exact
+# installed version and runtests.py runs twice on failure: first with
+# dj_mint, then stock. Mint's failures must be a subset of stock's plus
+# ci/django_suite_allow.txt, so env-only breakage (postgis, geoip data,
+# ...) can never mask a real regression.
+on:
+  workflow_dispatch:
+    inputs:
+      modules:
+        description: 'Test modules, space-separated (e.g. "queries lookup"). Empty = full suite.'
+        required: false
+        default: ""
+        type: string
+
+env:
+  DJANGO_SRC: ${{ runner.temp }}/django-src
+
+jobs:
+  sqlite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.11", django: "django>=5.2,<6.0" }
+          - { python: "3.12", django: "django>=5.2,<6.0" }
+          - { python: "3.12", django: "django>=6.0,<6.1" }
+          - { python: "3.13", django: "django>=5.2,<6.0" }
+          - { python: "3.13", django: "django>=6.0,<6.1" }
+          - { python: "3.13", django: "django>=6.1,<7.0" }
+          - { python: "3.14", django: "django>=6.0,<6.1" }
+          - { python: "3.14", django: "django>=6.1,<7.0" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install package + Django
+        run: |
+          pip install maturin pytest "psycopg[binary]"
+          pip install "${{ matrix.django }}"
+          pip install -e .
+      - name: Clone the matching django source
+        run: |
+          VERSION=$(python -c "import django; print(django.get_version())")
+          echo "resolved django==$VERSION"
+          git clone --depth 1 --branch "$VERSION" https://github.com/django/django "$DJANGO_SRC"
+      - name: Install suite dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y libmemcached-dev
+          # Some deps lag new CPython releases; a missing one only turns its
+          # own tests into errors, which the baseline diff absorbs anyway.
+          pip install -r "$DJANGO_SRC/tests/requirements/py3.txt" || true
+      - name: Install dj_mint test settings
+        run: cp ci/djmint_sqlite.py "$DJANGO_SRC/tests/"
+      - name: Run suite under dj_mint (then stock baseline if it fails)
+        working-directory: ${{ env.DJANGO_SRC }}/tests
+        run: |
+          set +e
+          python runtests.py --settings=djmint_sqlite --noinput ${{ inputs.modules }} 2>&1 | tee mint.log
+          MINT=${PIPESTATUS[0]}
+          echo "mint runtests exit=$MINT"
+          if [ "$MINT" -eq 0 ]; then
+            echo "clean run"
+            exit 0
+          fi
+          if ! grep -qE "^(FAIL|ERROR): " mint.log; then
+            echo "runtests exited $MINT without FAIL/ERROR lines - crash or env issue"
+            exit 1
+          fi
+          echo "--- failures found; running stock baseline ---"
+          python runtests.py --settings=test_sqlite --noinput ${{ inputs.modules }} 2>&1 | tee baseline.log
+          echo "baseline runtests exit=${PIPESTATUS[0]}"
+          python "$GITHUB_WORKSPACE/ci/compare_django_suite.py" baseline.log mint.log "$GITHUB_WORKSPACE/ci/django_suite_allow.txt"
+
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      # The suite creates its own test_* databases on the service.
+      POSTGRES_HOST: localhost
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install package + Django
+        run: |
+          pip install maturin pytest "psycopg[binary]"
+          pip install "django>=6.1,<7.0"
+          pip install -e .
+      - name: Clone the matching django source
+        run: |
+          VERSION=$(python -c "import django; print(django.get_version())")
+          echo "resolved django==$VERSION"
+          git clone --depth 1 --branch "$VERSION" https://github.com/django/django "$DJANGO_SRC"
+      - name: Install suite dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y libmemcached-dev
+          pip install -r "$DJANGO_SRC/tests/requirements/py3.txt" || true
+      - name: Install dj_mint test settings
+        run: |
+          cp ci/djmint_postgresql.py ci/suite_postgresql.py "$DJANGO_SRC/tests/"
+      - name: Run suite under dj_mint (then stock baseline if it fails)
+        working-directory: ${{ env.DJANGO_SRC }}/tests
+        run: |
+          set +e
+          python runtests.py --settings=djmint_postgresql --noinput ${{ inputs.modules }} 2>&1 | tee mint.log
+          MINT=${PIPESTATUS[0]}
+          echo "mint runtests exit=$MINT"
+          if [ "$MINT" -eq 0 ]; then
+            echo "clean run"
+            exit 0
+          fi
+          if ! grep -qE "^(FAIL|ERROR): " mint.log; then
+            echo "runtests exited $MINT without FAIL/ERROR lines - crash or env issue"
+            exit 1
+          fi
+          echo "--- failures found; running stock baseline ---"
+          python runtests.py --settings=suite_postgresql --noinput ${{ inputs.modules }} 2>&1 | tee baseline.log
+          echo "baseline runtests exit=${PIPESTATUS[0]}"
+          python "$GITHUB_WORKSPACE/ci/compare_django_suite.py" baseline.log mint.log "$GITHUB_WORKSPACE/ci/django_suite_allow.txt"
