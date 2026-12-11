@@ -19,8 +19,6 @@ jobs:
   sqlite:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    env:
-      DJANGO_SRC: ${{ runner.temp }}/django-src
     strategy:
       fail-fast: false
       matrix:
@@ -48,18 +46,18 @@ jobs:
         run: |
           VERSION=$(python -c "import django; print(django.get_version())")
           echo "resolved django==$VERSION"
-          git clone --depth 1 --branch "$VERSION" https://github.com/django/django "$DJANGO_SRC"
+          git clone --depth 1 --branch "$VERSION" https://github.com/django/django "$RUNNER_TEMP/django-src"
       - name: Install suite dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y libmemcached-dev
           # Some deps lag new CPython releases; a missing one only turns its
           # own tests into errors, which the baseline diff absorbs anyway.
-          pip install -r "$DJANGO_SRC/tests/requirements/py3.txt" || true
+          pip install -r "$RUNNER_TEMP/django-src/tests/requirements/py3.txt" || true
       - name: Install dj_mint test settings
-        run: cp ci/djmint_sqlite.py "$DJANGO_SRC/tests/"
+        run: cp ci/djmint_sqlite.py "$RUNNER_TEMP/django-src/tests/"
       - name: Run suite under dj_mint (then stock baseline if it fails)
-        working-directory: ${{ env.DJANGO_SRC }}/tests
         run: |
+          cd "$RUNNER_TEMP/django-src/tests"
           set +e
           python runtests.py --settings=djmint_sqlite --noinput ${{ inputs.modules }} 2>&1 | tee mint.log
           MINT=${PIPESTATUS[0]}
@@ -80,8 +78,6 @@ jobs:
   postgres:
     runs-on: ubuntu-latest
     timeout-minutes: 180
-    env:
-      DJANGO_SRC: ${{ runner.temp }}/django-src
     services:
       postgres:
         image: postgres:15
@@ -109,17 +105,17 @@ jobs:
         run: |
           VERSION=$(python -c "import django; print(django.get_version())")
           echo "resolved django==$VERSION"
-          git clone --depth 1 --branch "$VERSION" https://github.com/django/django "$DJANGO_SRC"
+          git clone --depth 1 --branch "$VERSION" https://github.com/django/django "$RUNNER_TEMP/django-src"
       - name: Install suite dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y libmemcached-dev
-          pip install -r "$DJANGO_SRC/tests/requirements/py3.txt" || true
+          pip install -r "$RUNNER_TEMP/django-src/tests/requirements/py3.txt" || true
       - name: Install dj_mint test settings
         run: |
-          cp ci/djmint_postgresql.py ci/suite_postgresql.py "$DJANGO_SRC/tests/"
+          cp ci/djmint_postgresql.py ci/suite_postgresql.py "$RUNNER_TEMP/django-src/tests/"
       - name: Run suite under dj_mint (then stock baseline if it fails)
-        working-directory: ${{ env.DJANGO_SRC }}/tests
         run: |
+          cd "$RUNNER_TEMP/django-src/tests"
           set +e
           python runtests.py --settings=djmint_postgresql --noinput ${{ inputs.modules }} 2>&1 | tee mint.log
           MINT=${PIPESTATUS[0]}
