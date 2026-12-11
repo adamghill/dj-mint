@@ -245,8 +245,13 @@ def concrete_attnames(model):
     return [f.attname for f in model._meta.concrete_fields]
 
 
-def make_variants(model, n, db, select_related=None):
-    """Return {variant_name: zero-arg callable} for one workload."""
+def make_variants(model, n, db, select_related=None, filter_kwargs=None):
+    """Return {variant_name: zero-arg callable} for one workload.
+
+    `filter_kwargs` is an optional callable n -> {kwargs} applied via
+    .filter() to every timed queryset and the pre-fetched rows, so filtered
+    workloads exercise the same pipeline layers as unfiltered ones.
+    """
     from django.db import connections
     from django.db.models.base import ModelState
 
@@ -256,6 +261,8 @@ def make_variants(model, n, db, select_related=None):
         q = model._default_manager.using(db).order_by("pk")
         if select_related:
             q = q.select_related(*select_related)
+        if filter_kwargs:
+            q = q.filter(**filter_kwargs(n))
         return q
 
     def sliced(q):
@@ -263,7 +270,10 @@ def make_variants(model, n, db, select_related=None):
 
     # Fetch once, outside timing, for the hydration-only loops. Uses the
     # values_list path so Django's converters have already been applied.
-    rows = list(sliced(model._default_manager.using(db).order_by("pk").values_list(*attnames)))
+    rq = model._default_manager.using(db).order_by("pk")
+    if filter_kwargs:
+        rq = rq.filter(**filter_kwargs(n))
+    rows = list(sliced(rq.values_list(*attnames)))
     conn = connections[db]
 
     def raw_cursor():
@@ -333,11 +343,16 @@ def make_variants(model, n, db, select_related=None):
             def mint_qs():
                 # The LazyQuerySet chain install() would produce: order_by on a
                 # pristine base records an op instead of building a Query.
-                from dj_mint.lazy import mint_order_by
+                # mint_filter must be called by hand for the same reason:
+                # without install()'s patch, .filter() on a LazyQuerySet is
+                # stock QuerySet.filter and would realize the queryset.
+                from dj_mint.lazy import mint_filter, mint_order_by
 
                 q = mint_order_by(model._default_manager.using(db), "pk")
                 if select_related:
                     q = q.select_related(*select_related)
+                if filter_kwargs:
+                    q = mint_filter(q, **filter_kwargs(n))
                 return q
 
             def _with_execute_sql(fn):
@@ -421,6 +436,8 @@ def make_variants(model, n, db, select_related=None):
             q = sliced(model._default_manager.using("djox").order_by("pk"))
             if select_related:
                 q = q.select_related(*select_related)
+            if filter_kwargs:
+                q = q.filter(**filter_kwargs(n))
             return list(q)
 
         variants["djox_list"] = djox_list
@@ -715,7 +732,7 @@ def main():
         from django.apps import apps
 
         model = apps.get_model(args.model)
-        workloads[f"custom:{args.model}"] = (model, None)
+        workloads[f"custom:{args.model}"] = (model, None, None)
     else:
         built = build_models()
         Author, Narrow, Wide = built
@@ -728,17 +745,25 @@ def main():
                 use_djox(m)
         seed(connection, *built, max(row_counts))
         workloads = {
-            "narrow": (Narrow, None),
-            "wide": (Wide, None),
-            "wide+select_related": (Wide, ["author"]),
+            "narrow": (Narrow, None, None),
+            "wide": (Wide, None, None),
+            "wide+select_related": (Wide, ["author"], None),
+            # Filtered workloads exercise dj_mint's lazy spec/build/params
+            # path. `wide+filter`/`wide+filter-join` keep the result small at
+            # every --rows value so fixed per-query overhead dominates;
+            # `wide+filter-scan` checks a filter doesn't hurt the
+            # row-dominated path.
+            "wide+filter": (Wide, None, lambda n: {"views__gte": n - 10}),
+            "wide+filter-join": (Wide, None, lambda n: {"author__name": "author 7"}),
+            "wide+filter-scan": (Wide, None, lambda n: {"views__gte": 0}),
         }
 
     results = {}
     try:
         for n in row_counts:
-            for name, (model, sr) in workloads.items():
+            for name, (model, sr, fkw) in workloads.items():
                 wname = f"{name} ({n} rows)" if len(row_counts) > 1 else name
-                variants, attnames, rows = make_variants(model, n, "default", sr)
+                variants, attnames, rows = make_variants(model, n, "default", sr, fkw)
                 if not len(rows):
                     print(f"{wname}: no rows, skipping")
                     continue
