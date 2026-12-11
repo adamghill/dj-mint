@@ -445,14 +445,14 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None, annotat
     if "djox" in connections:
 
         def djox_list():
-            q = sliced(model._default_manager.using("djox").order_by("pk"))
+            q = model._default_manager.using("djox").order_by("pk")
             if select_related:
                 q = q.select_related(*select_related)
             if filter_kwargs:
                 q = q.filter(**filter_kwargs(n))
             if annotate_kwargs:
                 q = q.annotate(**annotate_kwargs(n))
-            return list(q)
+            return list(sliced(q))
 
         variants["djox_list"] = djox_list
     if not select_related:  # the hydration-only loops don't model related-object construction
