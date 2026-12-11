@@ -2,13 +2,21 @@
 back to stock) before the query runs, without compiling it twice."""
 
 import copy
+import threading
 
 from django.core.exceptions import EmptyResultSet
 from django.core.signals import setting_changed
 from django.db import DatabaseError, connections
-from django.db.models.expressions import Col
+from django.db.models.aggregates import Aggregate
+from django.db.models.expressions import Col, Star, Value
 from django.db.models.lookups import In, IntegerFieldOverflow, IsNull, Lookup
-from django.db.models.sql.compiler import cursor_iter
+from django.db.models.sql.compiler import (
+    GET_ITERATOR_CHUNK_SIZE,
+    MULTI,
+    SINGLE,
+    SQLCompiler,
+    cursor_iter,
+)
 from django.db.models.sql.where import WhereNode
 from django.utils.datastructures import OrderedSet
 
@@ -35,7 +43,9 @@ def execute_compiled(compiler, compiled, chunked_fetch, chunk_size):
     connection = compiler.connection
     cursor = connection.chunked_cursor() if chunked_fetch else connection.cursor()
     try:
-        cursor.execute(*compiled)
+        # as_sql() hands back tuple params; keep that convention so captured
+        # query args (assertNumQueries, debug_sql) read identically.
+        cursor.execute(compiled[0], tuple(compiled[1]))
     except Exception as e:
         # Might fail for server-side cursors (e.g. connection closed)
         try:
@@ -213,7 +223,9 @@ def execute_native(compiler, compiled, chunked_fetch, chunk_size):
     connection = compiler.connection
     cursor = connection.chunked_cursor() if chunked_fetch else connection.cursor()
     try:
-        cursor.execute(*compiled)
+        # as_sql() hands back tuple params; keep that convention so captured
+        # query args (assertNumQueries, debug_sql) read identically.
+        cursor.execute(compiled[0], tuple(compiled[1]))
     except Exception as e:
         # Might fail for server-side cursors (e.g. connection closed)
         try:
@@ -498,3 +510,241 @@ def _forget_shapes(**_details):
 
 
 setting_changed.connect(_forget_shapes)
+
+
+# --- single-row queries: count(), exists(), aggregate() ------------------------
+
+# count()/exists()/aggregate() funnel through compiler.execute_sql(SINGLE);
+# the same shape-cache machinery lets repeated calls skip as_sql(). The
+# whitelist is narrower than the row path's: the select must be made of
+# Value literals and parameter-free Aggregates on base-table columns, and
+# alias_map must be exactly the base table (AggregateQuery wrappers for
+# sliced/distinct counts carry none or extra aliases).
+
+
+def _agg_expr_sig(expr, base_table):
+    """Sig for one annotation_select expression of a SINGLE query, or None."""
+    if isinstance(expr, Value):
+        # The value lands in params (SELECT %s AS "a"), not the SQL.
+        return ("value",)
+    if isinstance(expr, Col):
+        if expr.alias != base_table:
+            return None
+        return ("col", expr.target.attname)
+    if isinstance(expr, Aggregate):
+        srcs = expr.get_source_expressions()
+        # source_expressions is (source, filter, order_by); only a bare
+        # column/star/value source is understood - filtered or ordered
+        # aggregates contribute SQL (and params) outside this whitelist.
+        if len(srcs) != 3 or srcs[1] is not None or srcs[2] is not None:
+            return None
+        if getattr(expr, "extra", None):
+            return None
+        # default= contributes COALESCE SQL + params outside the model.
+        if getattr(expr, "default", None) is not None:
+            return None
+        src = srcs[0]
+        if isinstance(src, Col):
+            if src.alias != base_table:
+                return None
+            src_sig = ("col", src.target.attname)
+        elif isinstance(src, Star):
+            src_sig = ("star",)
+        elif isinstance(src, Value):
+            src_sig = ("value",)
+        else:
+            return None
+        # repr distinguishes per-instance kwargs that change the emitted SQL
+        # (StdDev(sample=...), distinct=, ...) but aren't part of src_sig.
+        return (type(expr), src_sig, getattr(expr, "distinct", False), repr(expr))
+    return None
+
+
+def _single_shape(query, connection):
+    """Structural fingerprint of a cacheable execute_sql(SINGLE) query."""
+    if (
+        query.model is None
+        or query.select_related
+        or query.extra
+        or query.extra_select
+        or query.extra_select_mask
+        or query.extra_tables
+        or query.extra_order_by
+        or query.combinator
+        or query.group_by
+        or query.distinct
+        or query.distinct_fields
+        or query.select_for_update
+        or query.select_for_update_nowait
+        or query.select_for_update_skip_locked
+        or query.select_for_update_of
+        or getattr(query, "select_for_no_key_update", False)
+        or getattr(query, "set_returning", False)
+        or query.filter_is_sticky
+        or query.subquery
+        # AggregateQuery (sliced/distinct count) wraps an inner query.
+        or getattr(query, "inner_query", None)
+        or getattr(query, "_filtered_relations", None)
+        or getattr(query, "explain_info", None)
+        or query.default_cols
+        or query.select
+        or query.values_select
+        or query.selected is not None
+        # Aggregation masks annotations out of annotation_select; anything
+        # left in annotations but unselected is outside the whitelist.
+        or set(query.annotations) != set(query.annotation_select)
+        or not query.annotation_select
+        or len(query.alias_map) != 1
+    ):
+        return None
+    base_table = query.model._meta.db_table
+    if next(iter(query.alias_map)) != base_table:
+        return None
+    where = _where_sig(query.where, base_table, connection)
+    if where is None:
+        return None
+    if not all(isinstance(n, str) for n in (*query.order_by, *query.extra_order_by)):
+        return None
+    select_sig = []
+    for alias, expr in query.annotation_select.items():
+        sig = _agg_expr_sig(expr, base_table)
+        if sig is None:
+            return None
+        select_sig.append((alias, sig))
+    return (
+        tuple(getattr(query, "_lookup_joins", ())),
+        frozenset(query.used_aliases),
+        frozenset(query.external_aliases),
+        tuple(select_sig),
+        tuple(query.order_by),
+        tuple(getattr(query.get_meta(), "ordering", None) or ()),
+        query.default_ordering,
+        where,  # index 7: _shape_matches_nothing() reads it there
+        query.standard_ordering,
+        query.low_mark,
+        query.high_mark,
+    )
+
+
+_UNEXTRACTABLE = object()
+
+
+def _value_params(expr, connection):
+    """Value.as_sql()'s param contribution: the db-prepped literal (or none
+    for NULL literals). _UNEXTRACTABLE when a field placeholder supersedes."""
+    val = expr.value
+    field = expr._output_field_or_none
+    if field is not None:
+        prep = field.get_db_prep_save if expr.for_save else field.get_db_prep_value
+        val = prep(val, connection=connection)
+        if hasattr(field, "get_placeholder_sql"):
+            return _UNEXTRACTABLE
+    if val is None:
+        return ()
+    return (val,)
+
+
+def _single_params(compiler, query):
+    """Params as_sql() would emit: select-clause Value literals first, then
+    the where tree's process_rhs() params."""
+    params = []
+    for expr in query.annotation_select.values():
+        if isinstance(expr, Value):
+            expr_params = _value_params(expr, compiler.connection)
+        elif isinstance(expr, Aggregate):
+            src = expr.get_source_expressions()[0]
+            expr_params = _value_params(src, compiler.connection) if isinstance(src, Value) else ()
+        else:
+            expr_params = ()
+        if expr_params is _UNEXTRACTABLE:
+            return _UNEXTRACTABLE
+        params.extend(expr_params)
+    params.extend(_extract_params(compiler, query.where))
+    return params
+
+
+_STOCK_EXECUTE_SQL = SQLCompiler.execute_sql
+
+# Set by mint_count()/mint_exists() while delegating a shape miss to the
+# stock path: the compiled (sql, params) the SINGLE query actually ran is
+# captured here so the source-query-keyed entry can store Django's own SQL.
+_QS_CAPTURE = threading.local()
+
+
+def mint_execute_sql(
+    self, result_type=MULTI, chunked_fetch=False, chunk_size=GET_ITERATOR_CHUNK_SIZE
+):
+    """SQLCompiler.execute_sql that serves cacheable SINGLE reads (count(),
+    exists(), aggregate()) from the shape cache, skipping as_sql().
+
+    Everything else - MULTI row reads, chunked iterators, ROW_COUNT writes,
+    cursor passthroughs - is handed to the stock method untouched.
+    """
+    if result_type != SINGLE or chunked_fetch:
+        return _STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
+    query = self.query
+    shape = _single_shape(query, self.connection)
+    if shape is None:
+        return _STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
+    key = (query.model, self.using, "single", shape)
+    entry = _SHAPE_CACHE.get(key)
+    if entry is _LEFT_TO_DJANGO:
+        return _STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
+    if entry is not None:
+        sql, col_count = entry
+        if sql is None:
+            return None
+        try:
+            params = _single_params(self, query)
+        except EmptyResultSet:
+            return None
+        if params is _UNEXTRACTABLE:
+            return _STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
+        self.col_count = col_count
+    else:
+        try:
+            sql, params = self.as_sql()
+            if not sql:
+                raise EmptyResultSet
+        except EmptyResultSet:
+            # A provably-empty shape (in=[], [n:n]) can cache the empty
+            # answer; a value-dependent one must not (a same-shape in-range
+            # query would wrongly inherit it).
+            if _shape_matches_nothing(shape):
+                _SHAPE_CACHE[key] = (None, None)
+            return None
+        try:
+            extracted = _single_params(self, query)
+        except EmptyResultSet:
+            extracted = None
+        if (
+            extracted is not None
+            and extracted is not _UNEXTRACTABLE
+            and same_values(list(params), extracted)
+        ):
+            if len(_SHAPE_CACHE) >= _MAX_SHAPES:
+                _SHAPE_CACHE.clear()
+            _SHAPE_CACHE[key] = (sql, self.col_count)
+        else:
+            _SHAPE_CACHE[key] = _LEFT_TO_DJANGO
+    # execute_sql()'s SINGLE tail, unchanged.
+    cap = getattr(_QS_CAPTURE, "current", None)
+    if cap is not None:
+        cap["sql"], cap["params"] = sql, params
+    cursor = self.connection.cursor()
+    try:
+        cursor.execute(sql, tuple(params))
+    except Exception as e:
+        # Might fail for server-side cursors (e.g. connection closed)
+        try:
+            cursor.close()
+        except DatabaseError:
+            raise e from None
+        raise
+    try:
+        val = cursor.fetchone()
+        if val:
+            return val[0 : self.col_count]
+        return val
+    finally:
+        cursor.close()

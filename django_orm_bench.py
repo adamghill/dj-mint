@@ -71,6 +71,7 @@ VARIANT_ORDER = [
     "values_fast",
     "list_qs",
     "iterator",
+    "mint_iterator",
     "from_db_loop",
     "fast_new_loop",
     "rust_hydrate_loop",
@@ -314,6 +315,11 @@ def make_variants(model, n, db, select_related=None):
             def rust_hydrate_loop():
                 return dj_mint.hydrate_rows(model, rows, db, attnames, fetch_mode=fetch_mode)
 
+            def mint_iterator():
+                q = sliced(qs())
+                q._iterable_class = dj_mint.MintModelIterable
+                return list(q.iterator(chunk_size=2000))
+
             def end_to_end(iterable_cls):
                 def run():
                     q = sliced(qs())
@@ -324,6 +330,7 @@ def make_variants(model, n, db, select_related=None):
 
             if select_related:
                 variants_extra = {
+                    "mint_iterator": mint_iterator,
                     "fast_iter_rust": end_to_end(dj_mint.HydrateOnlyModelIterable),
                     "rust_fetch_loop": end_to_end(dj_mint.MintModelIterable),
                 }
@@ -340,6 +347,7 @@ def make_variants(model, n, db, select_related=None):
                     return list(q)
 
                 variants_extra = {
+                    "mint_iterator": mint_iterator,
                     "values_list_fast": values_list_fast,
                     "values_fast": values_fast,
                     "rust_hydrate_loop": rust_hydrate_loop,
@@ -408,7 +416,13 @@ def check_fast_variants(model, variants):
     """Every dj_mint variant must produce instances indistinguishable from stock ones."""
     stock = variants["list_qs"]()
     checked = []
-    for name in ("rust_hydrate_loop", "fast_iter_py", "fast_iter_rust", "rust_fetch_loop"):
+    for name in (
+        "rust_hydrate_loop",
+        "fast_iter_py",
+        "fast_iter_rust",
+        "rust_fetch_loop",
+        "mint_iterator",
+    ):
         if name not in variants:
             continue
         got = variants[name]()
@@ -532,7 +546,7 @@ def print_table(workload, res, verbose, verified):
     # (row label, django variant, dj-mint variant, djox variant)
     rows = [
         ("list(qs)", "list_qs", "rust_fetch_loop", "djox_list"),
-        ("qs.iterator()", "iterator", None, None),
+        ("qs.iterator()", "iterator", "mint_iterator", None),
         ("values_list()", "values_list", "values_list_fast", None),
         ("values()", "values", "values_fast", None),
     ]

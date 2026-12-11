@@ -8,7 +8,10 @@ instance has; shared logic lives in module-level helpers, not methods.
 import inspect
 from enum import IntEnum
 
+from django.core.exceptions import EmptyResultSet
+from django.db import DatabaseError, connections
 from django.db.models.base import ModelState
+from django.db.models.expressions import Value
 from django.db.models.query import (
     FlatValuesListIterable,
     ModelIterable,
@@ -25,10 +28,20 @@ from ._djmint import (
     hydrate_tree,
 )
 from .compiler import (
+    _LEFT_TO_DJANGO,
+    _MAX_SHAPES,
+    _QS_CAPTURE,
+    _SHAPE_CACHE,
+    _UNEXTRACTABLE,
+    _extract_params,
+    _query_shape,
+    _shape_matches_nothing,
+    _value_params,
     cached_compile,
     compile_query,
     execute_compiled,
     execute_native,
+    same_values,
     shaped_compile,
 )
 from .conversion import (
@@ -387,3 +400,157 @@ _MATERIALIZERS = {
         it, ValuesKind.FLAT, FlatValuesListIterable
     ),
 }
+
+
+# --- count()/exists(): skip get_aggregation()/exists() machinery --------------
+#
+# The stock path builds a whole second Query (clone + add_annotation +
+# resolve/masking for count(), clone + clear_select_clause for exists()) just
+# to reach execute_sql(SINGLE). For whitelist shapes the emitted SQL depends
+# only on the where tree (+ limits for exists(): ordering is cleared, high is
+# clamped to <=1), so the first call captures Django's own compiled SQL via
+# _QS_CAPTURE in mint_execute_sql() and later calls re-derive params from the
+# source where exactly as _extract_params() does - same_values-verified on
+# the capture, LEFT_TO_DJANGO on mismatch.
+
+_STOCK_COUNT = QuerySet.count
+_STOCK_EXISTS = QuerySet.exists
+
+
+def _fetch_one(connection, sql, params):
+    """execute_sql()'s SINGLE tail: open, execute, fetchone, close."""
+    cursor = connection.cursor()
+    try:
+        cursor.execute(sql, tuple(params))
+    except Exception as e:
+        # Might fail for server-side cursors (e.g. connection closed)
+        try:
+            cursor.close()
+        except DatabaseError:
+            raise e from None
+        raise
+    try:
+        return cursor.fetchone()
+    finally:
+        cursor.close()
+
+
+def _prefix_params(prefix_exprs, connection):
+    params = []
+    for expr in prefix_exprs:
+        expr_params = _value_params(expr, connection)
+        if expr_params is _UNEXTRACTABLE:
+            return _UNEXTRACTABLE
+        params.extend(expr_params)
+    return params
+
+
+def _single_capture(self, stock, key, shape, prefix_exprs):
+    """Run the stock call with SQL capture armed; on success store
+    (captured sql,) under key if the re-derived params match Django's."""
+    db = self.db
+    connection = connections[db]
+    cap = {}
+    _QS_CAPTURE.current = cap
+    try:
+        result = stock(self)
+    finally:
+        _QS_CAPTURE.current = None
+    if cap:
+        try:
+            compiler = self.query.get_compiler(using=db)
+            prefix = _prefix_params(prefix_exprs, connection)
+            extracted = (
+                _UNEXTRACTABLE
+                if prefix is _UNEXTRACTABLE
+                else prefix + _extract_params(compiler, self.query.where)
+            )
+        except EmptyResultSet:
+            extracted = None
+        if (
+            extracted is not None
+            and extracted is not _UNEXTRACTABLE
+            and same_values(list(cap["params"]), extracted)
+        ):
+            if len(_SHAPE_CACHE) >= _MAX_SHAPES:
+                _SHAPE_CACHE.clear()
+            _SHAPE_CACHE[key] = (cap["sql"],)
+        else:
+            _SHAPE_CACHE[key] = _LEFT_TO_DJANGO
+    elif _shape_matches_nothing(shape):
+        if len(_SHAPE_CACHE) >= _MAX_SHAPES:
+            _SHAPE_CACHE.clear()
+        _SHAPE_CACHE[key] = (None,)
+    return result
+
+
+def _single_hit(self, connection, sql, prefix_exprs):
+    """The cached-SQL path shared by count()/exists(): re-derive the where
+    params and run the SINGLE tail. None on a provably-empty where;
+    _UNEXTRACTABLE when a prefix literal can't be reproduced."""
+    prefix = _prefix_params(prefix_exprs, connection)
+    if prefix is _UNEXTRACTABLE:
+        return _UNEXTRACTABLE
+    compiler = self.query.get_compiler(using=self.db)
+    try:
+        params = prefix + _extract_params(compiler, self.query.where)
+    except EmptyResultSet:
+        return None
+    return _fetch_one(connection, sql, params)
+
+
+def mint_count(self):
+    """QuerySet.count() that skips get_aggregation() + as_sql() on cached
+    shapes (see the note above)."""
+    query = self.query
+    if query.is_sliced:
+        # A sliced count wraps the query in a subquery; its LIMIT params are
+        # backend-parametrised and outside the where-only extraction.
+        return _STOCK_COUNT(self)
+    db = self.db
+    connection = connections[db]
+    shape = _query_shape(query, connection)
+    if shape is None:
+        return _STOCK_COUNT(self)
+    # get_aggregation() clears ordering and limits on the outer query, so
+    # only positions 0..7 (select/deferred/aliases/where) shape the SQL.
+    key = (query.model, db, "count", shape[:8])
+    entry = _SHAPE_CACHE.get(key)
+    if entry is not None:
+        if entry is _LEFT_TO_DJANGO:
+            return _STOCK_COUNT(self)
+        if entry[0] is None:
+            return 0
+        val = _single_hit(self, connection, entry[0], ())
+        if val is _UNEXTRACTABLE:
+            return _STOCK_COUNT(self)
+        # EmptyResultSet can only arise from a value-dependent 'in' becoming
+        # empty; the fallthrough matches stock's empty_set_result path
+        # (COUNT's empty value is 0).
+        return val[0] if val else 0
+    return _single_capture(self, _STOCK_COUNT, key, shape, ())
+
+
+def mint_exists(self):
+    """QuerySet.exists() that skips the exists() clone + as_sql() on cached
+    shapes."""
+    query = self.query
+    db = self.db
+    connection = connections[db]
+    shape = _query_shape(query, connection)
+    if shape is None:
+        return _STOCK_EXISTS(self)
+    # exists() clears ordering but keeps low_mark and clamps high_mark to 1
+    # (min), so the source limits stay in the key.
+    key = (query.model, db, "exists", shape[:8] + (shape[12], shape[13]))
+    entry = _SHAPE_CACHE.get(key)
+    if entry is not None:
+        if entry is _LEFT_TO_DJANGO:
+            return _STOCK_EXISTS(self)
+        if entry[0] is None:
+            return False
+        # The 'a' select of an exists query is Value(1): one literal param,
+        # db-prepped by _value_params and verified at capture time.
+        val = _single_hit(self, connection, entry[0], (Value(1),))
+        return _STOCK_EXISTS(self) if val is _UNEXTRACTABLE else bool(val)
+    return _single_capture(self, _STOCK_EXISTS, key, shape, (Value(1),))

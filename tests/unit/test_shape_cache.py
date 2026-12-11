@@ -311,3 +311,154 @@ def test_shape_hit_uses_callers_connection():
     for bound, expected in seen.values():
         assert bound is expected
         assert bound is not connections["default"]
+
+
+def test_count_hits_shape_cache(monkeypatch):
+    """count() on same-shape filters shares the captured aggregate SQL."""
+    with stock():
+        exp3 = Book.objects.filter(pages=3).count()
+        exp7 = Book.objects.filter(pages=7).count()
+    calls = counting_as_sql(monkeypatch)
+    assert Book.objects.filter(pages=3).count() == exp3
+    assert len(calls) == 1
+    assert Book.objects.filter(pages=7).count() == exp7
+    assert len(calls) == 1  # hit: no as_sql, no aggregate query built
+
+
+def test_count_variants_and_ineligible(monkeypatch):
+    """Order-cleared shares; sliced/joined/distinct counts go stock-correct."""
+    with stock():
+        expected = [
+            Book.objects.filter(pages__gt=1).count(),
+            Book.objects.filter(pages__gt=1).order_by("title").count(),
+            Book.objects.filter(pages__gt=1)[:3].count(),
+            Book.objects.filter(author__name="n").count(),
+            Book.objects.filter(pages__gt=1).distinct().count(),
+            Book.objects.filter(pk__in=[]).count(),
+            Book.objects.none().count(),
+            Book.objects.values("title").filter(pages__gt=1).count(),
+        ]
+    assert [
+        Book.objects.filter(pages__gt=1).count(),
+        Book.objects.filter(pages__gt=1).order_by("title").count(),
+        Book.objects.filter(pages__gt=1)[:3].count(),
+        Book.objects.filter(author__name="n").count(),
+        Book.objects.filter(pages__gt=1).distinct().count(),
+        Book.objects.filter(pk__in=[]).count(),
+        Book.objects.none().count(),
+        Book.objects.values("title").filter(pages__gt=1).count(),
+    ] == expected
+
+
+def test_exists_hits_shape_cache(monkeypatch):
+    with stock():
+        e3 = Book.objects.filter(pages=3).exists()
+        e_big = Book.objects.filter(pages=999999).exists()
+    calls = counting_as_sql(monkeypatch)
+    assert Book.objects.filter(pages=3).exists() == e3
+    n1 = len(calls)
+    assert Book.objects.filter(pages=999999).exists() == e_big
+    assert len(calls) == n1  # hit
+
+
+def test_exists_variants(monkeypatch):
+    """Sliced, joined and empty-exists stay correct."""
+    with stock():
+        expected = [
+            Book.objects.filter(pages__gt=1)[:0].exists(),
+            Book.objects.filter(pages__gt=1)[:2].exists(),
+            Book.objects.filter(pages__gt=1)[3:].exists(),
+            Book.objects.filter(pk__in=[]).exists(),
+            Book.objects.filter(author__name="n").exists(),
+            Book.objects.none().exists(),
+            Book.objects.order_by("title").filter(pages__gt=1).exists(),
+        ]
+    assert [
+        Book.objects.filter(pages__gt=1)[:0].exists(),
+        Book.objects.filter(pages__gt=1)[:2].exists(),
+        Book.objects.filter(pages__gt=1)[3:].exists(),
+        Book.objects.filter(pk__in=[]).exists(),
+        Book.objects.filter(author__name="n").exists(),
+        Book.objects.none().exists(),
+        Book.objects.order_by("title").filter(pages__gt=1).exists(),
+    ] == expected
+
+
+def test_aggregate_single_path(monkeypatch):
+    """aggregate() reuses the compiled statement via the SINGLE cache."""
+    from django.db.models import Avg, Count, Max, Sum
+
+    with stock():
+        exp = [
+            Book.objects.filter(pages__gt=1).aggregate(s=Sum("pages")),
+            Book.objects.filter(pages__gt=2).aggregate(s=Sum("pages")),
+            Book.objects.filter(pages__gt=1).aggregate(
+                c=Count("id"), a=Avg("pages"), m=Max("pages")
+            ),
+            Book.objects.filter(author__name="n").aggregate(s=Sum("pages")),
+            Book.objects.distinct().aggregate(c=Count("id", distinct=True)),
+        ]
+    assert [
+        Book.objects.filter(pages__gt=1).aggregate(s=Sum("pages")),
+        Book.objects.filter(pages__gt=2).aggregate(s=Sum("pages")),
+        Book.objects.filter(pages__gt=1).aggregate(c=Count("id"), a=Avg("pages"), m=Max("pages")),
+        Book.objects.filter(author__name="n").aggregate(s=Sum("pages")),
+        Book.objects.distinct().aggregate(c=Count("id", distinct=True)),
+    ] == exp
+
+
+def test_filter_none_replays_isnull():
+    """filter(x=None) resolves to IsNull(col, True) internally, but the
+    recorded op must replay filter(x=None) - writing the leaf's rhs back
+    would replay x=True. (Django suite: bulk_create.test_bulk_insert_nullable,
+    custom_lookups.test_custom_exact_lookup_none_rhs, natural-key tests)"""
+    Author.objects.create(name="nocity")
+    with stock():
+        expected = [a.name for a in Author.objects.filter(city=None).order_by("name")]
+    qs = Author.objects.filter(city=None).order_by("name")
+    assert [a.name for a in qs] == expected
+    assert [a.name for a in qs] == expected  # second hit replays correctly
+
+
+def test_filter_none_on_jsonfield():
+    """JSONField's field=None stays an exact (JSON null) lookup - the
+    leaf-internal None rewrite must follow the constructed leaf's rhs,
+    matching build_lookup()."""
+    with stock():
+        expected = [b.pk for b in Book.objects.filter(doc=None).order_by("pk")]
+    qs = Book.objects.filter(doc=None).order_by("pk")
+    assert [b.pk for b in qs] == expected
+
+
+def test_in_generator_replays_materialized():
+    """An __in generator is consumed once for the shape/params; the recorded
+    op must hold the materialized list so the realize path can replay it."""
+    pks = [b.pk for b in Book.objects.order_by("pk")[:3]]
+    with stock():
+        expected = [x.pk for x in Book.objects.filter(pk__in=iter(pks)).order_by("pk")]
+    qs = Book.objects.filter(pk__in=iter(pks)).order_by("pk")
+    assert [x.pk for x in qs] == expected
+    assert [x.pk for x in qs] == expected
+
+
+def test_fetch_mode_in_lazy_key():
+    """_fetch_mode lives on the queryset, not the Query - a cached (sql, spec)
+    entry hydrated under one mode must not be served to another mode's lazy
+    chain of the same shape. (Django suite: test_fetch_mode_copied_*)"""
+    from django.db.models.fetch_modes import FETCH_ONE, FETCH_PEERS
+
+    plain = list(Book.objects.order_by("title"))  # cache the mode-less entry
+    assert plain[0]._state.fetch_mode is FETCH_ONE
+    books = list(Book.objects.fetch_mode(FETCH_PEERS).order_by("title"))
+    assert books[0]._state.fetch_mode is FETCH_PEERS
+    assert list(books[0]._state.peers)  # peers tracked
+
+
+def test_patched_method_names():
+    """Manager methods are @wraps(queryset_method) - introspection must see
+    stock names. (Django suite: basic.test_manager_method_attributes)"""
+    assert Book.objects.filter.__name__ == "filter"
+    assert Book.objects.count.__name__ == "count"
+    assert Book.objects.exists.__name__ == "exists"
+    assert Book.objects.order_by.__name__ == "order_by"
+    assert Book.objects.reverse.__name__ == "reverse"

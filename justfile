@@ -39,6 +39,10 @@ test-django-suite *ARGS:
       git clone --depth 1 --branch "$VERSION" https://github.com/django/django "$SRC"
     fi
     cp "$ROOT/ci/djmint_sqlite.py" "$SRC/tests/"
+    # The suite's optional deps (black, docutils, ...); a missing one shows
+    # up as errors on both sides of the diff, so install failures are
+    # tolerated - same as CI.
+    uv pip install -r "$SRC/tests/requirements/py3.txt" || true
     cd "$SRC/tests"
     set +e
     uv run --project "$ROOT" --all-extras python runtests.py \
