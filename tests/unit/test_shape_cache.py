@@ -124,6 +124,55 @@ def test_joined_leaf_caches_and_hits(monkeypatch):
     assert len(calls) == 1
 
 
+def test_q_args_cache_and_hit(monkeypatch):
+    """Q() positional args: the spec tree reproduces WhereNode squash and
+    JoinPromoter semantics - an OR over a join stays cacheable."""
+    from django.db.models import Q
+
+    with stock():
+        expected = [
+            b.pk
+            for b in Book.objects.filter(
+                Q(author__name="alice") | Q(pages__gt=100)
+            ).order_by("pk")
+        ]
+    calls = counting_as_sql(monkeypatch)
+    for _ in range(2):
+        got = [
+            b.pk
+            for b in Book.objects.filter(
+                Q(author__name="alice") | Q(pages__gt=100)
+            ).order_by("pk")
+        ]
+        assert got == expected
+    assert len(calls) == 1
+
+
+def test_q_args_negated_join_caches(monkeypatch):
+    """~Q(author__name=...) adds a sibling IS NULL leaf (nullable-column
+    NULL handling) inside the negated wrapper - the sig must see it."""
+    from django.db.models import Q
+
+    with stock():
+        expected = [b.pk for b in Book.objects.filter(~Q(author__name="alice"))]
+    calls = counting_as_sql(monkeypatch)
+    for _ in range(2):
+        assert [b.pk for b in Book.objects.filter(~Q(author__name="alice"))] == expected
+    assert len(calls) == 1
+
+
+def test_json_key_transform_caches_and_hits(monkeypatch):
+    """doc__k resolves KeyTransform + KeyTransformExact: lhs params
+    ($\."k\") extract via compiler.compile so verify passes."""
+    Book.objects.create(title="d", pages=1, doc={"k": 7})
+    with stock():
+        expected = [b.pk for b in Book.objects.filter(doc__k=7)]
+    calls = counting_as_sql(monkeypatch)
+    for _ in range(2):
+        assert [b.pk for b in Book.objects.filter(doc__k=7)] == expected
+    assert len(calls) == 1
+
+
 def test_select_related_caches_and_hits(monkeypatch):
     """select_related is part of the shape key: hydration reuses the cached
     plan, and related objects populate fields_cache."""
@@ -152,9 +201,10 @@ def test_transforming_lookup_cached_when_params_check_out(monkeypatch):
     assert len(calls) == 1  # verified once, hit the second time
 
 
-def test_undisclosed_param_marks_shape_left_to_django():
-    """A lookup whose as_sql adds params process_rhs() doesn't report fails
-    the self-check: the shape is marked and later queries compile normally."""
+def test_as_sql_only_param_still_verifies(monkeypatch):
+    """A lookup whose as_sql adds params process_rhs() alone never disclosed
+    still caches correctly: _extract_params() compiles the leaf itself, so
+    the self-check sees the same (hidden) param as_sql emitted."""
     from django.db.models import Lookup
 
     class Marker(Lookup):
@@ -172,9 +222,10 @@ def test_undisclosed_param_marks_shape_left_to_django():
     try:
         with stock():
             expected = [b.pk for b in Book.objects.filter(title__with_marker="t1")]
+        calls = counting_as_sql(monkeypatch)
         for _ in range(2):
             assert [b.pk for b in Book.objects.filter(title__with_marker="t1")] == expected
-        assert _LEFT_TO_DJANGO in _SHAPE_CACHE.values()
+        assert len(calls) == 1  # verified once, hit the second time
     finally:
         field.class_lookups.pop("with_marker", None)
 

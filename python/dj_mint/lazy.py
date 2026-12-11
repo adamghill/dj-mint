@@ -22,21 +22,27 @@ from Django's own as_sql() on the miss.
 
 import copy
 
-from django.core.exceptions import EmptyResultSet
+from django.core.exceptions import EmptyResultSet, FieldDoesNotExist
 from django.db import connections
 from django.db.models import Field, Model, Q
-from django.db.models.expressions import Expression, Value
+from django.db.models.expressions import Col, Expression, Value
+from django.db.models.fields.json import JSONField
 from django.db.models.lookups import In, IsNull
 from django.db.models.query import (
     GET_ITERATOR_CHUNK_SIZE,
     REPR_OUTPUT_SIZE,
+    FlatValuesListIterable,
     ModelIterable,
     QuerySet,
+    ValuesIterable,
+    ValuesListIterable,
 )
+from django.db.models.constants import LOOKUP_SEP
+from django.db.models.query_utils import RegisterLookupMixin
 from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 
-from ._djmint import fetch_hydrate, hydrate_iter
+from ._djmint import convert_iter, fetch_convert, fetch_hydrate, hydrate_iter
 from .compiler import (
     _LEFT_TO_DJANGO,
     _MAX_SHAPES,
@@ -45,6 +51,7 @@ from .compiler import (
     _UNEXTRACTABLE,
     _compile_fingerprint,
     _leaf_sig,
+    _lhs_sig,
     _query_shape,
     _shape_matches_nothing,
     _sr_sig,
@@ -55,25 +62,34 @@ from .eligibility import fetch_mode
 from .iterables import (
     _STOCK_COUNT,
     _STOCK_EXISTS,
+    MintFlatValuesListIterable,
     MintModelIterable,
+    MintValuesIterable,
+    MintValuesListIterable,
+    ValuesKind,
     _fetch_one,
     _model_plan,
     _prefix_params,
+    _values_plan,
 )
 
 _STOCK_FILTER = QuerySet.filter
 _STOCK_EXCLUDE = QuerySet.exclude
 _STOCK_ORDER_BY = QuerySet.order_by
 _STOCK_SELECT_RELATED = QuerySet.select_related
+_STOCK_VALUES = QuerySet.values
+_STOCK_VALUES_LIST = QuerySet.values_list
 _STOCK_REVERSE = QuerySet.reverse
 _STOCK_GETITEM = QuerySet.__getitem__
 
-# Value types that can't be a lookup's "direct value" rhs - they compile to
-# expressions or subqueries whose params aren't extractable lazily.
-_DIRECT_RHS_REJECT = (Expression, QuerySet, Query)
 
 _REALIZE = object()
 _NO_SHAPE = object()
+_VALUES_KINDS = {
+    ValuesIterable: (MintValuesIterable, ValuesKind.DICT),
+    ValuesListIterable: (MintValuesListIterable, ValuesKind.TUPLE),
+    FlatValuesListIterable: (MintFlatValuesListIterable, ValuesKind.FLAT),
+}
 
 # Lazy shapes proven divergent from the real query's shape (or whose lazy
 # params didn't match): never retried. Separate from _SHAPE_CACHE so lazy
@@ -135,57 +151,140 @@ def _join_cols(field):
     )
     if not local or not remote:
         return None
-    return tuple((f.column, t.column) for f, t in zip(local, remote))
+    return tuple((f.column, t.column) for f, t in zip(local, remote, strict=False))
+
+
+def _pure_accessors(owner):
+    """owner's get_lookup/get_transform are the RegisterLookupMixin registry
+    readers, not custom overrides.
+
+    Resolution calls these accessors; a user-defined transform class can
+    override them with side effects (the suite's TrackCallsYearTransform
+    records every call). Probing an overridden accessor and then bailing to
+    stock would double-fire it - the lazy path must leave the call sequence
+    exactly as stock's own build_lookup() would produce. JSONField's
+    get_transform is the known pure exception: it mints KeyTransform classes
+    on demand and key transforms cannot resolve without it.
+    """
+    get_lookup = getattr(type(owner), "get_lookup", None)
+    if get_lookup is not RegisterLookupMixin.get_lookup:
+        return False
+    get_transform = getattr(type(owner), "get_transform", None)
+    if get_transform is RegisterLookupMixin.get_transform:
+        return True
+    return isinstance(owner, JSONField) and get_transform is JSONField.get_transform
+
+
+def _accessor_owner(lhs):
+    """The object lhs.get_lookup/get_transform delegates to: a Col forwards
+    to its output_field, transforms answer on themselves."""
+    return lhs.output_field if isinstance(lhs, Col) else lhs
 
 
 def _resolve_leaf(model, name, value):
-    """(lookup_cls, col, value, hop_records, join_tables) for the Lookup
-    add_q() would
-    build for `name=value`, or None when the kwarg is outside the lazy
-    whitelist - transforms, expression rhs, unresolvable names (stock then
-    runs and raises or handles it canonically).
+    """(lookup_cls, col, transforms, value, hop_records, join_tables) recipe
+    for the Lookup add_q() would build for `name=value`, or None when the
+    kwarg is outside the lazy whitelist - expression rhs, unresolvable
+    names (stock then runs and raises or handles it canonically).
 
     A recipe, not the instance itself: process_rhs() can mutate leaf.rhs
     (UUID lookups re-wrap it in Replace() on every call), so each consumer
     re-instantiates the leaf rather than reuse one.
 
     The field/lookup split follows solve_lookup_type's longest-field-prefix
-    rule: `author__name` is (author -> name, exact) while `author__in` is
-    (author, in) - try the full chain as fields first, then peel the last
-    part off as the lookup name."""
+    rule: `author__name` is (author -> name, exact), `author__in` is
+    (author, in), `created__date__gt` is (created -> date transform, gt) -
+    find the longest resolvable field chain, run middle parts as transforms
+    on the lhs, and let the last part be a lookup name or a transform
+    meaning exact."""
     parts = name.split("__")
-    resolved = _resolve_chain(model, parts)
-    if resolved is not None and resolved[1] is not None:
-        hops, field = resolved
-        lookup_name = "exact"
-        lookup_cls = field.get_lookup("exact")
-        if not isinstance(lookup_cls, type):
+    resolved = None
+    n = len(parts)
+    for n in range(len(parts), 0, -1):
+        r = _resolve_chain(model, parts[:n])
+        if r is not None and r[1] is not None:
+            resolved = r
+            break
+    if resolved is None:
+        return None
+    hops, field = resolved
+    rest = parts[n:]
+    if field.many_to_many:
+        return None  # M2M leafs always join the through table, not a col
+    # _get_col() builds leaf lhs as target.get_col(alias, final_field) - the
+    # explicit output_field matters for relations (RelatedExact's prep reads
+    # lhs.output_field.path_infos; output_field must be the FK itself).
+    alias = hops[-1][1] if hops else model._meta.db_table
+    col = field.get_col(alias, field)
+    transforms = []
+    lhs = col
+    # Lookups/transforms resolve on the lhs expression itself (Col -> the
+    # field's; transforms like JSON KeyTransform override their registry).
+    for tname in rest[:-1]:
+        if not _pure_accessors(_accessor_owner(lhs)):
             return None
-    else:
-        resolved = _resolve_chain(model, parts[:-1])
-        if resolved is None or resolved[1] is None:
+        tcls = lhs.get_transform(tname)
+        if tcls is None:
             return None
-        hops, field = resolved
-        lookup_name = parts[-1]
-        if field.get_transform(lookup_name) is not None:
-            return None  # __year etc. produce a transform lhs, not a Col
         try:
-            lookup_cls = field.get_lookup(lookup_name)
+            lhs = tcls(lhs)
+        except Exception:
+            return None
+        transforms.append(tcls)
+    if rest:
+        lookup_name = rest[-1]
+        if not _pure_accessors(_accessor_owner(lhs)):
+            return None
+        try:
+            lookup_cls = lhs.get_lookup(lookup_name)
         except Exception:
             lookup_cls = None
         if not isinstance(lookup_cls, type):
-            return None  # unknown lookup, or non-class callable on custom fields
-    if field.many_to_many:
-        return None  # M2M leafs always join the through table, not a col
-    if isinstance(value, _DIRECT_RHS_REJECT):
-        return None
-    if issubclass(lookup_cls, In) and not isinstance(value, (list, tuple)):
-        try:
-            # Iterators/generators are single-use; both the shape signature
-            # and process_rhs() iterate the rhs, so materialize once.
-            value = list(value)
-        except TypeError:
+            # Not a lookup - try it as a transform meaning __exact
+            # (created__date, created__year).
+            tcls = lhs.get_transform(lookup_name)
+            if tcls is None:
+                return None
+            try:
+                lhs = tcls(lhs)
+            except Exception:
+                return None
+            transforms.append(tcls)
+            lookup_name = "exact"
+            if not _pure_accessors(_accessor_owner(lhs)):
+                return None
+            lookup_cls = lhs.get_lookup("exact")
+            if not isinstance(lookup_cls, type):
+                return None
+    else:
+        lookup_name = "exact"
+        if not _pure_accessors(_accessor_owner(lhs)):
             return None
+        lookup_cls = lhs.get_lookup("exact")
+        if not isinstance(lookup_cls, type):
+            return None
+    if hasattr(value, "resolve_expression") or isinstance(value, (QuerySet, Query)):
+        # F(), KeyTransform, Value(), subqueries - rhs_is_direct_value()'s
+        # own rule (Django 6 dropped Expression from F's mro).
+        return None
+    if issubclass(lookup_cls, In):
+        if not isinstance(value, (list, tuple)):
+            try:
+                # Iterators/generators are single-use; both the shape
+                # signature and process_rhs() iterate the rhs, so
+                # materialize once.
+                value = list(value)
+            except TypeError:
+                return None
+        if any(hasattr(v, "resolve_expression") for v in value):
+            # Expression items compile into per-item SQL text, not params -
+            # the shape sig cannot fingerprint them.
+            return None
+    elif isinstance(value, (list, tuple)) and any(
+        hasattr(v, "resolve_expression") for v in value
+    ):
+        # has_keys=[KeyTransform(...)] and friends: same non-param SQL.
+        return None
     if field.is_relation:
         # check_related_objects(): model instances must be instances of the
         # field's related model - mismatches are stock's ValueError.
@@ -205,13 +304,8 @@ def _resolve_leaf(model, name, value):
     join_tables = tuple(table for _, table, _ in hops)
     if field.is_relation and field.related_model is not None:
         join_tables += (field.related_model._meta.db_table,)
-    # _get_col() builds leaf lhs as target.get_col(alias, final_field) - the
-    # explicit output_field matters for relations (RelatedExact's prep reads
-    # lhs.output_field.path_infos; output_field must be the FK itself).
-    alias = hops[-1][1] if hops else model._meta.db_table
-    col = field.get_col(alias, field)
     try:
-        leaf = lookup_cls(col, value)
+        leaf = lookup_cls(lhs, value)
     except Exception:
         return None
     if leaf.rhs is None and not leaf.can_use_none_as_rhs:
@@ -220,14 +314,26 @@ def _resolve_leaf(model, name, value):
         # Value() rhs and other prep'd Nones leave rhs non-None too).
         if lookup_name not in ("exact", "iexact"):
             return None  # stock raises ValueError - let it
-        lookup_cls = field.get_lookup("isnull")
+        if not _pure_accessors(_accessor_owner(lhs)):
+            return None
+        lookup_cls = lhs.get_lookup("isnull")
         if not isinstance(lookup_cls, type):
             return None
-        leaf = lookup_cls(col, True)
-        return (lookup_cls, col, True, hop_records, join_tables)
-    if not leaf.rhs_is_direct_value():
+        leaf = lookup_cls(lhs, True)
+        return (lookup_cls, col, tuple(transforms), True, hop_records, join_tables)
+    if not leaf.rhs_is_direct_value() or _lhs_sig(leaf.lhs) is None:
         return None
-    return (lookup_cls, col, value, hop_records, join_tables)
+    return (lookup_cls, col, tuple(transforms), value, hop_records, join_tables)
+
+
+def _spec_leaf(spec):
+    """The Lookup instance a leaf spec describes - re-instantiated per use
+    (process_rhs() is not idempotent)."""
+    lookup_cls, col, transforms, value, _hops, _joins = spec
+    lhs = col
+    for tcls in transforms:
+        lhs = tcls(lhs)
+    return lookup_cls(lhs, value)
 
 
 def _resolve_specs(model, kwargs):
@@ -241,13 +347,79 @@ def _resolve_specs(model, kwargs):
         if spec is None:
             return None
         specs.append(spec)
-        if spec[2] is not value and issubclass(spec[0], In):
+        if spec[3] is not value and issubclass(spec[0], In):
             # __in replay needs the materialized list, not the exhausted
             # generator. Other transforms (None -> IsNull(col, True)) are
             # leaf-internal; stock redoes them on replay.
             norm = norm or dict(kwargs)
-            norm[name] = spec[2]
+            norm[name] = spec[3]
     return specs, (norm if norm is not None else dict(kwargs))
+
+
+def _resolve_q(model, q):
+    """(connector, negated, items, n_children) spec tree for a Q object, or
+    None. items hold leaf specs or nested trees; n_children is the real
+    len(q.children) (empty subtrees count for JoinPromoter voting).
+
+    Children splice per WhereNode.add()'s squash rule: a non-negated child
+    node whose connector matches the parent's - or which holds a single
+    child - merges its children into the parent."""
+    items = []
+    for child in q.children:
+        if isinstance(child, Q):
+            sub = _resolve_q(model, child)
+            if sub is None:
+                return None
+            cconn, cneg, citems, _ = sub
+            if citems:
+                if not cneg and (cconn == q.connector or len(citems) == 1):
+                    items.extend(citems)
+                else:
+                    items.append(sub)
+        elif isinstance(child, tuple) and len(child) == 2:
+            spec = _resolve_leaf(model, child[0], child[1])
+            # spec[3] is not child[1] means the rhs was materialized (an
+            # iterator consumed for __in) - replaying the original Q would
+            # then see an exhausted generator: let stock resolve it.
+            if spec is None or spec[3] is not child[1]:
+                return None
+            items.append(spec)
+        else:
+            return None
+    return (q.connector, q.negated, tuple(items), len(q.children))
+
+
+def _resolve_values_fields(model, fields):
+    """The fields tuple as values()/values_list() would store it, or None
+    when a name needs machinery outside the lazy whitelist - lookups,
+    annotations, expressions and M2M all resolve through Query.set_values()
+    internals we don't reproduce."""
+    for name in fields:
+        if not isinstance(name, str) or LOOKUP_SEP in name:
+            return None
+        if name == "pk":
+            continue
+        try:
+            field = model._meta.get_field(name)
+        except FieldDoesNotExist:
+            return None
+        if not getattr(field, "concrete", False) or getattr(field, "many_to_many", False):
+            return None
+    return fields
+
+
+def _iter_specs(items):
+    """Leaf specs in DFS order across a spec tree's items."""
+    for item in items:
+        if isinstance(item[0], str):
+            yield from _iter_specs(item[2])
+        else:
+            yield item
+
+
+def _is_nullable(field):
+    """Query.is_nullable(): nullable column or M2M."""
+    return bool(field.null or (field.is_relation and field.many_to_many))
 
 
 def _apply_limits(low, high, start, stop):
@@ -318,6 +490,151 @@ def _base_is_clean(qs):
     )
 
 
+_LOUTER = "LEFT OUTER JOIN"
+_INNER = "INNER JOIN"
+
+
+def _merge(sigs, connector, clause):
+    """WhereNode.add()'s squash rule: a non-negated node whose connector
+    matches the target's - or which holds a single child - splices its
+    children in; anything else lands as a nested node. clause is
+    (connector, negated, child sigs)."""
+    cconn, cneg, csigs = clause
+    if not cneg and (cconn == connector or len(csigs) == 1):
+        sigs.extend(csigs)
+    else:
+        sigs.append((cconn, cneg, tuple(csigs)))
+
+
+def _leaf_clause(spec, cur_neg, ctx, base, connection):
+    """(clause, votes) for one leaf spec, or None.
+
+    clause is the (connector, negated, sigs) node _add_q() would append;
+    votes are the join aliases build_filter reports as needed_inner (empty
+    for require_outer lookups - isnull/negated - which keep their creation
+    join type). Mutates ctx bookkeeping in call order."""
+    lookup_cls, col, transforms, value, hop_records, join_tables = spec
+    jt = ctx["jt"]
+    used = ctx["used"]
+    isnull = issubclass(lookup_cls, IsNull)
+    # Joins are created LOUTER when the relation field is nullable or the
+    # parent join is LOUTER, INNER otherwise (Query.join()).
+    parent = base
+    for parent_a, table, field in hop_records:
+        if table not in jt:
+            cols = _join_cols(field)
+            if cols is None:
+                return None
+            jt[table] = [
+                parent_a,
+                _LOUTER if (jt[parent_a][1] == _LOUTER or _is_nullable(field)) else _INNER,
+                cols,
+            ]
+        parent = table
+    field = col.target
+    if (
+        getattr(field, "is_relation", False)
+        and field.related_model is not None
+        and not field.many_to_many
+    ):
+        # A leaf ON a relation (author_id=1, author__isnull) bookkeeps the
+        # related table's Join without emitting SQL for it.
+        table = field.related_model._meta.db_table
+        if table not in jt:
+            cols = _join_cols(field)
+            if cols is None:
+                return None
+            jt[table] = [
+                parent,
+                _LOUTER if (jt[parent][1] == _LOUTER or _is_nullable(field)) else _INNER,
+                cols,
+            ]
+    used.add(base)
+    used.update(table for _, table, _ in hop_records)
+    used.add(col.alias)
+    leaf = _spec_leaf(spec)
+    sig = _leaf_sig(leaf, base, connection)
+    if sig is None:
+        return None
+    # build_filter()'s require_outer: isnull=True and every lookup under a
+    # negated context withholds its joins from the inner-join votes.
+    rhs = getattr(leaf, "rhs", value)
+    require_outer = (isnull and rhs is True and not cur_neg) or (
+        cur_neg and (not isnull or rhs is False) and rhs is not None
+    )
+    votes = () if require_outer else set(join_tables)
+    clause = ("AND", False, (sig,))
+    if cur_neg and (not isnull or rhs is False) and rhs is not None:
+        # Negated lookups on a nullable target - or one reached through a
+        # LOUTER join - gain a sibling IS NULL leaf so NOT(col != v) keeps
+        # NULL rows unselected, matching Django's NULL handling.
+        louter = col.alias != base and jt.get(col.alias, (None,))[1] == _LOUTER
+        if _is_nullable(col.output_field) or louter:
+            if not _pure_accessors(col.output_field):
+                return None
+            isnull_cls = col.output_field.get_lookup("isnull")
+            if (
+                isinstance(leaf, In)
+                and isinstance(rhs, (list, tuple, set, frozenset))
+                and any(v is None for v in rhs)
+            ):
+                sib = _leaf_sig(isnull_cls(col, True), base, connection)
+                # clause.add(sibling, OR): connector mismatch wraps the
+                # existing AND clause in a fresh OR node.
+                clause = ("OR", False, (("AND", False, (sig,)), sib))
+            else:
+                sib = _leaf_sig(isnull_cls(col, False), base, connection)
+                clause = ("AND", False, (sig, sib))
+            if sib is None:
+                return None
+    return clause, votes
+
+
+def _walk_level(items, connector, negated, parent_negated, n_children, ctx, base, connection):
+    """One _add_q() level over spec items: (sigs, leafs, demoted) or None.
+
+    Applies JoinPromoter's promote/demote for this level onto ctx's join
+    types: under an effective OR, aliases not voted by every child promote
+    to LOUTER; under effective AND (or a unanimous OR), a single vote
+    demotes to INNER. Returns the demoted set - that's the needed_inner
+    _add_q() hands back to its own parent."""
+    cur_neg = parent_negated ^ negated
+    effective = connector if not cur_neg else ("OR" if connector == "AND" else "AND")
+    sigs, leafs, votes = [], [], {}
+    for item in items:
+        if isinstance(item[0], str):
+            cconn, cneg, citems, cn = item
+            sub = _walk_level(citems, cconn, cneg, cur_neg, cn, ctx, base, connection)
+            if sub is None:
+                return None
+            csigs, cleafs, cvotes = sub
+            for a in cvotes:
+                votes[a] = votes.get(a, 0) + 1
+            leafs.extend(cleafs)
+            if csigs:
+                _merge(sigs, connector, (cconn, cneg, csigs))
+        else:
+            out = _leaf_clause(item, cur_neg, ctx, base, connection)
+            if out is None:
+                return None
+            clause, lvotes = out
+            leafs.append(item)
+            for a in lvotes:
+                votes[a] = votes.get(a, 0) + 1
+            if clause[2]:
+                _merge(sigs, connector, clause)
+    for alias, count in votes.items():
+        if effective == "OR" and count < n_children and alias in ctx["jt"]:
+            ctx["jt"][alias][1] = _LOUTER
+    demoted = set()
+    for alias, count in votes.items():
+        if effective == "AND" or (effective == "OR" and count == n_children):
+            if alias in ctx["jt"] and ctx["jt"][alias][1] is not None:
+                ctx["jt"][alias][1] = _INNER
+                demoted.add(alias)
+    return sigs, leafs, demoted
+
+
 def _lazy_build(lqs, connection):
     """(shape, leaf_specs) for the recorded ops, or _NO_SHAPE.
 
@@ -339,65 +656,42 @@ def _lazy_build(lqs, connection):
     #   `= False` assignment - the select_related()/select_related(None)
     #   spellings - doesn't touch it).
     used = set()
-    all_join = []
     last_leaf_tables = ()
-    join_spec = [(base, None, None, ())]
+    default_cols = True
+    values_select = ()
+    selected = None
+    vkind = None
+    # {alias: [parent_alias, join_type, join_cols]} mirroring alias_map's
+    # first-seen insertion order; join_type mutates under JoinPromoter.
+    join_info = {base: [None, None, ()]}
+    ctx = {"used": used, "jt": join_info}
     sr_names = []
     for op in lqs._lazy_ops:
         kind = op[0]
         if kind == "filter" or kind == "exclude":
-            specs = op[3]
-            sigs = []
-            for lookup_cls, col, value, hop_records, join_tables in specs:
-                leaf = lookup_cls(col, value)
-                sig = _leaf_sig(leaf, base, connection)
-                if sig is None:
-                    return _NO_SHAPE
-                sigs.append(sig)
-                all_join.extend(join_tables)
-                used.add(base)
-                used.update(table for _, table, _ in hop_records)
-                used.add(col.alias)
-                # Every hop emits a JOIN; a leaf ON a relation field still
-                # bookkeeps the related table's Join (author_id=1 -> INNER).
-                # isnull and negated (exclude) add_q calls promote to LOUTER;
-                # promotion is monotonic, so LOUTER wins on a shared table.
-                join_type = (
-                    "LEFT OUTER JOIN"
-                    if (kind == "exclude" or issubclass(lookup_cls, IsNull))
-                    else "INNER JOIN"
-                )
-                for parent, table, field in hop_records:
-                    cols = _join_cols(field)
-                    if cols is None:
-                        return _NO_SHAPE
-                    join_spec.append((table, parent, join_type, cols))
-                field = leaf.lhs.output_field
-                if (
-                    getattr(field, "is_relation", False)
-                    and field.related_model is not None
-                    and not field.many_to_many
-                ):
-                    cols = _join_cols(field)
-                    if cols is None:
-                        return _NO_SHAPE
-                    join_spec.append(
-                        (
-                            field.related_model._meta.db_table,
-                            hop_records[-1][1] if hop_records else base,
-                            join_type,
-                            cols,
-                        )
-                    )
+            items = op[3]
+            # add_q() re-demotes joins that were already INNER before the
+            # call, whatever the promoter did inside.
+            existing_inner = {
+                a for a, info in join_info.items() if info[1] == _INNER
+            }
+            walked = _walk_level(
+                items, "AND", kind == "exclude", False, len(items), ctx, base, connection
+            )
+            if walked is None:
+                return _NO_SHAPE
+            sigs, op_leafs, _demoted = walked
             if kind == "exclude":
                 children.append(("AND", True, tuple(sigs)))
             else:
                 children.extend(sigs)
-            leafs.extend(specs)
-            if specs:
+            leafs.extend(op_leafs)
+            for alias in existing_inner:
+                join_info[alias][1] = _INNER
+            if op_leafs:
                 # solve_lookup_type assigns _lookup_joins per kwarg - the
                 # last one's tables win.
-                last_leaf_tables = specs[-1][4]
+                last_leaf_tables = op_leafs[-1][5]
         elif kind == "order_by":
             order_by = op[1]
             # add_ordering() only touches default_ordering when called empty.
@@ -407,23 +701,49 @@ def _lazy_build(lqs, connection):
             standard_ordering = not standard_ordering
         elif kind == "slice":
             low, high = _apply_limits(low, high, op[1], op[2])
+        elif kind == "values" or kind == "values_list":
+            fields = op[1]
+            # set_values() rebinds everything: later ops replace earlier.
+            default_cols = False
+            values_select = fields or tuple(
+                f.attname for f in lqs.model._meta.concrete_fields
+            )
+            selected = tuple(fields) if fields else None
+            vkind = (
+                ValuesKind.DICT
+                if kind == "values"
+                else (ValuesKind.FLAT if op[2] else ValuesKind.TUPLE)
+            )
+            # set_values() resolves the field names eagerly, re-marking
+            # used_aliases from scratch like add_select_related does.
+            used.clear()
+            # Each relation field bookkeeps its related table's Join
+            # (values() over 'author' records the FK join without SQL).
+            for name in fields or values_select:
+                field = (
+                    lqs.model._meta.pk if name == "pk" else lqs.model._meta.get_field(name)
+                )
+                if field.is_relation and field.related_model is not None:
+                    table = field.related_model._meta.db_table
+                    if table not in join_info:
+                        cols = _join_cols(field)
+                        if cols is None:
+                            return _NO_SHAPE
+                        join_info[table] = [
+                            base,
+                            _LOUTER if _is_nullable(field) else _INNER,
+                            cols,
+                        ]
         elif kind == "select_related":
             sr_names.extend(op[1])
             used.clear()
         elif kind == "sr_clear":
             sr_names = []
     joined = tuple(dict.fromkeys((base, *last_leaf_tables))) if leafs else ()
-    # alias_map order is first-seen; on a repeat alias Django promotes the
-    # existing join (INNER -> LOUTER), never demotes.
-    seen = {}
-    for alias, parent, join_type, cols in join_spec:
-        if alias in seen:
-            prev = seen[alias]
-            if prev[2] != "LEFT OUTER JOIN":
-                seen[alias] = (alias, prev[1], join_type, prev[3])
-        else:
-            seen[alias] = (alias, parent, join_type, cols)
-    alias_map = tuple(seen.values()) if leafs else ()
+    alias_map = tuple(
+        (alias, parent, join_type, tuple(cols or ()))
+        for alias, (parent, join_type, cols) in join_info.items()
+    ) if leafs or vkind is not None else ()
     # select_related: stock's query.select_related is False, True (no-arg
     # call), or a nested dict built from the 'a__b' names.
     if not sr_names:
@@ -435,9 +755,9 @@ def _lazy_build(lqs, connection):
             for part in name.split("__"):
                 d = d.setdefault(part, {})
     shape = (
-        True,  # default_cols
-        (),  # values_select
-        None,  # selected
+        default_cols,
+        values_select,
+        selected,
         (frozenset(), True),  # deferred_loading
         joined,  # _lookup_joins
         frozenset(used),  # used_aliases
@@ -452,7 +772,7 @@ def _lazy_build(lqs, connection):
         low,
         high,
     )
-    return shape, tuple(leafs)
+    return shape, tuple(leafs), vkind
 
 
 def _lazy_params(leaf_specs, compiler, connection):
@@ -462,10 +782,9 @@ def _lazy_params(leaf_specs, compiler, connection):
     compiler = copy.copy(compiler)
     compiler.connection = connection
     params = []
-    for lookup_cls, col, value, _hops, _joins in leaf_specs:
-        if issubclass(lookup_cls, IsNull):
-            continue
-        _, ps = lookup_cls(col, value).process_rhs(compiler, connection)
+    for spec in leaf_specs:
+        leaf = _spec_leaf(spec)
+        _, ps = compiler.compile(leaf)
         params.extend(ps)
     return params
 
@@ -479,8 +798,16 @@ def _lazy_fill(lqs, key, lazy_shape, leafs, connection):
     if real_shape is None or real_shape != lazy_shape:
         _LAZY_LEFT.add(key)
         return None
-    it = MintModelIterable(qs)
-    planned = _model_plan(it)
+    if qs._iterable_class is ModelIterable:
+        planned = _model_plan(MintModelIterable(qs))
+        vkeys = None
+    else:
+        kind = _VALUES_KINDS.get(qs._iterable_class)
+        if kind is None:
+            return None
+        it_cls, vkind = kind
+        planned = _values_plan(it_cls(qs), vkind)
+        vkeys = (vkind,)
     if isinstance(planned, str):
         return None
     if planned is None:
@@ -489,7 +816,11 @@ def _lazy_fill(lqs, key, lazy_shape, leafs, connection):
         if _shape_matches_nothing(lazy_shape):
             _SHAPE_CACHE[key] = (None, None, None, None)
         return None
-    spec, plan, compiler, compiled = planned
+    if vkeys is None:
+        spec, plan, compiler, compiled = planned
+    else:
+        keys, plan, compiler, compiled = planned
+        spec = ("values", vkeys[0], keys)
     try:
         params = _lazy_params(leafs, compiler, connection)
     except EmptyResultSet:
@@ -507,6 +838,14 @@ def _lazy_fill(lqs, key, lazy_shape, leafs, connection):
     # cached_compile()'s per-Query fingerprint for iterator(). Seed both
     # with the same compiler/sql rather than pay a second as_sql().
     _SHAPE_CACHE.setdefault((qs.model, key[1], real_shape), (compiler, compiled[0]))
+    # Compiling mutates the query: select_related joins materialize into
+    # alias_map during as_sql(). The latched _realized queryset therefore
+    # reports a different shape on later evals - seed that key too.
+    post_shape = _query_shape(qs.query, connection)
+    if post_shape is not None and post_shape != real_shape:
+        _SHAPE_CACHE.setdefault(
+            (qs.model, key[1], post_shape), (compiler, compiled[0])
+        )
     qs.query._dj_mint_compile = (
         key[1],
         _compile_fingerprint(qs.query),
@@ -527,10 +866,11 @@ def _lazy_entry(lqs, db):
         built = lqs._lazy_built = _lazy_build(lqs, connection)
     if built is _NO_SHAPE:
         return _REALIZE
-    shape, leafs = built
+    shape, leafs, vkind = built
     # _fetch_mode is qs-level state (not on the Query) that changes what the
     # cached spec hydrates (state.fetch_mode/peers tracking) - key on it.
-    key = (lqs.model, db, "lazy", fetch_mode(lqs), shape)
+    # vkind distinguishes values()/values_list()/flat, which share a shape.
+    key = (lqs.model, db, "lazy", fetch_mode(lqs), vkind, shape)
     if key in _LAZY_LEFT:
         return _REALIZE
     entry = _SHAPE_CACHE.get(key)
@@ -556,6 +896,16 @@ def _lazy_rows(lqs):
         return []
     compiler = copy.copy(compiler)
     compiler.connection = connection
+    if isinstance(spec, tuple) and spec[0] == "values":
+        return fetch_convert(
+            spec[1],
+            spec[2],
+            plan.ops,
+            plan.helpers,
+            execute_native(
+                compiler, (sql, tuple(params)), False, GET_ITERATOR_CHUNK_SIZE
+            ),
+        )
     return fetch_hydrate(
         spec,
         plan.ops,
@@ -586,23 +936,41 @@ def _lazy_iter(lqs, db, chunk_size):
             # Same as MintModelIterable's chunked branch: hydrate_iter owns
             # the fetchmany loop; the finally closes on abandonment because
             # RowIter.drop() can't touch Python during teardown.
-            it = hydrate_iter(
-                execute_native(compiler, compiled, True, chunk_size),
-                spec,
-                plan.ops,
-                plan.helpers,
-            )
+            if isinstance(spec, tuple) and spec[0] == "values":
+                it = convert_iter(
+                    execute_native(compiler, compiled, True, chunk_size),
+                    spec[1],
+                    spec[2],
+                    plan.ops,
+                    plan.helpers,
+                )
+            else:
+                it = hydrate_iter(
+                    execute_native(compiler, compiled, True, chunk_size),
+                    spec,
+                    plan.ops,
+                    plan.helpers,
+                )
             try:
                 yield from it
             finally:
                 it.close()
         else:
-            yield from fetch_hydrate(
-                spec,
-                plan.ops,
-                plan.helpers,
-                execute_native(compiler, compiled, False, chunk_size),
-            )
+            if isinstance(spec, tuple) and spec[0] == "values":
+                yield from fetch_convert(
+                    spec[1],
+                    spec[2],
+                    plan.ops,
+                    plan.helpers,
+                    execute_native(compiler, compiled, False, chunk_size),
+                )
+            else:
+                yield from fetch_hydrate(
+                    spec,
+                    plan.ops,
+                    plan.helpers,
+                    execute_native(compiler, compiled, False, chunk_size),
+                )
 
     return gen()
 
@@ -636,7 +1004,7 @@ def _lazy_single(lqs, kind):
     if built is _NO_SHAPE:
         qs = lqs._realize()
         return qs.count() if kind == "count" else qs.exists()
-    shape, leafs = built
+    shape, leafs, _vkind = built
     if kind == "count":
         if shape[-2] or shape[-1] is not None:
             # Sliced counts wrap in an aggregate subquery - stock machinery.
@@ -772,6 +1140,17 @@ class LazyQuerySet(QuerySet):
         self._iterable_class = base._iterable_class
         self._fields = getattr(base, "_fields", None)
         self._fetch_mode = getattr(base, "_fetch_mode", None)
+        # values()/values_list() ops determine the iterable class; the chain
+        # always builds on _lazy_base (the pristine qs), so derive from ops.
+        for op in ops:
+            if op[0] == "values":
+                self._fields = op[1]
+                self._iterable_class = ValuesIterable
+            elif op[0] == "values_list":
+                self._fields = op[1]
+                self._iterable_class = (
+                    FlatValuesListIterable if op[2] else ValuesListIterable
+                )
 
     @property
     def query(self):
@@ -809,6 +1188,10 @@ class LazyQuerySet(QuerySet):
                     qs = _STOCK_GETITEM(qs, slice(op[1], op[2]))
                 elif kind == "reverse":
                     qs = _STOCK_REVERSE(qs)
+                elif kind == "values":
+                    qs = _STOCK_VALUES(qs, *op[1])
+                elif kind == "values_list":
+                    qs = _STOCK_VALUES_LIST(qs, *op[1], flat=op[2], named=op[3])
                 elif kind == "select_related":
                     qs = _STOCK_SELECT_RELATED(qs, *op[1])
                 elif kind == "sr_clear":
@@ -908,6 +1291,52 @@ class LazyQuerySet(QuerySet):
             return _lazy_single(self, "exists")
         return self._realized.exists()
 
+    def values(self, *fields, **expressions):
+        if self._realized is not None:
+            return _STOCK_VALUES(self._realize(), *fields, **expressions)
+        if not self._cloning_enabled:
+            target = self._realize()
+            return _STOCK_VALUES(target, *fields, **expressions)
+        if expressions:
+            # values(**expr) annotates - out of lazy scope.
+            return _STOCK_VALUES(self._realize(), *fields, **expressions)
+        if _resolve_values_fields(self.model, fields) is None:
+            return _STOCK_VALUES(self._realize(), *fields)
+        lqs = LazyQuerySet(self._lazy_base, self._lazy_ops + (("values", fields),))
+        lqs._fields = fields
+        lqs._iterable_class = ValuesIterable
+        return lqs
+
+    def values_list(self, *fields, flat=False, named=False):
+        if flat and named:
+            raise TypeError("'flat' and 'named' can't be used together.")
+        if flat and len(fields) != 1:
+            if len(fields) > 1:
+                raise TypeError(
+                    "'flat' is not valid when values_list is called with more than one field."
+                )
+            # flat with no fields warns at call time and defaults to the
+            # first concrete field - let stock produce both.
+            return _STOCK_VALUES_LIST(self._realize(), flat=flat)
+        if self._realized is not None:
+            return _STOCK_VALUES_LIST(self._realize(), *fields, flat=flat, named=named)
+        if not self._cloning_enabled:
+            target = self._realize()
+            return _STOCK_VALUES_LIST(target, *fields, flat=flat, named=named)
+        if named or any(hasattr(f, "resolve_expression") for f in fields):
+            # NamedValuesListIterable / expression fields: not mint iterables.
+            return _STOCK_VALUES_LIST(
+                self._realize(), *fields, flat=flat, named=named
+            )
+        if _resolve_values_fields(self.model, fields) is None:
+            return _STOCK_VALUES_LIST(self._realize(), *fields, flat=flat)
+        lqs = LazyQuerySet(
+            self._lazy_base, self._lazy_ops + (("values_list", fields, flat, named),)
+        )
+        lqs._fields = fields
+        lqs._iterable_class = FlatValuesListIterable if flat else ValuesListIterable
+        return lqs
+
     def select_related(self, *fields):
         # select_related() is allowed after slicing (unlike filter/order_by).
         if not self._cloning_enabled:
@@ -999,11 +1428,23 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
     if (args or kwargs) and sliced:
         raise TypeError("Cannot filter a query once a slice has been taken.")
     resolved = _resolve_specs(qs.model, kwargs) if kwargs else ((), dict(kwargs))
-    if args or resolved is None or not clean:
+    ok = resolved is not None
+    if ok:
+        q_items = []
+        for arg in args:
+            if not isinstance(arg, Q):
+                ok = False
+                break
+            tree = _resolve_q(qs.model, arg)
+            if tree is None:
+                ok = False
+                break
+            q_items.append(tree)
+    if not ok or not clean:
         target = qs._realize() if isinstance(qs, LazyQuerySet) else qs
         return stock(target, *args, **kwargs)
     specs, norm_kwargs = resolved
-    op = (kind, args, norm_kwargs, specs)
+    op = (kind, args, norm_kwargs, tuple(q_items) + tuple(specs))
     if isinstance(qs, LazyQuerySet):
         return LazyQuerySet(qs._lazy_base, qs._lazy_ops + (op,))
     return LazyQuerySet(qs, (op,))
@@ -1112,6 +1553,45 @@ def _name_like(fn, stock, name):
     return fn
 
 
+def mint_values(self, *fields, **expressions):
+    if isinstance(self, LazyQuerySet):
+        return self.values(*fields, **expressions)
+    if expressions or not _base_is_clean(self):
+        return _STOCK_VALUES(self, *fields, **expressions)
+    if _resolve_values_fields(self.model, fields) is None:
+        return _STOCK_VALUES(self, *fields)
+    lqs = LazyQuerySet(self, (("values", fields),))
+    lqs._fields = fields
+    lqs._iterable_class = ValuesIterable
+    return lqs
+
+
+def mint_values_list(self, *fields, flat=False, named=False):
+    if flat and named:
+        raise TypeError("'flat' and 'named' can't be used together.")
+    if flat and len(fields) != 1:
+        if len(fields) > 1:
+            raise TypeError(
+                "'flat' is not valid when values_list is called with more than one field."
+            )
+        # flat with no fields warns at call time and defaults to the first
+        # concrete field - stock produces both the warning and the default.
+        target = self._realize() if isinstance(self, LazyQuerySet) else self
+        return _STOCK_VALUES_LIST(target, flat=flat)
+    if isinstance(self, LazyQuerySet):
+        return self.values_list(*fields, flat=flat, named=named)
+    if named or any(hasattr(f, "resolve_expression") for f in fields):
+        return _STOCK_VALUES_LIST(self, *fields, flat=flat, named=named)
+    if not _base_is_clean(self):
+        return _STOCK_VALUES_LIST(self, *fields, flat=flat, named=named)
+    if _resolve_values_fields(self.model, fields) is None:
+        return _STOCK_VALUES_LIST(self, *fields, flat=flat)
+    lqs = LazyQuerySet(self, (("values_list", fields, flat, named),))
+    lqs._fields = fields
+    lqs._iterable_class = FlatValuesListIterable if flat else ValuesListIterable
+    return lqs
+
+
 def install_lazy():
     QuerySet.filter = _name_like(mint_filter, _STOCK_FILTER, "filter")
     QuerySet.exclude = _name_like(mint_exclude, _STOCK_EXCLUDE, "exclude")
@@ -1120,6 +1600,10 @@ def install_lazy():
     QuerySet.__getitem__ = _name_like(mint_getitem, _STOCK_GETITEM, "__getitem__")
     QuerySet.select_related = _name_like(
         mint_select_related, _STOCK_SELECT_RELATED, "select_related"
+    )
+    QuerySet.values = _name_like(mint_values, _STOCK_VALUES, "values")
+    QuerySet.values_list = _name_like(
+        mint_values_list, _STOCK_VALUES_LIST, "values_list"
     )
 
 
@@ -1130,3 +1614,5 @@ def uninstall_lazy():
     QuerySet.reverse = _STOCK_REVERSE
     QuerySet.__getitem__ = _STOCK_GETITEM
     QuerySet.select_related = _STOCK_SELECT_RELATED
+    QuerySet.values = _STOCK_VALUES
+    QuerySet.values_list = _STOCK_VALUES_LIST

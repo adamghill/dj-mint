@@ -9,7 +9,7 @@ from django.core.signals import setting_changed
 from django.db import DatabaseError, connections
 from django.db.models.aggregates import Aggregate
 from django.db.models.expressions import Col, Star, Value
-from django.db.models.lookups import In, IntegerFieldOverflow, IsNull, Lookup
+from django.db.models.lookups import In, IntegerFieldOverflow, IsNull, Lookup, Transform
 from django.db.models.sql.compiler import (
     GET_ITERATOR_CHUNK_SIZE,
     MULTI,
@@ -17,6 +17,7 @@ from django.db.models.sql.compiler import (
     SQLCompiler,
     cursor_iter,
 )
+from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.where import WhereNode
 from django.utils.datastructures import OrderedSet
 
@@ -259,19 +260,34 @@ def _dfs_leaves(node):
             yield child
 
 
+def _lhs_sig(lhs):
+    """Structural fingerprint of a leaf lhs: (alias, attname) for a Col,
+    (class, lookup_name, inner_sig) for transforms - the same lhs expression
+    Django would build for the same field/transform chain."""
+    if isinstance(lhs, Col):
+        return (lhs.alias, lhs.target.attname)
+    if isinstance(lhs, Transform):
+        inner = _lhs_sig(lhs.lhs)
+        if inner is None:
+            return None
+        return (type(lhs), getattr(lhs, "lookup_name", None), inner)
+    return None
+
+
 def _leaf_sig(leaf, base_table, connection):
-    """(class, lhs alias, attname, detail) for a whitelist leaf, or None.
+    """(class, lhs sig, detail) for a whitelist leaf, or None.
 
     detail holds what, besides class+field, changes the SQL: the deduplicated
     count for `in` (`IN (%s,%s)` varies by count), the rhs for `isnull`
     (IS NULL vs IS NOT NULL) and for booleans (some versions write
     `WHERE "flag"` with no param at all).
     """
+    lhs_sig = _lhs_sig(leaf.lhs) if isinstance(leaf, Lookup) else None
     if (
         not isinstance(leaf, Lookup)
         or leaf.bilateral_transforms
         or not leaf.rhs_is_direct_value()
-        or not isinstance(leaf.lhs, Col)
+        or lhs_sig is None
     ):
         return None
     rhs = leaf.rhs
@@ -283,9 +299,31 @@ def _leaf_sig(leaf, base_table, connection):
             deduped.discard(None)
         except TypeError:
             return None  # unhashable values: Django keeps duplicates
-        detail = ("in", len(deduped))
+        if any(hasattr(v, "resolve_expression") for v in deduped):
+            # A list rhs is "direct" even when its items are expressions
+            # (F(), KeyTransform) - those compile into per-item SQL text,
+            # not params, so the shape can't fingerprint them.
+            return None
+        # Value-dependent rhs SQL: KeyTransformIn wraps every param whose
+        # adapted form is not 'null'/'true'/'false' in JSON_EXTRACT(), so
+        # `in=[True]` and `in=[7]` produce different IN(...) text under the
+        # same class+count. Tag each slot by that literal split.
+        tags = tuple("lit" if isinstance(v, bool) else "ext" for v in deduped)
+        detail = ("in", len(deduped), tags)
+    elif isinstance(rhs, (list, tuple)):
+        if any(hasattr(v, "resolve_expression") for v in rhs):
+            # Expression items compile into per-item SQL text, not params.
+            return None
+        # Lookups like has_keys emit one clause per rhs item - the arity is
+        # part of the SQL text (`has_keys=[a,b]` vs `has_keys=[a]` differ).
+        detail = ("seq", len(rhs))
     elif isinstance(rhs, bool):
         detail = ("bool", rhs)
+    elif rhs is None:
+        # Lookups that keep None as rhs (JSONExact/KeyTransformExact write
+        # '= %s' for null but '= JSON_EXTRACT(%s)' for other values) would
+        # collide with non-None rhs under the same sig.
+        detail = ("none",)
     else:
         detail = None
     if issubclass(type(leaf), IntegerFieldOverflow):
@@ -305,7 +343,7 @@ def _leaf_sig(leaf, base_table, connection):
                     return None
         except TypeError:
             return None
-    return (type(leaf), leaf.lhs.alias, leaf.lhs.target.attname, detail)
+    return (type(leaf), lhs_sig, detail)
 
 
 def _where_sig(node, base_table, connection):
@@ -382,11 +420,15 @@ def _query_shape(query, connection):
         return None
     base_table = query.model._meta.db_table
     # alias_map may list tables that were joined for bookkeeping but never
-    # Extra aliases are lookup-join bookkeeping only (filter(author_id=1)
-    # records the FK's table without emitting a JOIN); any other origin -
-    # a join Django built on its own initiative - is out of scope.
-    if set(query.alias_map) - {base_table} - set(getattr(query, "_lookup_joins", ())):
-        return None
+    # Every alias_map entry is fully keyed by _join_spec() below - alias,
+    # parent, join type and ON columns. What must stay out is a join whose
+    # semantics the key can't see: filtered relations (custom ON clauses)
+    # and non-Join/BaseTable entries (subquery machinery).
+    for join in query.alias_map.values():
+        if not isinstance(join, (BaseTable, Join)) or getattr(
+            join, "filtered_relation", None
+        ):
+            return None
     where = _where_sig(query.where, base_table, connection)
     if where is None:
         return None
@@ -422,15 +464,14 @@ def _query_shape(query, connection):
 
 
 def _extract_params(compiler, where):
-    """The params as_sql() would produce for a whitelist where-tree: each
-    leaf's process_rhs() (the very call as_sql() makes), except IsNull, whose
-    rhs lands in the SQL text rather than the params."""
-    connection = compiler.connection
+    """The params as_sql() produces for a whitelist where-tree: compile each
+    leaf and take its whole param tuple. Compiling the leaf - not lhs and
+    rhs separately - is what reproduces lookups whose as_sql() restructures
+    the pieces (YearExact compiles lhs.lhs and skips its own transform, a
+    JSON IsNull folds the rhs into the SQL text)."""
     params = []
     for leaf in _dfs_leaves(where):
-        if isinstance(leaf, IsNull):
-            continue
-        _, ps = leaf.process_rhs(compiler, connection)
+        _, ps = compiler.compile(leaf)
         params.extend(ps)
     return params
 
@@ -442,7 +483,10 @@ def _shape_matches_nothing(shape):
     low_high = shape[-2:]  # low_mark, high_mark
     if low_high[1] is not None and low_high[0] == low_high[1]:
         return True
-    return any(sig[3] == ("in", 0) for sig in _sig_leaves(shape[7]))
+    return any(
+        isinstance(sig[2], tuple) and sig[2][:2] == ("in", 0)
+        for sig in _sig_leaves(shape[7])
+    )
 
 
 def _sig_leaves(sig):
@@ -495,15 +539,29 @@ def shaped_compile(query, db):
         compiler.connection = connection
         # setup_query() joins the base table as as_sql()'s first side
         # effect; a hit must leave the query's alias bookkeeping in the
-        # same state (alias_map/alias_refcount are read by later filters,
-        # clones and whitebox users like len(qs.query.alias_map)).
+        # same state (alias_map gains the base table, alias_refcount is
+        # reset by as_sql() before returning).
         if all(query.alias_refcount[a] == 0 for a in query.alias_map):
+            refcounts_before = query.alias_refcount.copy()
             query.get_initial_alias()
+            query.reset_refcounts(refcounts_before)
         try:
             params = _extract_params(compiler, query.where)
         except EmptyResultSet:
             return compiler, None
         return compiler, (sql, tuple(params))
+    # A repeat Query object whose alias bookkeeping moved on (compiles
+    # materialize select_related joins into alias_map) still fingerprints
+    # to the same compiled SQL - reuse it and learn this shape too.
+    cached = getattr(query, "_dj_mint_compile", None)
+    if (
+        cached is not None
+        and cached[0] == db
+        and cached[1] == _compile_fingerprint(query)
+    ):
+        if cached[3] is not None:
+            _SHAPE_CACHE[key] = (cached[2], cached[3][0])
+        return cached[2], cached[3]
     compiler = query.get_compiler(using=db)
     compiled = compile_query(compiler)
     if len(_SHAPE_CACHE) >= _MAX_SHAPES:
@@ -618,12 +676,13 @@ def _single_shape(query, connection):
     ):
         return None
     base_table = query.model._meta.db_table
-    # Same allowance as _query_shape: bookkeeping-only joined tables are OK
-    # (their leafs' lhs still must resolve to the base table). An empty
-    # alias_map means no joins were ever resolved - the base table only
-    # appears during as_sql().
-    if set(query.alias_map) - {base_table} - set(getattr(query, "_lookup_joins", ())):
-        return None
+    # Same allowance as _query_shape: every alias must be a plain keyed
+    # Join/BaseTable; an empty alias_map means no joins were ever resolved.
+    for join in query.alias_map.values():
+        if not isinstance(join, (BaseTable, Join)) or getattr(
+            join, "filtered_relation", None
+        ):
+            return None
     where = _where_sig(query.where, base_table, connection)
     if where is None:
         return None
