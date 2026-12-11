@@ -8,7 +8,7 @@ import threading
 
 import pytest
 from django.db import connection, connections
-from django.db.models import Count, Q
+from django.db.models import Count, Q, Sum, Value
 from django.db.models.sql.compiler import SQLCompiler
 from django.test.utils import CaptureQueriesContext
 
@@ -104,13 +104,92 @@ def test_empty_in_is_cached_as_empty(monkeypatch):
 
 
 def test_ineligible_shapes_fall_back(monkeypatch):
-    """Annotations, extra() and DISTINCT compile normally and never cache."""
+    """extra() and DISTINCT compile normally and never cache."""
     calls = counting_as_sql(monkeypatch)
-    list(Author.objects.annotate(n=Count("books")).order_by("pk"))
     list(Book.objects.extra(select={"x": "1"}))
     list(Book.objects.filter(pages__gt=0).distinct())
-    assert len(calls) == 3
+    assert len(calls) == 2
     assert not _SHAPE_CACHE  # nothing was even marked
+
+
+def test_annotate_joined_aggregate_caches(monkeypatch):
+    """annotate(n=Count("books")) over the reverse relation: the LOUTER join
+    + GROUP BY shape caches, a repeat skips as_sql, and the annotation
+    hydrates onto the objects."""
+    with stock():
+        expected = [(a.name, a.n) for a in Author.objects.annotate(n=Count("books")).order_by("pk")]
+    calls = counting_as_sql(monkeypatch)
+    for _ in range(2):
+        assert [
+            (a.name, a.n) for a in Author.objects.annotate(n=Count("books")).order_by("pk")
+        ] == expected
+    assert len(calls) == 1
+
+
+def test_annotate_value_literal_params(monkeypatch):
+    """A select-clause Value literal is a param emitted before the where's:
+    per-call re-derivation must keep the order."""
+    with stock():
+        exp7 = [
+            (b.title, b.v)
+            for b in Book.objects.annotate(v=Value(7)).filter(pages__gt=8).order_by("pk")
+        ]
+        exp3 = [
+            (b.title, b.v)
+            for b in Book.objects.annotate(v=Value(3)).filter(pages__gt=8).order_by("pk")
+        ]
+    calls = counting_as_sql(monkeypatch)
+    assert [
+        (b.title, b.v) for b in Book.objects.annotate(v=Value(7)).filter(pages__gt=8).order_by("pk")
+    ] == exp7
+    assert [
+        (b.title, b.v) for b in Book.objects.annotate(v=Value(3)).filter(pages__gt=8).order_by("pk")
+    ] == exp3
+    assert len(calls) == 1
+
+
+def test_annotate_values_group_by(monkeypatch):
+    """values().annotate() produces a tuple group_by + selected mask; the
+    values() read path caches and matches stock output."""
+    with stock():
+        expected = list(
+            Book.objects.values("author_id").annotate(n=Count("id")).order_by("author_id")
+        )
+    calls = counting_as_sql(monkeypatch)
+    for _ in range(2):
+        assert (
+            list(Book.objects.values("author_id").annotate(n=Count("id")).order_by("author_id"))
+            == expected
+        )
+    assert len(calls) == 1
+
+
+def test_aggregate_over_join_caches(monkeypatch):
+    """aggregate() over a joined column: the SINGLE path's alias whitelist
+    covers whitelisted joins, not just the base table."""
+    with stock():
+        expected = Author.objects.filter(name="alice").aggregate(t=Sum("books__pages"))
+    calls = counting_as_sql(monkeypatch)
+    for _ in range(2):
+        assert Author.objects.filter(name="alice").aggregate(t=Sum("books__pages")) == expected
+    assert len(calls) == 1
+
+
+def test_filter_on_annotation_stays_stock(monkeypatch):
+    """filter() on an annotation resolves to an aggregate lhs - a HAVING
+    clause outside the leaf whitelist. Never cached, still correct."""
+    with stock():
+        expected = [
+            (a.name, a.n)
+            for a in Author.objects.annotate(n=Count("books")).filter(n__gt=0).order_by("pk")
+        ]
+    calls = counting_as_sql(monkeypatch)
+    for _ in range(2):
+        assert [
+            (a.name, a.n)
+            for a in Author.objects.annotate(n=Count("books")).filter(n__gt=0).order_by("pk")
+        ] == expected
+    assert len(calls) == 2
 
 
 def test_joined_leaf_caches_and_hits(monkeypatch):
@@ -676,3 +755,56 @@ def test_reverse_then_forward_t_alias_caches(monkeypatch):
     for _ in range(2):
         assert [a.pk for a in Author.objects.filter(books__author__name="alice")] == expected
     assert len(calls) == 1
+
+
+def test_filter_time_validation_survives_memo_hits():
+    """Lookup __init__ validation (get_prep_lookup) must still raise inside
+    .filter() after a leaf memo hit - same timing as stock, not deferred to
+    evaluation."""
+    author = Author.objects.get(name="alice")
+    list(Book.objects.filter(author=author))  # prime _LEAF_MEMO for (Book, author, Author)
+    list(Book.objects.filter(pages="1"))  # prime (Book, pages, str)
+    with pytest.raises(ValueError, match="must be saved"):
+        Book.objects.filter(author=Author(name="unsaved"))
+    with pytest.raises(ValueError, match="must be saved"):
+        Book.objects.filter(author__in=[author, Author(name="unsaved2")])
+    with pytest.raises(ValueError, match="expected a number"):
+        Book.objects.filter(pages="not-a-number")
+
+
+def test_annotated_count_and_exists_have_own_shapes(monkeypatch):
+    """annotate(Count).count()/exists() emit GROUP BY subqueries; they must not
+    reuse the plain count/exists statements cached under the same row shape."""
+    with stock():
+        expected = Author.objects.annotate(n=Count("books")).count()
+    Author.objects.count()
+    Author.objects.exists()
+    calls = counting_as_sql(monkeypatch)
+    with CaptureQueriesContext(connection) as ctx:
+        assert Author.objects.annotate(n=Count("books")).count() == expected
+        assert Author.objects.annotate(n=Count("books")).exists() is True
+    sqls = [q["sql"].lower() for q in ctx.captured_queries]
+    assert all("group by" in sql or "select count" in sql and "select" in sql for sql in sqls)
+    assert any("group by" in sql for sql in sqls)
+    assert len(calls) == 2  # each distinct annotated shape compiled once
+
+
+def test_select_transform_sig_distinguishes_ctor_args():
+    """Trunc('x','hour') and Trunc('x','day') share class+lookup_name but emit
+    different SQL; Extract with different tzinfo likewise. Their lhs sigs must
+    differ or a cached shape would serve the wrong statement."""
+    from django.db.models import DateTimeField
+    from django.db.models.expressions import Col
+    from django.db.models.functions import Extract, Trunc
+
+    from dj_mint.compiler import _lhs_sig
+
+    col = Col("book", Book._meta.get_field("pages"))
+    hour = _lhs_sig(Trunc(col, "hour", output_field=DateTimeField()))
+    day = _lhs_sig(Trunc(col, "day", output_field=DateTimeField()))
+    assert hour is not None and day is not None and hour != day
+    same = _lhs_sig(Trunc(col, "day", output_field=DateTimeField()))
+    assert same == day
+    tz_a = _lhs_sig(Extract(col, "year", tzinfo=__import__("zoneinfo").ZoneInfo("UTC")))
+    tz_b = _lhs_sig(Extract(col, "year", tzinfo=__import__("zoneinfo").ZoneInfo("US/Central")))
+    assert tz_a is not None and tz_b is not None and tz_a != tz_b

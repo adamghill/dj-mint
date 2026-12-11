@@ -22,6 +22,7 @@ from Django's own as_sql() on the miss.
 
 import copy
 
+from django.conf import settings
 from django.core.exceptions import EmptyResultSet, FieldDoesNotExist
 from django.db import connections
 from django.db.models import Field, Model, Q
@@ -42,6 +43,7 @@ from django.db.models.query import (
 from django.db.models.query_utils import RegisterLookupMixin
 from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
+from django.utils import timezone
 
 from ._djmint import convert_iter, fetch_convert, fetch_hydrate, hydrate_iter
 from .compiler import (
@@ -419,6 +421,10 @@ def _resolve_spec(model, name, value):
                 return None
     elif related is not None and isinstance(value, Model) and not isinstance(value, related):
         return None
+    # Replay the lookup's __init__ validation (get_prep_lookup()): stock runs
+    # it inside .filter() - unsaved related instances, uncoercible values and
+    # friends must raise there, not defer to evaluation.
+    _spec_leaf((struct, value))
     return (struct, value)
 
 
@@ -887,6 +893,8 @@ def _lazy_build(lqs, connection):
         standard_ordering,
         _sr_sig(sr),  # query.select_related
         alias_map,  # alias_map names
+        (),  # ann_sig: no lazy annotate op (annotate() realizes)
+        None,  # group_sig: group_by stays unset without annotations
         low,
         high,
     )
@@ -1013,11 +1021,15 @@ def _lazy_params(leaf_specs, compiler, connection, db):
     be a throwaway copy; params for (spec, db, value) triples are memoized
     so repeat evals skip the compile entirely."""
     compiler.connection = connection
+    # Extract/Trunc transforms emit the *current* timezone's name as a
+    # param (datetime_extract_sql/_convert_tznames_to_sql); params computed
+    # under one timezone would otherwise be served under another.
+    tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
     params = []
     for spec in leaf_specs:
         struct, value = spec
         try:
-            vkey = (struct, db, _param_vkey(value))
+            vkey = (struct, db, tzname, _param_vkey(value))
             ent = _PARAMS_MEMO.get(vkey, _MISS)
         except TypeError:
             vkey = None

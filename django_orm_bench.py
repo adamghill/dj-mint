@@ -245,12 +245,13 @@ def concrete_attnames(model):
     return [f.attname for f in model._meta.concrete_fields]
 
 
-def make_variants(model, n, db, select_related=None, filter_kwargs=None):
+def make_variants(model, n, db, select_related=None, filter_kwargs=None, annotate_kwargs=None):
     """Return {variant_name: zero-arg callable} for one workload.
 
-    `filter_kwargs` is an optional callable n -> {kwargs} applied via
-    .filter() to every timed queryset and the pre-fetched rows, so filtered
-    workloads exercise the same pipeline layers as unfiltered ones.
+    `filter_kwargs`/`annotate_kwargs` are optional callables n -> {kwargs}
+    applied via .filter()/.annotate() to every timed queryset and the
+    pre-fetched rows, so filtered/annotated workloads exercise the same
+    pipeline layers as unfiltered ones.
     """
     from django.db import connections
     from django.db.models.base import ModelState
@@ -263,6 +264,8 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None):
             q = q.select_related(*select_related)
         if filter_kwargs:
             q = q.filter(**filter_kwargs(n))
+        if annotate_kwargs:
+            q = q.annotate(**annotate_kwargs(n))
         return q
 
     def sliced(q):
@@ -273,6 +276,8 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None):
     rq = model._default_manager.using(db).order_by("pk")
     if filter_kwargs:
         rq = rq.filter(**filter_kwargs(n))
+    if annotate_kwargs:
+        rq = rq.annotate(**annotate_kwargs(n))
     rows = list(sliced(rq.values_list(*attnames)))
     conn = connections[db]
 
@@ -325,7 +330,9 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None):
     except ImportError:
         dj_mint = None
     if dj_mint is not None:
-        reason = dj_mint.ineligible_reason(qs(), allow_select_related=bool(select_related))
+        reason = dj_mint.ineligible_reason(
+            qs(), allow_select_related=bool(select_related), allow_annotations=True
+        )
         if reason:
             print(f"note: dj_mint fast path not eligible for {model.__name__}: {reason}")
         else:
@@ -353,6 +360,11 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None):
                     q = q.select_related(*select_related)
                 if filter_kwargs:
                     q = mint_filter(q, **filter_kwargs(n))
+                if annotate_kwargs:
+                    # annotate() isn't a lazy op: LazyQuerySet.__getattr__
+                    # forwards to the realized queryset, matching how an
+                    # installed chain behaves (stock annotate build).
+                    q = q.annotate(**annotate_kwargs(n))
                 return q
 
             def _with_execute_sql(fn):
@@ -438,6 +450,8 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None):
                 q = q.select_related(*select_related)
             if filter_kwargs:
                 q = q.filter(**filter_kwargs(n))
+            if annotate_kwargs:
+                q = q.annotate(**annotate_kwargs(n))
             return list(q)
 
         variants["djox_list"] = djox_list
@@ -459,11 +473,11 @@ def check_correctness(model, variants, attnames):
     return len(a)
 
 
-def _same_instance(a, b, name, seen):
+def _same_instance(a, b, name, seen, drop=()):
     """Structural equality for a model instance, following fields_cache."""
     assert type(b) is type(a), f"{name}: {type(b)} vs {type(a)}"
-    da = {k: v for k, v in a.__dict__.items() if k != "_state"}
-    db_ = {k: v for k, v in b.__dict__.items() if k != "_state"}
+    da = {k: v for k, v in a.__dict__.items() if k != "_state" and k not in drop}
+    db_ = {k: v for k, v in b.__dict__.items() if k != "_state" and k not in drop}
     assert da == db_, f"{name}: field values differ"
     sa = {k: v for k, v in a._state.__dict__.items() if k != "fields_cache"}
     sb = {k: v for k, v in b._state.__dict__.items() if k != "fields_cache"}
@@ -481,8 +495,11 @@ def _same_instance(a, b, name, seen):
             _same_instance(va, vb, name, seen)
 
 
-def check_fast_variants(model, variants):
-    """Every dj_mint variant must produce instances indistinguishable from stock ones."""
+def check_fast_variants(model, variants, drop_attrs=()):
+    """Every dj_mint variant must produce instances indistinguishable from
+    stock ones. `drop_attrs` are __dict__ keys ignored in the comparison of
+    the hydration-only loop (rust_hydrate_loop hydrates pre-fetched base
+    columns - annotation attrs aren't in scope for it)."""
     stock = variants["list_qs"]()
     checked = []
     for name in (
@@ -496,8 +513,9 @@ def check_fast_variants(model, variants):
             continue
         got = variants[name]()
         assert len(got) == len(stock), f"{name}: {len(got)} rows vs {len(stock)}"
+        drop = drop_attrs if name == "rust_hydrate_loop" else ()
         for a, b in zip(stock, got):
-            _same_instance(a, b, name, set())
+            _same_instance(a, b, name, set(), drop)
         checked.append(name)
     for name, stock_name in (("values_list_fast", "values_list"), ("values_fast", "values")):
         if name not in variants or stock_name not in variants:
@@ -732,7 +750,7 @@ def main():
         from django.apps import apps
 
         model = apps.get_model(args.model)
-        workloads[f"custom:{args.model}"] = (model, None, None)
+        workloads[f"custom:{args.model}"] = (model, None, None, None)
     else:
         built = build_models()
         Author, Narrow, Wide = built
@@ -744,32 +762,41 @@ def main():
             for m in built:
                 use_djox(m)
         seed(connection, *built, max(row_counts))
+        from django.db.models import Avg, Count, Sum
+
         workloads = {
-            "narrow": (Narrow, None, None),
-            "wide": (Wide, None, None),
-            "wide+select_related": (Wide, ["author"], None),
+            "narrow": (Narrow, None, None, None),
+            "wide": (Wide, None, None, None),
+            "wide+select_related": (Wide, ["author"], None, None),
             # Filtered workloads exercise dj_mint's lazy spec/build/params
             # path. `wide+filter`/`wide+filter-join` keep the result small at
             # every --rows value so fixed per-query overhead dominates;
             # `wide+filter-scan` checks a filter doesn't hurt the
             # row-dominated path.
-            "wide+filter": (Wide, None, lambda n: {"views__gte": n - 10}),
-            "wide+filter-join": (Wide, None, lambda n: {"author__name": "author 7"}),
-            "wide+filter-scan": (Wide, None, lambda n: {"views__gte": 0}),
+            "wide+filter": (Wide, None, lambda n: {"views__gte": n - 10}, None),
+            "wide+filter-join": (Wide, None, lambda n: {"author__name": "author 7"}, None),
+            "wide+filter-scan": (Wide, None, lambda n: {"views__gte": 0}, None),
+            # Annotated workloads: an aggregate over the FK join (LOUTER +
+            # GROUP BY) and over a base column. (orm_bench isn't an installed
+            # app, so reverse relations don't resolve - forward hops only.)
+            "wide+annotate": (Wide, None, None, lambda n: {"n": Count("author__name")}),
+            "wide+annotate-sum": (Wide, None, None, lambda n: {"s": Sum("views")}),
         }
 
     results = {}
     try:
         for n in row_counts:
-            for name, (model, sr, fkw) in workloads.items():
+            for name, (model, sr, fkw, akw) in workloads.items():
                 wname = f"{name} ({n} rows)" if len(row_counts) > 1 else name
-                variants, attnames, rows = make_variants(model, n, "default", sr, fkw)
+                variants, attnames, rows = make_variants(model, n, "default", sr, fkw, akw)
                 if not len(rows):
                     print(f"{wname}: no rows, skipping")
                     continue
                 if "fast_new_loop" in variants:
                     check_correctness(model, variants, attnames)
-                verified = bool(check_fast_variants(model, variants))
+                verified = bool(
+                    check_fast_variants(model, variants, set(akw(n)) if akw else ())
+                )
                 qc = check_query_count(variants, "default")
                 if qc != 1:
                     print(f"note: {wname} list_qs ran {qc} queries (expected 1); results include that cost")

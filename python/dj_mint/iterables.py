@@ -515,8 +515,10 @@ def mint_count(self):
     if shape is None:
         return _STOCK_COUNT(self)
     # get_aggregation() clears ordering and limits on the outer query, so
-    # only positions 0..7 (select/deferred/aliases/where) shape the SQL.
-    key = (query.model, db, "count", shape[:8])
+    # only positions 0..7 (select/deferred/aliases/where) shape the SQL;
+    # annotations/group_by (14:16) still do - annotate(Count).count() wraps
+    # a GROUP BY subquery where a plain count() does not.
+    key = (query.model, db, "count", shape[:8] + shape[14:16])
     entry = _SHAPE_CACHE.get(key)
     if entry is not None:
         if entry is _LEFT_TO_DJANGO:
@@ -545,8 +547,9 @@ def mint_exists(self):
     if shape is None:
         return _STOCK_EXISTS(self)
     # exists() clears ordering but keeps low_mark and clamps high_mark to 1
-    # (min), so the source limits stay in the key.
-    key = (query.model, db, "exists", shape[:8] + shape[-2:])
+    # (min), so the source limits stay in the key; annotations/group_by
+    # (14:16) shape the emitted SQL too.
+    key = (query.model, db, "exists", shape[:8] + shape[14:16] + shape[-2:])
     entry = _SHAPE_CACHE.get(key)
     if entry is not None:
         if entry is _LEFT_TO_DJANGO:

@@ -239,7 +239,8 @@ def execute_native(compiler, compiled, chunked_fetch, chunk_size):
 # per hit by the same process_rhs() calls as_sql() makes.
 #
 # Safety: a shape only enters the cache when (a) it survives the whitelist
-# (single-table concrete-field lookups, no joins/annotations/extra/etc.) and
+# (concrete-field lookups, plain joins and whitelisted annotation_select
+# exprs; no extra/combinators/subquery internals/etc.) and
 # (b) the extracted params equal Django's own params, value by value and type
 # by type (same_values()). A mismatch marks the shape LEFT_TO_DJANGO forever:
 # a wrong guess can never serve wrong SQL, it just stops caching. The idea is
@@ -270,7 +271,17 @@ def _lhs_sig(lhs):
         inner = _lhs_sig(lhs.lhs)
         if inner is None:
             return None
-        return (type(lhs), getattr(lhs, "lookup_name", None), inner)
+        # A transform with a custom __init__ can take constructor args that
+        # change the emitted SQL under an unchanged class+lookup_name
+        # (Trunc's kind/tzinfo, Extract's tzinfo) - identity captures them.
+        extra = None
+        if type(lhs).__init__ is not Transform.__init__:
+            try:
+                extra = lhs.identity
+                hash(extra)
+            except (AttributeError, TypeError):
+                return None
+        return (type(lhs), getattr(lhs, "lookup_name", None), inner, extra)
     return None
 
 
@@ -400,22 +411,22 @@ def _join_spec(query):
 def _query_shape(query, connection):
     """The structural fingerprint of a cacheable query, or None to compile
     normally. Everything not covered by the key is required to be absent:
-    annotations, extra, combinators, DISTINCT/GROUP BY, FOR UPDATE,
-    subquery/prefetch internals. Joins - from select_related or lookups
-    spanning relations - are covered by the key itself: leaf sigs carry
-    their resolved lhs alias, and _lookup_joins/used_aliases/alias_map/sig
-    of select_related pin down the join structure.
+    extra, combinators, DISTINCT, FOR UPDATE, subquery/prefetch internals.
+    Joins - from select_related or lookups spanning relations - are covered
+    by the key itself: leaf sigs carry their resolved lhs alias, and
+    _lookup_joins/used_aliases/alias_map/sig of select_related pin down the
+    join structure. Annotations are whitelisted per expression by
+    _agg_expr_sig() (bare Value/Col/Transform/Aggregate over whitelisted
+    aliases), group_by is sig'd too, and their select-clause params are
+    re-derived like the where's.
     """
     if (
-        query.annotations
-        or query.annotation_select_mask
-        or query.extra
+        query.extra
         or query.extra_select
         or query.extra_select_mask
         or query.extra_tables
         or query.extra_order_by
         or query.combinator
-        or query.group_by
         or query.distinct
         or query.distinct_fields
         or query.select_for_update
@@ -449,6 +460,30 @@ def _query_shape(query, connection):
             return None
     if not all(isinstance(n, str) for n in (*query.order_by, *query.extra_order_by)):
         return None
+    # Selected annotations: bare Value/Col/Transform/Aggregate exprs over
+    # whitelisted aliases only. Anything in annotations but unselected
+    # (a mask narrowing annotation_select) is out of scope.
+    if set(query.annotations) != set(query.annotation_select):
+        return None
+    ann_sig = []
+    for alias, expr in query.annotation_select.items():
+        sig = _agg_expr_sig(expr, base_table, query.alias_map)
+        if sig is None:
+            return None
+        ann_sig.append((alias, sig))
+    # group_by: True = all select cols (aggregates), a tuple of exprs
+    # (values().annotate()), None/empty = no grouping.
+    group_by = query.group_by
+    if group_by is True:
+        group_sig = True
+    elif not group_by:
+        group_sig = None
+    elif isinstance(group_by, tuple):
+        group_sig = tuple(_select_col_sig(expr, base_table, query.alias_map) for expr in group_by)
+        if any(sig is None for sig in group_sig):
+            return None
+    else:
+        return None
     return (
         query.default_cols,
         tuple(query.values_select),
@@ -467,6 +502,8 @@ def _query_shape(query, connection):
         query.standard_ordering,
         _sr_sig(query.select_related),
         _join_spec(query),
+        tuple(ann_sig),
+        group_sig,
         # low/high stay last: _shape_matches_nothing() reads shape[-2:].
         query.low_mark,
         query.high_mark,
@@ -484,6 +521,39 @@ def _extract_params(compiler, where):
         _, ps = compiler.compile(leaf)
         params.extend(ps)
     return params
+
+
+def _select_params(compiler, query):
+    """Params the SELECT clause emits before WHERE's, in get_select() order.
+
+    Only annotation_select exprs can contribute params on whitelisted
+    queries (Value literals, expression trees containing Values); model and
+    values() columns are Cols. Emission order is annotation_select order,
+    or `selected` order when a values()/annotate mask exists - compiling
+    each expr (not just Value) reproduces lookups that fold rhs params into
+    SQL text the same way _extract_params does for where leafs.
+    """
+    if not query.annotation_select:
+        return []
+    if query.selected is None:
+        exprs = query.annotation_select.values()
+    else:
+        exprs = [
+            query.annotation_select[name]
+            for name in query.selected.values()
+            if name in query.annotation_select
+        ]
+    params = []
+    for expr in exprs:
+        _, ps = compiler.compile(expr)
+        params.extend(ps)
+    return params
+
+
+def _row_params(compiler, query):
+    """The full param list as_sql() emits: select-clause params first,
+    then the where tree's."""
+    return [*_select_params(compiler, query), *_extract_params(compiler, query.where)]
 
 
 def _shape_matches_nothing(shape):
@@ -555,7 +625,7 @@ def shaped_compile(query, db):
             query.get_initial_alias()
             query.reset_refcounts(refcounts_before)
         try:
-            params = _extract_params(compiler, query.where)
+            params = _row_params(compiler, query)
         except EmptyResultSet:
             return compiler, None
         return compiler, (sql, tuple(params))
@@ -577,7 +647,7 @@ def shaped_compile(query, db):
         return compiler, None
     sql, params = compiled
     try:
-        extracted = _extract_params(compiler, query.where)
+        extracted = _row_params(compiler, query)
     except EmptyResultSet:
         extracted = None
     if extracted is not None and same_values(params, extracted):
@@ -601,20 +671,46 @@ setting_changed.connect(_forget_shapes)
 # count()/exists()/aggregate() funnel through compiler.execute_sql(SINGLE);
 # the same shape-cache machinery lets repeated calls skip as_sql(). The
 # whitelist is narrower than the row path's: the select must be made of
-# Value literals and parameter-free Aggregates on base-table columns, and
-# alias_map must be exactly the base table (AggregateQuery wrappers for
-# sliced/distinct counts carry none or extra aliases).
+# Value literals and parameter-free Aggregates over whitelisted aliases
+# (AggregateQuery wrappers for sliced/distinct counts carry none or extra
+# aliases).
 
 
-def _agg_expr_sig(expr, base_table):
-    """Sig for one annotation_select expression of a SINGLE query, or None."""
+def _col_alias(expr):
+    """The table alias a column expression sits on, following transforms."""
+    while isinstance(expr, Transform):
+        expr = expr.lhs
+    return expr.alias if isinstance(expr, Col) else None
+
+
+def _select_col_sig(expr, base_table, alias_map):
+    """_lhs_sig for a bare column/transform select expr on a whitelisted
+    alias, or None. The base table may have no alias_map entry yet
+    (setup_query materializes it at compile time); every other alias must
+    already be a plain Join/BaseTable in alias_map."""
+    if not isinstance(expr, (Col, Transform)):
+        return None
+    sig = _lhs_sig(expr)
+    alias = _col_alias(expr)
+    if sig is None or (alias != base_table and alias not in alias_map):
+        return None
+    return sig
+
+
+def _value_placeholder_safe(expr):
+    """False when a Value's output_field wraps the %s marker in SQL text
+    (get_placeholder_sql, e.g. %s::jsonb): that text varies per field, which
+    a bare ("value",) sig can't see, so the shape can't be trusted."""
+    field = expr._output_field_or_none
+    return field is None or not hasattr(field, "get_placeholder_sql")
+
+
+def _agg_expr_sig(expr, base_table, alias_map):
+    """Sig for one annotation_select expression of a query, or None."""
     if isinstance(expr, Value):
-        # The value lands in params (SELECT %s AS "a"), not the SQL.
-        return ("value",)
-    if isinstance(expr, Col):
-        if expr.alias != base_table:
-            return None
-        return ("col", expr.target.attname)
+        # The value lands in params (SELECT %s AS "a"), not the SQL - as
+        # long as no placeholder SQL text depends on the output_field.
+        return ("value",) if _value_placeholder_safe(expr) else None
     if isinstance(expr, Aggregate):
         srcs = expr.get_source_expressions()
         # source_expressions is (source, filter, order_by); only a bare
@@ -628,19 +724,23 @@ def _agg_expr_sig(expr, base_table):
         if getattr(expr, "default", None) is not None:
             return None
         src = srcs[0]
-        if isinstance(src, Col):
-            if src.alias != base_table:
+        if isinstance(src, (Col, Transform)):
+            src_sig = _select_col_sig(src, base_table, alias_map)
+            if src_sig is None:
                 return None
-            src_sig = ("col", src.target.attname)
         elif isinstance(src, Star):
             src_sig = ("star",)
         elif isinstance(src, Value):
+            if not _value_placeholder_safe(src):
+                return None
             src_sig = ("value",)
         else:
             return None
         # repr distinguishes per-instance kwargs that change the emitted SQL
         # (StdDev(sample=...), distinct=, ...) but aren't part of src_sig.
         return (type(expr), src_sig, getattr(expr, "distinct", False), repr(expr))
+    if (sig := _select_col_sig(expr, base_table, alias_map)) is not None:
+        return ("lhs", sig)
     return None
 
 
@@ -693,7 +793,7 @@ def _single_shape(query, connection):
         return None
     select_sig = []
     for alias, expr in query.annotation_select.items():
-        sig = _agg_expr_sig(expr, base_table)
+        sig = _agg_expr_sig(expr, base_table, query.alias_map)
         if sig is None:
             return None
         select_sig.append((alias, sig))
@@ -732,20 +832,14 @@ def _value_params(expr, connection):
 
 
 def _single_params(compiler, query):
-    """Params as_sql() would emit: select-clause Value literals first, then
-    the where tree's process_rhs() params."""
+    """Params as_sql() would emit: select-clause params first (compiling
+    each annotation_select expr reproduces literals, transform-internal
+    params and any restructuring), then the where tree's process_rhs()
+    params."""
     params = []
     for expr in query.annotation_select.values():
-        if isinstance(expr, Value):
-            expr_params = _value_params(expr, compiler.connection)
-        elif isinstance(expr, Aggregate):
-            src = expr.get_source_expressions()[0]
-            expr_params = _value_params(src, compiler.connection) if isinstance(src, Value) else ()
-        else:
-            expr_params = ()
-        if expr_params is _UNEXTRACTABLE:
-            return _UNEXTRACTABLE
-        params.extend(expr_params)
+        _, ps = compiler.compile(expr)
+        params.extend(ps)
     params.extend(_extract_params(compiler, query.where))
     return params
 
@@ -785,8 +879,6 @@ def mint_execute_sql(
             params = _single_params(self, query)
         except EmptyResultSet:
             return None
-        if params is _UNEXTRACTABLE:
-            return _STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
         self.col_count = col_count
     else:
         try:
@@ -804,11 +896,7 @@ def mint_execute_sql(
             extracted = _single_params(self, query)
         except EmptyResultSet:
             extracted = None
-        if (
-            extracted is not None
-            and extracted is not _UNEXTRACTABLE
-            and same_values(list(params), extracted)
-        ):
+        if extracted is not None and same_values(list(params), extracted):
             if len(_SHAPE_CACHE) >= _MAX_SHAPES:
                 _SHAPE_CACHE.clear()
             _SHAPE_CACHE[key] = (sql, self.col_count)
