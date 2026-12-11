@@ -45,6 +45,7 @@ from django.db.models.sql.where import WhereNode
 
 from ._djmint import convert_iter, fetch_convert, fetch_hydrate, hydrate_iter
 from .compiler import (
+    _BAD_DETAIL,
     _LEFT_TO_DJANGO,
     _MAX_SHAPES,
     _QS_CAPTURE,
@@ -53,6 +54,7 @@ from .compiler import (
     _compile_fingerprint,
     _leaf_sig,
     _lhs_sig,
+    _lookup_detail,
     _query_shape,
     _shape_matches_nothing,
     _sr_sig,
@@ -101,6 +103,11 @@ _LAZY_LEFT = set()
 def _forget_lazy_shapes(**_details):
     _LAZY_LEFT.clear()
     _PARAM_COMPILERS.clear()
+    _LEAF_MEMO.clear()
+    _BUILD_MEMO.clear()
+    _PARAMS_MEMO.clear()
+    _PREFIX_MEMO.clear()
+    _VFIELD_MEMO.clear()
 
 
 from django.core.signals import setting_changed  # noqa: E402
@@ -332,7 +339,8 @@ def _resolve_leaf(model, name, value):
         for v in vals:
             if isinstance(v, Model) and not isinstance(v, related):
                 return None
-    spec_tail = (tuple(emitted), active_n)
+    spec_tail = (tuple(emitted), active_n, lhs.output_field)
+    related = field.related_model if field.is_relation else None
     try:
         leaf = lookup_cls(lhs, value)
     except Exception:
@@ -349,40 +357,88 @@ def _resolve_leaf(model, name, value):
         if not isinstance(lookup_cls, type):
             return None
         leaf = lookup_cls(lhs, True)
-        return (lookup_cls, col, tuple(transforms), True, *spec_tail)
+        return ((lookup_cls, col, tuple(transforms), *spec_tail, related), True)
     if not leaf.rhs_is_direct_value() or _lhs_sig(leaf.lhs) is None:
         return None
-    return (lookup_cls, col, tuple(transforms), value, *spec_tail)
+    return ((lookup_cls, col, tuple(transforms), *spec_tail, related), value)
 
 
 def _spec_leaf(spec, col=None):
     """The Lookup instance a leaf spec describes - re-instantiated per use
     (process_rhs() is not idempotent). col overrides the spec col's alias
     with the one join bookkeeping resolved (a reuse or T%d alias)."""
-    lookup_cls, c, transforms, value, _emitted, _active_n = spec
+    (lookup_cls, c, transforms, _emitted, _active_n, _of, _rel), value = spec
     lhs = col if col is not None else c
     for tcls in transforms:
         lhs = tcls(lhs)
     return lookup_cls(lhs, value)
 
 
+_MISS = object()
+_UNRESOLVED = "unresolved"
+
+# (model, name, type(value)) -> (struct, mode, related) | _UNRESOLVED.
+# The resolved spec structure is value-independent once the value's type is
+# fixed; per-value branches (In materialization, the None -> IsNull rewrite,
+# related-model/expression item scans) are re-applied on hit.
+_LEAF_MEMO = {}
+
+
+def _resolve_spec(model, name, value):
+    """Memoized _resolve_leaf(): returns (struct, value) or None."""
+    key = (model, name, type(value))
+    ent = _LEAF_MEMO.get(key, _MISS)
+    if ent is _MISS:
+        spec = _resolve_leaf(model, name, value)
+        if spec is None:
+            _LEAF_MEMO[key] = _UNRESOLVED
+            return None
+        struct, spec_value = spec
+        # spec_value differs from value for In materialization (an iterable
+        # consumed into a list) and the None -> IsNull rewrite (True).
+        mode = 0 if spec_value is value else (2 if spec_value is True else 1)
+        if len(_LEAF_MEMO) >= _MAX_SHAPES:
+            _LEAF_MEMO.clear()
+        _LEAF_MEMO[key] = (struct, mode, struct[6])
+        return spec
+    if ent is _UNRESOLVED:
+        return None
+    struct, mode, related = ent
+    if mode == 2:
+        return (struct, True)
+    if mode == 1:
+        try:
+            value = list(value)
+        except TypeError:
+            return None
+    if isinstance(value, (list, tuple)):
+        for v in value:
+            if hasattr(v, "resolve_expression"):
+                return None
+            if related is not None and isinstance(v, Model) and not isinstance(v, related):
+                return None
+    elif related is not None and isinstance(value, Model) and not isinstance(value, related):
+        return None
+    return (struct, value)
+
+
 def _resolve_specs(model, kwargs):
-    """(specs, kwargs) - [(lookup_cls, col, value), ...] in Q's sorted-kwargs
+    """(specs, kwargs) - [(struct, value), ...] in Q's sorted-kwargs
     order, plus kwargs with any single-use iterables materialized for the
     replay path - or None to fall back to stock."""
     specs = []
     norm = None
     for name, value in sorted(kwargs.items()):
-        spec = _resolve_leaf(model, name, value)
+        spec = _resolve_spec(model, name, value)
         if spec is None:
             return None
         specs.append(spec)
-        if spec[3] is not value and issubclass(spec[0], In):
+        if spec[1] is not value and issubclass(spec[0][0], In):
             # __in replay needs the materialized list, not the exhausted
             # generator. Other transforms (None -> IsNull(col, True)) are
             # leaf-internal; stock redoes them on replay.
             norm = norm or dict(kwargs)
-            norm[name] = spec[3]
+            norm[name] = spec[1]
     return specs, (norm if norm is not None else dict(kwargs))
 
 
@@ -407,11 +463,11 @@ def _resolve_q(model, q):
                 else:
                     items.append(sub)
         elif isinstance(child, tuple) and len(child) == 2:
-            spec = _resolve_leaf(model, child[0], child[1])
-            # spec[3] is not child[1] means the rhs was materialized (an
+            spec = _resolve_spec(model, child[0], child[1])
+            # spec[1] is not child[1] means the rhs was materialized (an
             # iterator consumed for __in) - replaying the original Q would
             # then see an exhausted generator: let stock resolve it.
-            if spec is None or spec[3] is not child[1]:
+            if spec is None or spec[1] is not child[1]:
                 return None
             items.append(spec)
         else:
@@ -419,23 +475,35 @@ def _resolve_q(model, q):
     return (q.connector, q.negated, tuple(items), len(q.children))
 
 
+_VFIELD_MEMO = {}
+
+
 def _resolve_values_fields(model, fields):
     """The fields tuple as values()/values_list() would store it, or None
     when a name needs machinery outside the lazy whitelist - lookups,
     annotations, expressions and M2M all resolve through Query.set_values()
     internals we don't reproduce."""
-    for name in fields:
-        if not isinstance(name, str) or LOOKUP_SEP in name:
-            return None
-        if name == "pk":
-            continue
-        try:
-            field = model._meta.get_field(name)
-        except FieldDoesNotExist:
-            return None
-        if not getattr(field, "concrete", False) or getattr(field, "many_to_many", False):
-            return None
-    return fields
+    ok = _VFIELD_MEMO.get((model, fields), _MISS)
+    if ok is _MISS:
+        ok = True
+        for name in fields:
+            if not isinstance(name, str) or LOOKUP_SEP in name:
+                ok = False
+                break
+            if name == "pk":
+                continue
+            try:
+                field = model._meta.get_field(name)
+            except FieldDoesNotExist:
+                ok = False
+                break
+            if not getattr(field, "concrete", False) or getattr(field, "many_to_many", False):
+                ok = False
+                break
+        if len(_VFIELD_MEMO) >= _MAX_SHAPES:
+            _VFIELD_MEMO.clear()
+        _VFIELD_MEMO[(model, fields)] = ok
+    return fields if ok else None
 
 
 def _iter_specs(items):
@@ -544,7 +612,7 @@ def _leaf_clause(spec, cur_neg, ctx, base, connection):
     for require_outer lookups - isnull/negated - which keep their creation
     join type). emitted_aliases are the leaf's join aliases pre-trim - what
     _lookup_joins records. Mutates ctx bookkeeping in call order."""
-    lookup_cls, col, transforms, value, hops, active_n = spec
+    (lookup_cls, col, _transforms, hops, active_n, _of, _rel), value = spec
     jt = ctx["jt"]
     tm = ctx["tm"]
     used = ctx["used"]
@@ -590,7 +658,12 @@ def _leaf_clause(spec, cur_neg, ctx, base, connection):
     used.add(base)
     used.update(emitted_aliases[:active_n])
     used.add(resolved)
-    leaf = _spec_leaf(spec, col)
+    try:
+        leaf = _spec_leaf(spec, col)
+    except Exception:
+        # A memoized struct hit a value the lookup ctor rejects - the
+        # resolution memo keys on value type, not content.
+        return None
     sig = _leaf_sig(leaf, base, connection)
     if sig is None:
         return None
@@ -820,17 +893,150 @@ def _lazy_build(lqs, connection):
     return shape, tuple(leafs), vkind
 
 
-def _lazy_params(leaf_specs, compiler, connection):
+# (model, db, ops_sig) -> (shape, vkind) | _NO_SHAPE. _lazy_build() output is
+# a pure function of the ops' structure; memoizing it skips the bookkeeping
+# walk on every same-structure chain.
+_BUILD_MEMO = {}
+
+
+def _spec_detail(struct, value, connection):
+    """_leaf_sig()'s detail for a spec: the same (lookup class, lhs output
+    field, rhs) inputs, without constructing the leaf - plus the None-in-rhs
+    flag _leaf_clause()'s negated-In sibling rule keys on (dedupe drops
+    Nones, so the bare detail can't distinguish in=[1] from in=[1,None])."""
+    detail = _lookup_detail(struct[0], struct[5], value, connection)
+    if detail is _BAD_DETAIL:
+        return _BAD_DETAIL
+    if detail and detail[0] == "in" and any(v is None for v in value):
+        return (*detail, True)
+    return detail
+
+
+def _items_sig(items, connection):
+    """Structural signature of a spec tree's items: (struct, detail) per
+    leaf, (connector, negated, children-sig, n_children) per subtree."""
+    sig = []
+    for item in items:
+        if isinstance(item[0], str):
+            cconn, cneg, citems, cn = item
+            sub = _items_sig(citems, connection)
+            if sub is _BAD_DETAIL:
+                return _BAD_DETAIL
+            sig.append((cconn, cneg, sub, cn))
+        else:
+            struct, value = item
+            detail = _spec_detail(struct, value, connection)
+            if detail is _BAD_DETAIL:
+                return _BAD_DETAIL
+            sig.append((struct, detail))
+    return tuple(sig)
+
+
+def _ops_sig(lqs, connection):
+    """The value-bearing signature of a lazy chain's recorded ops: every
+    input _lazy_build() can observe, so equal sigs produce equal builds.
+    _BAD_DETAIL when a leaf's rhs can't be fingerprinted (the real build
+    then decides; such chains aren't memoized)."""
+    parts = [tuple(getattr(lqs.model._meta, "ordering", None) or ())]
+    for op in lqs._lazy_ops:
+        kind = op[0]
+        if kind == "filter" or kind == "exclude":
+            isig = _items_sig(op[3], connection)
+            if isig is _BAD_DETAIL:
+                return _BAD_DETAIL
+            parts.append((kind, isig))
+        else:
+            parts.append(op)
+    return tuple(parts)
+
+
+def _ops_leafs(ops):
+    """Leaf specs in _lazy_build()'s collection order (per-op DFS)."""
+    return tuple(
+        item for op in ops if op[0] == "filter" or op[0] == "exclude" for item in _iter_specs(op[3])
+    )
+
+
+def _lazy_built(lqs, connection, db):
+    """(shape, leaf_specs, vkind) for the recorded ops, or _NO_SHAPE.
+
+    Memoized on (model, db, ops_sig): the ops_sig carries every input that
+    changes the build (leaf structs + value details, op fields, Meta.ordering),
+    so a hit skips the join-bookkeeping walk entirely."""
+    built = lqs._lazy_built
+    if built is not None:
+        return built
+    osig = _ops_sig(lqs, connection)
+    if osig is _BAD_DETAIL:
+        built = lqs._lazy_built = _lazy_build(lqs, connection)
+        return built
+    bkey = (lqs.model, db, osig)
+    built = _BUILD_MEMO.get(bkey, _MISS)
+    if built is _MISS:
+        built = lqs._lazy_built = _lazy_build(lqs, connection)
+        if len(_BUILD_MEMO) >= _MAX_SHAPES:
+            _BUILD_MEMO.clear()
+        _BUILD_MEMO[bkey] = built if built is _NO_SHAPE else (built[0], built[2])
+        return built
+    if built is _NO_SHAPE:
+        return _NO_SHAPE
+    shape, vkind = built
+    built = (shape, _ops_leafs(lqs._lazy_ops), vkind)
+    lqs._lazy_built = built
+    return built
+
+
+_PARAMS_EMPTY = "params:emptyresultset"
+
+# (struct, db, value_key) -> params tuple | _PARAMS_EMPTY. Params derive
+# deterministically from (lookup, field, value, connection) for whitelisted
+# rhs_is_direct_value() leafs; value_key is a content snapshot (pk for model
+# instances, an itemwise tuple for sequences) so mutating a value can never
+# serve stale params.
+_PARAMS_MEMO = {}
+
+
+def _param_vkey(value):
+    """Content-addressable key for a spec value, or an unhashable object the
+    memo lookup will reject (TypeError) and skip caching for."""
+    if isinstance(value, Model):
+        return (type(value), value.pk)
+    if isinstance(value, (list, tuple)):
+        return tuple((type(v), v.pk) if isinstance(v, Model) else v for v in value)
+    return value
+
+
+def _lazy_params(leaf_specs, compiler, connection, db):
     """_extract_params() over freshly re-instantiated leaf objects - a leaf
     must not be re-processed (process_rhs() can mutate rhs, e.g. UUID
-    lookups wrap it in another Replace() every call)."""
-    compiler = copy.copy(compiler)
+    lookups wrap it in another Replace() every call). compiler must already
+    be a throwaway copy; params for (spec, db, value) triples are memoized
+    so repeat evals skip the compile entirely."""
     compiler.connection = connection
     params = []
     for spec in leaf_specs:
-        leaf = _spec_leaf(spec)
-        _, ps = compiler.compile(leaf)
-        params.extend(ps)
+        struct, value = spec
+        try:
+            vkey = (struct, db, _param_vkey(value))
+            ent = _PARAMS_MEMO.get(vkey, _MISS)
+        except TypeError:
+            vkey = None
+            ent = _MISS
+        if ent is _MISS:
+            leaf = _spec_leaf(spec)
+            try:
+                _, ent = compiler.compile(leaf)
+            except EmptyResultSet:
+                ent = _PARAMS_EMPTY
+            else:
+                ent = tuple(ent)
+            if vkey is not None:
+                if len(_PARAMS_MEMO) >= _MAX_SHAPES:
+                    _PARAMS_MEMO.clear()
+                _PARAMS_MEMO[vkey] = ent
+        if ent is _PARAMS_EMPTY:
+            raise EmptyResultSet
+        params.extend(ent)
     return params
 
 
@@ -867,7 +1073,7 @@ def _lazy_fill(lqs, key, lazy_shape, leafs, connection):
         keys, plan, compiler, compiled = planned
         spec = ("values", vkeys[0], keys)
     try:
-        params = _lazy_params(leafs, compiler, connection)
+        params = _lazy_params(leafs, copy.copy(compiler), connection, connection.alias)
     except EmptyResultSet:
         params = _UNEXTRACTABLE
     if params is _UNEXTRACTABLE or not same_values(list(compiled[1]), params):
@@ -904,9 +1110,7 @@ def _lazy_entry(lqs, db):
     shape can provably match nothing. `db` is resolved once by the caller -
     qs.db is a property that calls the router."""
     connection = connections[db]
-    built = lqs._lazy_built
-    if built is None:
-        built = lqs._lazy_built = _lazy_build(lqs, connection)
+    built = _lazy_built(lqs, connection, db)
     if built is _NO_SHAPE:
         return _REALIZE
     shape, leafs, vkind = built
@@ -933,12 +1137,11 @@ def _lazy_rows(lqs):
     sql, spec, plan, compiler = entry
     if sql is None:
         return []
+    compiler = copy.copy(compiler)
     try:
-        params = _lazy_params(leafs, compiler, connection)
+        params = _lazy_params(leafs, compiler, connection, connection.alias)
     except EmptyResultSet:
         return []
-    compiler = copy.copy(compiler)
-    compiler.connection = connection
     if isinstance(spec, tuple) and spec[0] == "values":
         return fetch_convert(
             spec[1],
@@ -964,12 +1167,11 @@ def _lazy_iter(lqs, db, chunk_size):
     sql, spec, plan, compiler = entry
     if sql is None:
         return iter(())
+    compiler = copy.copy(compiler)
     try:
-        params = _lazy_params(leafs, compiler, connection)
+        params = _lazy_params(leafs, compiler, connection, connection.alias)
     except EmptyResultSet:
         return iter(())
-    compiler = copy.copy(compiler)
-    compiler.connection = connection
     compiled = (sql, tuple(params))
 
     def gen():
@@ -1017,9 +1219,13 @@ def _lazy_iter(lqs, db, chunk_size):
 
 
 # Bare per-(model, db) compilers for process_rhs() on lazily-built leaves
-# when no compiled plan exists yet (count/exists hits). .connection is
-# re-bound per call by _lazy_params.
+# when no compiled plan exists yet (count/exists hits). _lazy_params callers
+# pass a copy; the cached instance itself stays unbound.
 _PARAM_COMPILERS = {}
+
+# (db, expr values) -> the literal-prefix params exists() prepends
+# (Value(1) -> (1,)); count()'s empty prefix must not collide with it.
+_PREFIX_MEMO = {}
 
 
 def _param_compiler(model, db):
@@ -1027,6 +1233,19 @@ def _param_compiler(model, db):
     if compiler is None:
         compiler = _PARAM_COMPILERS[model, db] = Query(model).get_compiler(using=db)
     return compiler
+
+
+def _single_params(prefix_exprs, leafs, model, db, connection):
+    """prefix params (exists()'s Value(1)) + leaf params, memoized per
+    (db, exprs) / (struct, db, value) respectively."""
+    pkey = (db, tuple(getattr(e, "value", e) for e in prefix_exprs))
+    prefix = _PREFIX_MEMO.get(pkey, _MISS)
+    if prefix is _MISS:
+        prefix = _PREFIX_MEMO[pkey] = _prefix_params(prefix_exprs, connection)
+    if prefix is _UNEXTRACTABLE:
+        return _UNEXTRACTABLE
+    compiler = copy.copy(_param_compiler(model, db))
+    return prefix + _lazy_params(leafs, compiler, connection, db)
 
 
 def _lazy_single(lqs, kind):
@@ -1038,9 +1257,7 @@ def _lazy_single(lqs, kind):
     Django's captured params. Mismatch → _LAZY_LEFT → materialize forever."""
     db = lqs.db
     connection = connections[db]
-    built = lqs._lazy_built
-    if built is None:
-        built = lqs._lazy_built = _lazy_build(lqs, connection)
+    built = _lazy_built(lqs, connection, db)
     qs = None
     if built is _NO_SHAPE:
         qs = lqs._realize()
@@ -1066,13 +1283,12 @@ def _lazy_single(lqs, kind):
         if entry is not None:
             if entry[0] is None:
                 return empty
-            prefix = _prefix_params(prefix_exprs, connection)
-            if prefix is _UNEXTRACTABLE:
-                return stock(lqs._realize())
             try:
-                params = prefix + _lazy_params(leafs, _param_compiler(lqs.model, db), connection)
+                params = _single_params(prefix_exprs, leafs, lqs.model, db, connection)
             except EmptyResultSet:
                 return empty
+            if params is _UNEXTRACTABLE:
+                return stock(lqs._realize())
             val = _fetch_one(connection, entry[0], tuple(params))
             if kind == "exists":
                 return bool(val)
@@ -1089,14 +1305,8 @@ def _lazy_single(lqs, kind):
             finally:
                 _QS_CAPTURE.current = None
             if cap:
-                prefix = _prefix_params(prefix_exprs, connection)
                 try:
-                    extracted = (
-                        _UNEXTRACTABLE
-                        if prefix is _UNEXTRACTABLE
-                        else prefix
-                        + _lazy_params(leafs, _param_compiler(lqs.model, db), connection)
-                    )
+                    extracted = _single_params(prefix_exprs, leafs, lqs.model, db, connection)
                 except EmptyResultSet:
                     extracted = None
                 if (

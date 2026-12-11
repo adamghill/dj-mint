@@ -274,36 +274,33 @@ def _lhs_sig(lhs):
     return None
 
 
-def _leaf_sig(leaf, base_table, connection):
-    """(class, lhs sig, detail) for a whitelist leaf, or None.
+_BAD_DETAIL = object()
+
+
+def _lookup_detail(lookup_cls, output_field, rhs, connection):
+    """The value-dependent tail of a leaf signature - shared by _leaf_sig()
+    (real leafs) and lazy.py's _spec_detail (leaf specs), so both compute
+    the same detail from (class, lhs output_field, rhs) without needing a
+    constructed leaf. _BAD_DETAIL when the rhs can't be fingerprinted.
 
     detail holds what, besides class+field, changes the SQL: the deduplicated
     count for `in` (`IN (%s,%s)` varies by count), the rhs for `isnull`
     (IS NULL vs IS NOT NULL) and for booleans (some versions write
     `WHERE "flag"` with no param at all).
     """
-    lhs_sig = _lhs_sig(leaf.lhs) if isinstance(leaf, Lookup) else None
-    if (
-        not isinstance(leaf, Lookup)
-        or leaf.bilateral_transforms
-        or not leaf.rhs_is_direct_value()
-        or lhs_sig is None
-    ):
-        return None
-    rhs = leaf.rhs
-    if isinstance(leaf, IsNull):
+    if issubclass(lookup_cls, IsNull):
         detail = ("isnull", rhs)
-    elif isinstance(leaf, In):
+    elif issubclass(lookup_cls, In):
         try:
             deduped = OrderedSet(rhs)
             deduped.discard(None)
         except TypeError:
-            return None  # unhashable values: Django keeps duplicates
+            return _BAD_DETAIL  # unhashable values: Django keeps duplicates
         if any(hasattr(v, "resolve_expression") for v in deduped):
             # A list rhs is "direct" even when its items are expressions
             # (F(), KeyTransform) - those compile into per-item SQL text,
             # not params, so the shape can't fingerprint them.
-            return None
+            return _BAD_DETAIL
         # Value-dependent rhs SQL: KeyTransformIn wraps every param whose
         # adapted form is not 'null'/'true'/'false' in JSON_EXTRACT(), so
         # `in=[True]` and `in=[7]` produce different IN(...) text under the
@@ -313,7 +310,7 @@ def _leaf_sig(leaf, base_table, connection):
     elif isinstance(rhs, (list, tuple)):
         if any(hasattr(v, "resolve_expression") for v in rhs):
             # Expression items compile into per-item SQL text, not params.
-            return None
+            return _BAD_DETAIL
         # Lookups like has_keys emit one clause per rhs item - the arity is
         # part of the SQL text (`has_keys=[a,b]` vs `has_keys=[a]` differ).
         detail = ("seq", len(rhs))
@@ -326,23 +323,38 @@ def _leaf_sig(leaf, base_table, connection):
         detail = ("none",)
     else:
         detail = None
-    if issubclass(type(leaf), IntegerFieldOverflow):
+    if issubclass(lookup_cls, IntegerFieldOverflow):
         # Integer lookups answer out-of-range values without SQL (an
         # EmptyResultSet or a tautology) - inside get_db_prep_lookup(), at
         # COMPILE time. Their shape would otherwise collide with the in-range
         # queries that share it: bail to Django instead.
-        field = leaf.lhs.output_field
-        field = getattr(field, "target_field", None) or field
+        field = getattr(output_field, "target_field", None) or output_field
         smallest, largest = connection.ops.integer_field_range(field.get_internal_type())
-        values = rhs if isinstance(leaf, In) else (rhs,)
+        values = rhs if issubclass(lookup_cls, In) else (rhs,)
         try:
             for v in values:
                 if v is None:
                     continue
                 if (smallest is not None and v < smallest) or (largest is not None and v > largest):
-                    return None
+                    return _BAD_DETAIL
         except TypeError:
-            return None
+            return _BAD_DETAIL
+    return detail
+
+
+def _leaf_sig(leaf, base_table, connection):
+    """(class, lhs sig, detail) for a whitelist leaf, or None."""
+    lhs_sig = _lhs_sig(leaf.lhs) if isinstance(leaf, Lookup) else None
+    if (
+        not isinstance(leaf, Lookup)
+        or leaf.bilateral_transforms
+        or not leaf.rhs_is_direct_value()
+        or lhs_sig is None
+    ):
+        return None
+    detail = _lookup_detail(type(leaf), leaf.lhs.output_field, leaf.rhs, connection)
+    if detail is _BAD_DETAIL:
+        return None
     return (type(leaf), lhs_sig, detail)
 
 
@@ -425,9 +437,7 @@ def _query_shape(query, connection):
     # semantics the key can't see: filtered relations (custom ON clauses)
     # and non-Join/BaseTable entries (subquery machinery).
     for join in query.alias_map.values():
-        if not isinstance(join, (BaseTable, Join)) or getattr(
-            join, "filtered_relation", None
-        ):
+        if not isinstance(join, (BaseTable, Join)) or getattr(join, "filtered_relation", None):
             return None
     where = _where_sig(query.where, base_table, connection)
     if where is None:
@@ -484,8 +494,7 @@ def _shape_matches_nothing(shape):
     if low_high[1] is not None and low_high[0] == low_high[1]:
         return True
     return any(
-        isinstance(sig[2], tuple) and sig[2][:2] == ("in", 0)
-        for sig in _sig_leaves(shape[7])
+        isinstance(sig[2], tuple) and sig[2][:2] == ("in", 0) for sig in _sig_leaves(shape[7])
     )
 
 
@@ -554,11 +563,7 @@ def shaped_compile(query, db):
     # materialize select_related joins into alias_map) still fingerprints
     # to the same compiled SQL - reuse it and learn this shape too.
     cached = getattr(query, "_dj_mint_compile", None)
-    if (
-        cached is not None
-        and cached[0] == db
-        and cached[1] == _compile_fingerprint(query)
-    ):
+    if cached is not None and cached[0] == db and cached[1] == _compile_fingerprint(query):
         if cached[3] is not None:
             _SHAPE_CACHE[key] = (cached[2], cached[3][0])
         return cached[2], cached[3]
@@ -679,9 +684,7 @@ def _single_shape(query, connection):
     # Same allowance as _query_shape: every alias must be a plain keyed
     # Join/BaseTable; an empty alias_map means no joins were ever resolved.
     for join in query.alias_map.values():
-        if not isinstance(join, (BaseTable, Join)) or getattr(
-            join, "filtered_relation", None
-        ):
+        if not isinstance(join, (BaseTable, Join)) or getattr(join, "filtered_relation", None):
             return None
     where = _where_sig(query.where, base_table, connection)
     if where is None:

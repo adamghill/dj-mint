@@ -434,6 +434,22 @@ def test_exists_hits_shape_cache(monkeypatch):
     assert len(calls) == n1  # hit
 
 
+def test_count_then_exists_interleaved(monkeypatch):
+    """count() and exists() share the prefix-params memo keyed on the expr
+    values - a count hit must not hand exists() an empty prefix."""
+    with stock():
+        c = Book.objects.filter(pages__gt=1).count()
+        e = Book.objects.filter(pages__gt=1).exists()
+    calls = counting_as_sql(monkeypatch)
+    assert Book.objects.filter(pages__gt=1).count() == c
+    assert Book.objects.filter(pages__gt=1).exists() == e
+    n = len(calls)  # one capture-compile each for the count and exists keys
+    for _ in range(3):
+        assert Book.objects.filter(pages__gt=1).exists() == e
+        assert Book.objects.filter(pages__gt=1).count() == c
+    assert len(calls) == n
+
+
 def test_exists_variants(monkeypatch):
     """Sliced, joined and empty-exists stay correct."""
     with stock():
@@ -548,7 +564,7 @@ def test_lazy_joined_leaf_chains():
     assert qs._lazy_ops[0][0] == "filter"
     # The leaf spec resolves to a col on the joined table.
     spec = qs._lazy_ops[0][3][0]
-    assert spec[1].alias == "testapp_author"
+    assert spec[0][1].alias == "testapp_author"
     with stock():
         expected = [b.pk for b in Book.objects.filter(author__name="alice")]
     assert [b.pk for b in qs] == expected
