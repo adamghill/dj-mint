@@ -4,13 +4,15 @@ fresh Query. Param re-derivation is verified against Django's own params on
 first compile (same_values), else the shape is marked LEFT_TO_DJANGO.
 """
 
+import threading
+
 import pytest
-from django.db import connection
+from django.db import connection, connections
 from django.db.models import Count, Q
 from django.db.models.sql.compiler import SQLCompiler
 from django.test.utils import CaptureQueriesContext
 
-from dj_mint.compiler import _LEFT_TO_DJANGO, _SHAPE_CACHE
+from dj_mint.compiler import _LEFT_TO_DJANGO, _SHAPE_CACHE, cached_compile, shaped_compile
 from helpers import stock
 from testapp.models import Author, Book
 
@@ -270,3 +272,42 @@ def test_results_match_stock_broadly():
             expected = [b.pk for b in make()]
         for _ in range(2):  # miss then hit
             assert [b.pk for b in make()] == expected
+
+
+def test_meta_ordering_change_recompiles(monkeypatch):
+    """Model._meta.ordering applies at compile time (it's never stored on the
+    query), so mutating it must not be served a stale cached statement.
+    (Django suite: admin_filters.test_relatedfieldlistfilter_*_default_ordering)"""
+    list(Book.objects.all())  # warm the unordered shape
+    monkeypatch.setattr(Book._meta, "ordering", ("title",))
+    titles = [b.title for b in Book.objects.all()]
+    assert titles == sorted(titles)
+
+
+def test_shape_hit_uses_callers_connection():
+    """The cached compiler bound the connection that compiled the shape; a hit
+    in a different thread must rebind that thread's wrapper. (Django suite:
+    test_utils...test_disallowed_thread_database_connection)"""
+    seen = {}
+
+    def check(compile_fn, query):
+        seen[compile_fn] = (compile_fn(query, "default")[0].connection, connections["default"])
+
+    list(Book.objects.filter(pages__gt=1))  # warm both caches in this thread
+    qs = Book.objects.filter(pages__gt=1)
+    shaped_hit = shaped_compile(qs.query, "default")
+    assert shaped_hit[0].connection is connections["default"]
+    cached = cached_compile(qs.query, "default")
+    assert cached[0].connection is connections["default"]
+
+    t = threading.Thread(
+        target=check, args=(shaped_compile, Book.objects.filter(pages__gt=1).query)
+    )
+    t.start()
+    t.join()
+    t = threading.Thread(target=check, args=(cached_compile, qs.query))
+    t.start()
+    t.join()
+    for bound, expected in seen.values():
+        assert bound is expected
+        assert bound is not connections["default"]

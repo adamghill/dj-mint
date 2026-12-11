@@ -1,6 +1,8 @@
 """Compile, then execute: so dj_mint can inspect the compiled select (and fall
 back to stock) before the query runs, without compiling it twice."""
 
+import copy
+
 from django.core.exceptions import EmptyResultSet
 from django.core.signals import setting_changed
 from django.db import DatabaseError, connections
@@ -127,6 +129,9 @@ def _compile_fingerprint(query):
         query.distinct_fields,
         query.default_ordering,
         query.standard_ordering,
+        # Meta.ordering is applied at compile time (not stored on the
+        # query): mutating Model._meta.ordering changes the SQL.
+        tuple(getattr(query.get_meta(), "ordering", None) or ()),
         # for update / returning
         query.select_for_update,
         query.select_for_update_nowait,
@@ -174,7 +179,11 @@ def cached_compile(query, db):
     """
     cached = getattr(query, "_dj_mint_compile", None)
     if cached is not None and cached[0] == db and cached[1] == _compile_fingerprint(query):
-        return cached[2], cached[3]
+        # The cached compiler may have bound another thread's connection
+        # wrapper; rebind to the live one for this call.
+        compiler = copy.copy(cached[2])
+        compiler.connection = connections[db]
+        return compiler, cached[3]
     compiler = query.get_compiler(using=db)
     compiled = compile_query(compiler)
     if compiled is not None and not query.extra:
@@ -368,6 +377,10 @@ def _query_shape(query, connection):
         frozenset(query.external_aliases),
         where,
         tuple(query.order_by),
+        # Meta.ordering is applied at compile time (not stored on the query),
+        # so it has to be part of the key: mutating Model._meta.ordering
+        # changes the SQL without touching order_by/default_ordering.
+        tuple(getattr(query.get_meta(), "ordering", None) or ()),
         query.default_ordering,
         query.standard_ordering,
         query.low_mark,
@@ -442,6 +455,11 @@ def shaped_compile(query, db):
         compiler, sql = entry
         if sql is None:
             return compiler, None
+        # The cached compiler bound the connection of whichever context
+        # compiled the shape; give the caller's copy the live thread-local
+        # wrapper that a fresh get_compiler(using=db) would bind.
+        compiler = copy.copy(compiler)
+        compiler.connection = connection
         # setup_query() joins the base table as as_sql()'s first side
         # effect; a hit must leave the query's alias bookkeeping in the
         # same state (alias_map/alias_refcount are read by later filters,
