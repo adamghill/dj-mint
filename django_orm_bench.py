@@ -571,9 +571,15 @@ def paired_ratio(base, other):
     return statistics.median(b / o for b, o in zip(base["samples_ms"], other["samples_ms"], strict=True))
 
 
+def _ms(v):
+    """Median render: 3 decimals below 1ms so adjacent ratios reconcile -
+    paired_ratio compares per-round samples, not the rounded medians."""
+    return f"{v:.3f}" if v < 1 else f"{v:.2f}"
+
+
 def _row(label, r, base):
     ratio = f"{paired_ratio(base, r):.2f}x" if base else "-"
-    return f"  {label:<24}{r['median_ms']:>10.2f}{r['min_ms']:>9.2f}{r['us_per_row']:>9.2f}  {ratio:>10}"
+    return f"  {label:<24}{_ms(r['median_ms']):>10}{r['min_ms']:>9.2f}{r['us_per_row']:>9.2f}  {ratio:>10}"
 
 
 def print_table(workload, res, verbose, verified):
@@ -607,17 +613,19 @@ def print_table(workload, res, verbose, verified):
     for label, dj, mint, djox in rows:
         if dj not in res:
             continue
-        line = f"  {label:<20}{res[dj]['median_ms']:>12.2f}"
+        line = f"  {label:<20}{_ms(res[dj]['median_ms']):>12}"
         if mint in res:
-            line += f"{res[mint]['median_ms']:>12.2f}{paired_ratio(res[dj], res[mint]):>9.2f}x"
+            line += f"{_ms(res[mint]['median_ms']):>12}{paired_ratio(res[dj], res[mint]):>9.2f}x"
         else:
             line += f"{'-':>12}{'-':>10}"
         if has_djox:
             if djox in res:
-                line += f"{res[djox]['median_ms']:>12.2f}{paired_ratio(res[dj], res[djox]):>9.2f}x"
+                line += f"{_ms(res[djox]['median_ms']):>12}{paired_ratio(res[dj], res[djox]):>9.2f}x"
             else:
                 line += f"{'-':>12}{'-':>10}"
         print(line)
+    print("  (speedup = median of per-round ratios, so it won't exactly equal")
+    print("   django ms / dj-mint ms; pairing cancels timing drift)")
 
 
 def print_attribution(res, verbose):
