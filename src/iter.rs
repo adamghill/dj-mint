@@ -3,11 +3,11 @@
 //! (iterator(), server-side cursors) keep stock's fetch timing, cursor
 //! lifetime and per-chunk laziness without the Python generator stepping.
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
 
-use crate::emit::{Ctx, RowKind};
+use crate::convert::{ParsedPlan, PlanArg};
+use crate::emit::{check_kind_width, Ctx, RowKind};
 use crate::fetch::Fetch;
 use crate::ffi::{intern_all, row_tuple};
 use crate::spec::{ModelNode, ParsedModelSpec, RawSerNode, SerNode};
@@ -27,8 +27,7 @@ pub(crate) struct RowIter {
     chunk_size: usize,
     sentinel: Py<PyAny>,
     col_count: Option<usize>,
-    ops: Vec<i64>,
-    helpers: Py<PyList>,
+    plan: Py<ParsedPlan>,
     emit: Emit,
     buf: std::collections::VecDeque<Py<PyAny>>,
     done: bool,
@@ -44,18 +43,29 @@ enum Emit {
 }
 
 impl RowIter {
-    fn new(fetch: Fetch, ops: Vec<i64>, helpers: Bound<PyList>, emit: Emit) -> Self {
-        RowIter {
+    /// `ops` is a ParsedPlan or a list of op ints; either way it is parsed at most once for the
+    /// iterator's whole life (not once per fetchmany chunk).
+    fn new<'py>(
+        py: Python<'py>,
+        fetch: Fetch<'py>,
+        ops: &Bound<'py, PyAny>,
+        helpers: &Bound<'py, PyList>,
+        emit: Emit,
+    ) -> PyResult<Self> {
+        let plan = match PlanArg::from_py(ops, helpers)? {
+            PlanArg::Parsed(p) => p.unbind(),
+            PlanArg::Owned(p) => Py::new(py, p)?,
+        };
+        Ok(RowIter {
             cursor: fetch.cursor.unbind(),
             chunk_size: fetch.chunk_size,
             sentinel: fetch.sentinel.unbind(),
             col_count: fetch.col_count,
-            ops,
-            helpers: helpers.unbind(),
+            plan,
             emit,
             buf: std::collections::VecDeque::new(),
             done: false,
-        }
+        })
     }
 
     fn close_cursor(&self, py: Python<'_>) -> PyResult<()> {
@@ -75,14 +85,16 @@ impl RowIter {
                 self.done = true;
                 return Ok(false);
             }
-            let ctx = Ctx::new(py, &self.ops, self.helpers.bind(py))?;
+            let plan = &self.plan.get().plan;
+            let ncols = plan.ops.len();
+            let ctx = Ctx::new(py, plan);
             for row in rows.try_iter()? {
                 let row = row?;
                 let row = match self.col_count {
                     Some(n) => row.get_item(pyo3::types::PySlice::new(py, 0, n as isize, 1))?,
                     None => row,
                 };
-                let row = row_tuple(row, self.ops.len())?;
+                let row = row_tuple(row, ncols)?;
                 self.buf.push_back(
                     match &self.emit {
                         Emit::Hydrate(h) => ctx.build_obj(&h.bind(py).borrow().node, &row)?,
@@ -118,6 +130,9 @@ impl RowIter {
             // replaces the original, exactly like Python's try/finally.
             Err(e) => {
                 self.done = true;
+                // A finished generator yields nothing further: drop rows already emitted
+                // from the failing chunk instead of serving them after the error.
+                self.buf.clear();
                 Err(match self.close_cursor(py) {
                     Ok(()) => e,
                     Err(ce) => ce,
@@ -157,62 +172,52 @@ pub(crate) fn hydrate_iter<'py>(
     py: Python<'py>,
     fetch: Fetch<'py>,
     root_spec: Bound<'py, PyAny>,
-    ops: Vec<i64>,
+    ops: Bound<'py, PyAny>,
     helpers: Bound<'py, PyList>,
 ) -> PyResult<RowIter> {
+    let ncols = PlanArg::from_py(&ops, &helpers)?.plan().ops.len();
     let spec = match root_spec.cast::<ParsedModelSpec>() {
         Ok(h) => h.clone().unbind(),
         Err(_) => Py::new(
             py,
             ParsedModelSpec {
-                node: ModelNode::parse(root_spec.extract()?, ops.len())?,
+                node: ModelNode::parse(root_spec.extract()?, ncols)?,
             },
         )?,
     };
-    Ok(RowIter::new(fetch, ops, helpers, Emit::Hydrate(spec)))
+    RowIter::new(py, fetch, &ops, &helpers, Emit::Hydrate(spec))
 }
 
 /// convert_iter(fetch, kind, keys, ops, helpers) -> lazy chunked values() iterator.
 #[pyfunction]
 pub(crate) fn convert_iter<'py>(
+    py: Python<'py>,
     fetch: Fetch<'py>,
     kind: u8,
     keys: Vec<Bound<'py, PyString>>,
-    ops: Vec<i64>,
+    ops: Bound<'py, PyAny>,
     helpers: Bound<'py, PyList>,
 ) -> PyResult<RowIter> {
     let kind = RowKind::try_from(kind)?;
-    let needed = match kind {
-        RowKind::Dict => keys.len(),
-        RowKind::Tuple => ops.len(),
-        RowKind::Scalar => 1,
-    };
-    if ops.len() < needed {
-        return Err(PyValueError::new_err(format!(
-            "ops has {} entries, need at least {needed}",
-            ops.len()
-        )));
-    }
+    let ncols = PlanArg::from_py(&ops, &helpers)?.plan().ops.len();
+    check_kind_width(&kind, keys.len(), ncols)?;
     let keys = match kind {
         RowKind::Dict => intern_all(&keys),
         _ => Vec::new(),
     };
-    Ok(RowIter::new(
-        fetch,
-        ops,
-        helpers,
-        Emit::Convert { kind, keys },
-    ))
+    RowIter::new(py, fetch, &ops, &helpers, Emit::Convert { kind, keys })
 }
 
 /// serialize_iter(fetch, spec, ops, helpers) -> lazy chunked serialize iterator.
 #[pyfunction]
 pub(crate) fn serialize_iter<'py>(
+    py: Python<'py>,
     fetch: Fetch<'py>,
     root_spec: RawSerNode<'py>,
-    ops: Vec<i64>,
+    ops: Bound<'py, PyAny>,
     helpers: Bound<'py, PyList>,
 ) -> PyResult<RowIter> {
-    let node = SerNode::parse(root_spec, ops.len())?;
-    Ok(RowIter::new(fetch, ops, helpers, Emit::Serialize(node)))
+    let ncols = PlanArg::from_py(&ops, &helpers)?.plan().ops.len();
+    let node = SerNode::parse(root_spec, ncols)?;
+    RowIter::new(py, fetch, &ops, &helpers, Emit::Serialize(node))
 }

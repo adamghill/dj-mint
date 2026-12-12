@@ -28,19 +28,23 @@ class ModelInfo(NamedTuple):
 
     class_reason: str | None  # why the class itself rules out the fast path
     concrete_attnames: frozenset[str]
+    # The concrete_fields tuple this was derived from. Options caches it and drops it
+    # on _expire_cache() (add_to_class(), apps.clear_cache(), ...), so an identity check
+    # is enough to notice that the model's fields changed under us.
+    fields: tuple
 
 
 def model_info(model):
     """The model's ModelInfo, cached on its _meta (so it's freed with the class,
-    e.g. for dynamically created models)."""
+    e.g. for dynamically created models) and re-derived when its fields change."""
     meta = model._meta
-    try:
-        return meta._dj_mint_info
-    except AttributeError:
+    fields = meta.concrete_fields
+    info = getattr(meta, "_dj_mint_info", None)
+    if info is None or info.fields is not fields:
         info = meta._dj_mint_info = ModelInfo(
-            _class_reason(model), frozenset(f.attname for f in meta.concrete_fields)
+            _class_reason(model), frozenset(f.attname for f in fields), fields
         )
-        return info
+    return info
 
 
 def concrete_attnames(model):

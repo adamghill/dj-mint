@@ -17,11 +17,13 @@ plain one-argument callable.)
 """
 
 from functools import cache
-from typing import Any, NamedTuple
+from typing import Any
 
 from django.core.signals import setting_changed
 from django.db.models import JSONField
 from django.db.models.expressions import Col
+
+from ._djmint import parse_plan
 
 PASS = 0
 BOOL = 2
@@ -35,9 +37,30 @@ def json_op(helper_index):
     return -(helper_index + 1)
 
 
-class ConversionPlan(NamedTuple):
-    ops: list[int]
-    helpers: list[Any]
+class ConversionPlan:
+    """The per-column ops + helpers, plus a lazily parsed native handle.
+
+    `native` is the same plan parsed once by the Rust module (`ParsedPlan`); the native entry
+    points accept it in place of `ops`, so a cached plan is never re-parsed per fetch (nor per
+    fetchmany chunk of a RowIter).
+    """
+
+    __slots__ = ("_native", "helpers", "ops")
+
+    def __init__(self, ops: list[int], helpers: list[Any]):
+        self.ops = ops
+        self.helpers = helpers
+        self._native = None
+
+    @property
+    def native(self):
+        native = self._native
+        if native is None:
+            native = self._native = parse_plan(self.ops, self.helpers)
+        return native
+
+    def __repr__(self):
+        return f"ConversionPlan(ops={self.ops!r}, helpers=<{len(self.helpers)}>)"
 
 
 def _is_stock_json_converter(conv):
@@ -122,6 +145,13 @@ _MAX_PLANS = 512
 _plans_generation = 0
 
 
+def plans_generation():
+    """The current generation (bumped by any setting change). Always read it through this
+    function: `from .conversion import _plans_generation` would copy the int at import time and
+    never see an invalidation."""
+    return _plans_generation
+
+
 def _invalidate_plans(**kwargs):
     global _plans_generation
     _plans_generation += 1
@@ -154,9 +184,10 @@ def _cached_column_plan(compiler, fields, key, others):
     except KeyError:
         skip = set(others)
         plan = _build_plan(compiler, fields, [p for p in range(len(fields)) if p not in skip])
-        # Keep the columns (and so their fields) alive while the entry exists,
-        # so the id()s in the key can't be reused by other fields.
-        plans[key] = (plan, fields)
+        # Keep the columns' fields alive while the entry exists, so the id()s in the key can't
+        # be reused by other fields. Only the Col targets/output fields are the key's ids: not
+        # the select expressions themselves, which for annotations can hold request literals.
+        plans[key] = (plan, [(e.target, e.output_field) for e in fields if type(e) is Col])
         return plan
 
 

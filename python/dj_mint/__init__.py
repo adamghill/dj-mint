@@ -1,18 +1,15 @@
 """
-dj_mint - prototype fast path for Django's row -> model-instance step.
+dj_mint - a Rust fast path for Django ORM reads.
 
-What it is: a QuerySet iterable (HydrateOnlyModelIterable) that lets Django do everything it normally does
-(build the query, compile the SQL, run it on Django's own connection, apply Django's converters)
-and only replaces the final step, ModelIterable's per-row `Model.from_db(...)`, with a Rust function
-that allocates the instance and fills __dict__ and _state directly.
+Django still builds the Query, compiles the SQL and runs it on its own connection; dj_mint
+replaces the per-row work (converters + Model.from_db, values()/values_list() emission) with a
+Rust function, and skips repeated Query construction/compilation for queries of the same
+*shape* (see compiler.py and lazy.py). Transactions, pooling, routers, the test runner and
+every backend keep working because they are untouched.
 
-What it is NOT: a new connection layer, a new query compiler, or an async engine. Transactions,
-pooling, routers, the test runner, middleware and every backend keep working because they are
-untouched. The price is that the Rust step only sees what Django's driver already produced
-(post-converter Python values), so it cannot speed up driver decoding or converters.
-
-Safety: it only takes the fast path when it can prove the result is identical to from_db(); anything
-else falls back to stock ModelIterable. See `ineligible_reason()`.
+Safety: the fast path is only taken when it can produce output identical to stock Django;
+anything else falls back to the stock code per call (`ineligible_reason()` says why for the
+model-instance path; iterables record it in `.last_reason`).
 
 Usage:
 
@@ -26,14 +23,16 @@ Usage:
     qs = Book.objects.all();  qs._iterable_class = dj_mint.MintModelIterable
     class Book(models.Model):
         objects = dj_mint.MintQuerySet.as_manager()
+
+`HydrateOnlyModelIterable` / `HydrateOnlyPyModelIterable` / `hydrate_py` are benchmark
+scaffolding (they isolate how much of the win comes from Rust, converters, etc.) and live in
+`dj_mint.iterables` / `dj_mint.hydration`, not here.
 """
 
 from .eligibility import ineligible_reason
 from .exceptions import IneligibleError
-from .hydration import hydrate_py, hydrate_rows, hydrate_rust
+from .hydration import hydrate_rows, hydrate_rust
 from .iterables import (
-    HydrateOnlyModelIterable,
-    HydrateOnlyPyModelIterable,
     MintFlatValuesListIterable,
     MintModelIterable,
     MintValuesIterable,
@@ -44,15 +43,12 @@ from .queryset import MintQuerySet
 from .serialization import serialize, to_json
 
 __all__ = [
-    "HydrateOnlyModelIterable",
-    "HydrateOnlyPyModelIterable",
     "IneligibleError",
     "MintFlatValuesListIterable",
     "MintModelIterable",
     "MintQuerySet",
     "MintValuesIterable",
     "MintValuesListIterable",
-    "hydrate_py",
     "hydrate_rows",
     "hydrate_rust",
     "ineligible_reason",

@@ -10,12 +10,11 @@ use std::ptr;
 // Small safe wrappers around the raw CPython calls.
 // ---------------------------------------------------------------------------
 
-/// `d[k] = v` without pyo3's generic conversion machinery (this is the per-cell hot path).
-#[inline]
 /// PyDict::new presized to `n` entries: dicts filled all at once (values()
 /// rows, serialize dicts, JSON objects) skip the growth-resize pass.
 /// (_PyDict_NewPresized is private but stable since 3.5; there's no public
 /// presize API.)
+#[cfg(not(feature = "abi3"))]
 pub(crate) fn dict_new(py: Python<'_>, n: usize) -> PyResult<Bound<'_, PyDict>> {
     unsafe {
         Bound::from_owned_ptr_or_err(py, ffi::_PyDict_NewPresized(n as ffi::Py_ssize_t))?
@@ -24,6 +23,14 @@ pub(crate) fn dict_new(py: Python<'_>, n: usize) -> PyResult<Bound<'_, PyDict>> 
     }
 }
 
+/// The stable ABI has no presize API: a plain dict (it grows as it's filled).
+#[cfg(feature = "abi3")]
+pub(crate) fn dict_new(py: Python<'_>, _n: usize) -> PyResult<Bound<'_, PyDict>> {
+    Ok(PyDict::new(py))
+}
+
+/// `d[k] = v` without pyo3's generic conversion machinery (this is the per-cell hot path).
+#[inline]
 pub(crate) fn dict_set<T>(
     d: &Bound<'_, PyDict>,
     k: &Bound<'_, PyString>,
@@ -75,7 +82,12 @@ pub(crate) fn cell<'a, 'py>(row: &'a Bound<'py, PyTuple>, i: usize) -> Borrowed<
     );
     // SAFETY: bounds checked above, and tuples are immutable, so the item stays alive for as
     // long as `row` does.
-    unsafe { row.get_borrowed_item_unchecked(i) }
+    #[cfg(not(feature = "abi3"))]
+    unsafe {
+        row.get_borrowed_item_unchecked(i)
+    }
+    #[cfg(feature = "abi3")]
+    row.get_borrowed_item(i).expect("index checked above")
 }
 
 /// A row as a tuple with at least `min_width` items. List rows are copied: helpers run

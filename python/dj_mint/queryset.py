@@ -2,8 +2,8 @@
 
 from django.db.models import QuerySet
 
-from .compiler import compile_query
 from .exceptions import IneligibleError
+from .execute import compile_query
 from .iterables import (
     MintFlatValuesListIterable,
     MintModelIterable,

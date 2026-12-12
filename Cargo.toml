@@ -7,6 +7,11 @@ edition = "2021"
 name = "_djmint"
 crate-type = ["cdylib"]
 
+[features]
+# Build against CPython's stable ABI (one wheel for every Python >= 3.11). Slightly slower: it
+# avoids the private/unchecked CPython calls the default build uses on the hot path.
+abi3 = ["pyo3/abi3-py311"]
+
 [dependencies]
 pyo3 = { version = "0.26", features = ["extension-module"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }

@@ -19,33 +19,38 @@ use crate::ffi::dict_new;
 /// A Python-side conversion: a callable taking the value, or Django's
 /// `(converters, expression, connection)`, applied in order like apply_converters(). The tuple
 /// form saves a Python frame per cell.
-pub(crate) enum Helper<'py> {
-    Callable(Bound<'py, PyAny>),
+///
+/// Holds owned (`Py`) references rather than `Bound`s so a parsed plan can outlive one GIL
+/// attachment and be cached on the Python side (see `ParsedPlan`).
+pub(crate) enum Helper {
+    Callable(Py<PyAny>),
     Converters {
-        convs: Vec<Bound<'py, PyAny>>,
-        expression: Bound<'py, PyAny>,
-        connection: Bound<'py, PyAny>,
+        convs: Vec<Py<PyAny>>,
+        expression: Py<PyAny>,
+        connection: Py<PyAny>,
     },
 }
 
-impl<'py> Helper<'py> {
-    pub(crate) fn parse(helper: Bound<'py, PyAny>) -> PyResult<Self> {
+impl Helper {
+    pub(crate) fn parse(helper: Bound<'_, PyAny>) -> PyResult<Self> {
         match helper.cast::<PyTuple>() {
             Ok(t) => {
-                let (convs, expression, connection) = t.extract()?;
+                let (convs, expression, connection): (Vec<Py<PyAny>>, Py<PyAny>, Py<PyAny>) =
+                    t.extract()?;
                 Ok(Helper::Converters {
                     convs,
                     expression,
                     connection,
                 })
             }
-            Err(_) => Ok(Helper::Callable(helper)),
+            Err(_) => Ok(Helper::Callable(helper.unbind())),
         }
     }
 
-    pub(crate) fn call(&self, v: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    pub(crate) fn call<'py>(&self, v: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let py = v.py();
         match self {
-            Helper::Callable(f) => f.call1((v,)),
+            Helper::Callable(f) => f.bind(py).call1((v,)),
             Helper::Converters {
                 convs,
                 expression,
@@ -53,7 +58,9 @@ impl<'py> Helper<'py> {
             } => {
                 let mut value = v.clone();
                 for c in convs {
-                    value = c.call1((&value, expression, connection))?;
+                    value = c
+                        .bind(py)
+                        .call1((&value, expression.bind(py), connection.bind(py)))?;
                 }
                 Ok(value)
             }
@@ -61,15 +68,15 @@ impl<'py> Helper<'py> {
     }
 }
 
-pub(crate) enum Op<'py> {
+pub(crate) enum Op {
     Pass,
     Bool,
-    Call(Helper<'py>),
-    Json { fallback: Helper<'py> },
+    Call(Helper),
+    Json { fallback: Helper },
 }
 
-impl<'py> Op<'py> {
-    pub(crate) fn parse(op: i64, helpers: &Bound<'py, PyList>) -> PyResult<Self> {
+impl Op {
+    pub(crate) fn parse(op: i64, helpers: &Bound<'_, PyList>) -> PyResult<Self> {
         let helper = |idx: i64| {
             let item = usize::try_from(idx)
                 .ok()
@@ -95,7 +102,7 @@ impl<'py> Op<'py> {
         })
     }
 
-    pub(crate) fn apply(&self, v: Borrowed<'_, 'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    pub(crate) fn apply<'py>(&self, v: Borrowed<'_, 'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         match self {
             Op::Pass => Ok(v.to_owned()),
             Op::Bool => Ok(int_to_bool(v)),
@@ -106,6 +113,70 @@ impl<'py> Op<'py> {
                 Some(out) => Ok(out),
                 None => fallback.call(&v),
             },
+        }
+    }
+}
+
+/// A parsed per-column conversion plan: what `ops` + `helpers` mean, validated once.
+pub(crate) struct Plan {
+    pub(crate) ops: Vec<Op>,
+    pub(crate) all_pass: bool,
+}
+
+impl Plan {
+    pub(crate) fn parse(ops: &[i64], helpers: &Bound<'_, PyList>) -> PyResult<Self> {
+        Ok(Plan {
+            ops: ops
+                .iter()
+                .map(|&op| Op::parse(op, helpers))
+                .collect::<PyResult<_>>()?,
+            all_pass: ops.iter().all(|&op| op == 0), // 0 = pass through
+        })
+    }
+}
+
+/// A `Plan` parsed once and kept on the Python side (`ConversionPlan.native`), so repeated
+/// fetches borrow it instead of re-parsing `ops`/`helpers` on every call (and, for RowIter,
+/// on every fetchmany chunk).
+#[pyclass(frozen)]
+pub(crate) struct ParsedPlan {
+    pub(crate) plan: Plan,
+}
+
+#[pymethods]
+impl ParsedPlan {
+    fn __len__(&self) -> usize {
+        self.plan.ops.len()
+    }
+}
+
+/// Parse + validate `ops`/`helpers` into a reusable ParsedPlan.
+#[pyfunction]
+pub(crate) fn parse_plan(ops: Vec<i64>, helpers: &Bound<'_, PyList>) -> PyResult<ParsedPlan> {
+    Ok(ParsedPlan {
+        plan: Plan::parse(&ops, helpers)?,
+    })
+}
+
+/// The `ops` argument of the native entry points: a ParsedPlan (borrowed, `helpers` ignored)
+/// or a list of op ints (parsed per call against `helpers`).
+pub(crate) enum PlanArg<'py> {
+    Parsed(Bound<'py, ParsedPlan>),
+    Owned(ParsedPlan),
+}
+
+impl<'py> PlanArg<'py> {
+    pub(crate) fn from_py(ops: &Bound<'py, PyAny>, helpers: &Bound<'py, PyList>) -> PyResult<Self> {
+        match ops.cast::<ParsedPlan>() {
+            Ok(p) => Ok(PlanArg::Parsed(p.clone())),
+            Err(_) => Ok(PlanArg::Owned(parse_plan(ops.extract()?, helpers)?)),
+        }
+    }
+
+    pub(crate) fn plan(&self) -> &Plan {
+        match self {
+            PlanArg::Parsed(p) => &p.get().plan,
+            PlanArg::Owned(p) => &p.plan,
         }
     }
 }
@@ -124,8 +195,18 @@ fn int_to_bool<'py>(v: Borrowed<'_, 'py, PyAny>) -> Bound<'py, PyAny> {
     } else if let Ok(f) = v.cast::<PyFloat>() {
         let x = f.value();
         (x == 0.0 || x == 1.0).then_some(x == 1.0)
-    } else {
+    } else if v.is_none() || v.is_instance_of::<PyString>() || v.is_instance_of::<PyBytes>() {
         None
+    } else {
+        // Other numerics (Decimal, ...): `value in (0, 1)` is `value == 0 or value == 1`.
+        // A comparison that raises just means "not equal" here.
+        if v.eq(0).unwrap_or(false) {
+            Some(false)
+        } else if v.eq(1).unwrap_or(false) {
+            Some(true)
+        } else {
+            None
+        }
     };
     match as_bool {
         Some(b) => PyBool::new(v.py(), b).to_owned().into_any(),
