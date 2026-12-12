@@ -1,9 +1,13 @@
 # AGENTS.md
 
-dj-mint is a Rust fast path for Django ORM reads. **The one rule: output must be identical to
-stock Django** (same rows, same SQL, same `_state`/`fields_cache`, same errors). Anything the
-fast path can't prove identical falls back to stock; a cache that guesses wrong is a
-correctness bug, not a performance bug.
+dj-mint is a Rust fast path for Django ORM reads. **The one rule: code using dj-mint must not be
+able to tell.** Same rows and values, same SQL (and query count and order), same errors, same
+signals and router calls, and the same instance state anything reads: `_state.adding`/`db`/
+`fetch_mode`/`peers`, cached relations, deferred fields, prefetch caches. Internal bookkeeping may
+differ only where nothing can observe it, and each such case is listed under "Accepted
+differences" below. When unsure whether something is observable, assume it is. Anything the fast
+path can't prove equivalent falls back to stock; a cache that guesses wrong is a correctness bug,
+not a performance bug.
 
 ## Commands
 
@@ -198,6 +202,25 @@ fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
 - **Related managers mirror stock's known-related step per Django version.** 6.1 skips a row whose FK
   column is deferred; 5.2/6.0 load it (a query per row). `iterables._SKIP_DEFERRED_KNOWN` reads which from
   stock's source. The fuzzer starts 20% of chains from a related manager (`fuzz_helpers.RELATED_ROOTS`).
+
+- **Fetch modes (Django 6.1) are per-queryset state, not SQL.** The mode is stamped on every
+  instance's state and is part of the lazy cache key. FETCH_PEERS reads are served natively: one shared
+  list of weakrefs per read, set on every row before it is yielded (`iterables.finish_rows` /
+  `finished_rows`, also on the lazy path). FETCH_PEERS with `select_related()` goes stock: stock keeps
+  one peer list per relation. Check the mode by identity against `DEFAULT_FETCH_MODE` before calling
+  anything, so the default queryset pays no call. `tests/unit/test_fetch_modes.py`; the fuzzer has a
+  `fetch_mode` step and a `touch` terminal that runs the later lazy load.
+
+## Accepted differences
+
+Internal state that differs from stock but that no code can observe. Add to this list only with the
+reason nothing can see it; anything that can be seen is a bug.
+
+- **`_state.fields_cache` may be absent where stock has an empty dict.** Stock's `Model.__init__` sets
+  each non-null FK column through `ForeignKeyDeferredAttribute.__set__`, whose `field.is_cached()` creates
+  the dict as a side effect. dj-mint writes `__dict__` directly; the dict is created on first access
+  (`ModelStateFieldsCacheDescriptor`), and pickling/copying produce the same result. Only `vars(obj._state)`
+  sees it. Test helpers compare an absent `fields_cache` as `{}`.
 
 ## Debugging a wrong result
 

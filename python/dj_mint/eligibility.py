@@ -90,13 +90,21 @@ def fetch_mode(qs):
 
 
 def ineligible_reason(
-    qs, allow_select_related=False, allow_annotations=False, allow_known_related=False
+    qs,
+    allow_select_related=False,
+    allow_annotations=False,
+    allow_known_related=False,
+    allow_peers=False,
 ):
-    """Return why this queryset must use stock ModelIterable, or None if the fast path is safe."""
+    """Return why this queryset must use stock ModelIterable, or None if the fast path is safe.
+
+    allow_peers: the caller tracks FETCH_PEERS peers itself (iterables.track_peers) - only for
+    the root model, so select_related() under FETCH_PEERS (one peer list per relation) still
+    goes stock."""
     model, query = qs.model, qs.query
     if reason := model_reason(model):
         return reason
-    if getattr(fetch_mode(qs), "track_peers", False):
+    if getattr(fetch_mode(qs), "track_peers", False) and (not allow_peers or query.select_related):
         return "fetch mode tracks peers"
     if query.select_related and not allow_select_related:
         return "select_related"

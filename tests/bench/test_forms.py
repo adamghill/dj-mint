@@ -217,6 +217,30 @@ REGRESSIONS = {
     ),  # 1.15 sqlite / 1.13 pg
 }
 
+try:  # Django 6.1 fetch modes: FETCH_PEERS tracks peers per row on the fast path too
+    from django.db.models.fetch_modes import FETCH_PEERS, FETCH_RAISE
+
+    FORMS.update(
+        {
+            "fetch_mode peers": (
+                lambda: list(B.fetch_mode(FETCH_PEERS).filter(pages__lt=10).order_by("pk")),
+                0.50,
+            ),
+            "fetch_mode raise": (
+                lambda: list(B.fetch_mode(FETCH_RAISE).filter(pages__lt=10).order_by("pk")),
+                0.50,
+            ),
+            "fetch_mode peers select_related": (
+                lambda: list(
+                    B.fetch_mode(FETCH_PEERS).select_related("author").filter(pages__lt=3)
+                ),
+                1.03,
+            ),
+        }
+    )
+except ImportError:
+    pass
+
 ALL_FORMS = {**FORMS, **REGRESSIONS}
 
 
@@ -247,6 +271,7 @@ def test_fallbacks_are_the_only_forms_above_stock(counts):
         "in queryset",
         "annotate Subquery",
         "filter Exists",
+        "fetch_mode peers select_related",
         "select_for_update",
         "aggregate",
         *REGRESSIONS,

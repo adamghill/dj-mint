@@ -8,8 +8,10 @@ instance has; shared logic lives in module-level helpers, not methods.
 import inspect
 import operator
 from enum import IntEnum
+from weakref import ref as weak_ref
 
 import django
+from django.db.models import query as django_query
 from django.db.models.base import ModelState
 from django.db.models.query import (
     FlatValuesListIterable,
@@ -165,10 +167,37 @@ def set_known_related(obj, known):
             setattr(obj, field.name, rel_obj)
 
 
-def _with_known_related(objs, known):
-    """Yield objs, setting each one's known related objects just before it is yielded (as stock does)."""
+# Django 6.1's QuerySet default fetch mode (FETCH_ONE); None before fetch modes existed.
+DEFAULT_FETCH_MODE = getattr(django_query, "DEFAULT_FETCH_MODE", None)
+
+
+def peer_list(qs):
+    """A fresh peers list when qs's fetch mode tracks peers (FETCH_PEERS), else None.
+    Callers check `qs._fetch_mode is not DEFAULT_FETCH_MODE` first (no call for the usual qs)."""
+    return [] if getattr(fetch_mode(qs), "track_peers", False) else None
+
+
+def finish_rows(objs, peers, known):
+    """Stock ModelIterable's per-row steps after from_db(), in its order, on a finished list:
+    peer tracking (one shared list of weakrefs, set on every row's state), then known related
+    objects."""
+    if peers is not None:
+        for obj in objs:
+            peers.append(weak_ref(obj))
+            obj._state.peers = peers
+    if known is not None:
+        for obj in objs:
+            set_known_related(obj, known)
+
+
+def finished_rows(objs, peers, known):
+    """Yield objs, running stock's per-row steps on each just before it is yielded."""
     for obj in objs:
-        set_known_related(obj, known)
+        if peers is not None:
+            peers.append(weak_ref(obj))
+            obj._state.peers = peers
+        if known is not None:
+            set_known_related(obj, known)
         yield obj
 
 
@@ -179,7 +208,11 @@ def model_plan(iterable):
         return "stock mode"
     qs = iterable.queryset
     if reason := ineligible_reason(
-        qs, allow_select_related=True, allow_annotations=True, allow_known_related=True
+        qs,
+        allow_select_related=True,
+        allow_annotations=True,
+        allow_known_related=True,
+        allow_peers=True,
     ):
         return reason
     db, query = qs.db, qs.query
@@ -228,9 +261,11 @@ def _model_list(iterable):
         plan.helpers,
         execute_native(compiler, compiled, iterable.chunked_fetch, iterable.chunk_size),
     )
-    if (known := known_related(iterable.queryset)) is not None:
-        for obj in objs:
-            set_known_related(obj, known)
+    qs = iterable.queryset
+    peers = peer_list(qs) if getattr(qs, "_fetch_mode", None) is not DEFAULT_FETCH_MODE else None
+    known = known_related(qs) if qs._known_related_objects else None
+    if peers is not None or known is not None:
+        finish_rows(objs, peers, known)
     return objs
 
 
@@ -252,7 +287,12 @@ class MintModelIterable(HydrateOnlyModelIterable):
         if planned is None:
             return
         spec, plan, compiler, compiled = planned
-        known = known_related(self.queryset)
+        qs = self.queryset
+        known = known_related(qs) if qs._known_related_objects else None
+        peers = (
+            peer_list(qs) if getattr(qs, "_fetch_mode", None) is not DEFAULT_FETCH_MODE else None
+        )
+        plain = known is None and peers is None
         if self.chunked_fetch and compiler.connection.features.can_use_chunked_reads:
             # Server-side chunked reads: RowIter keeps stock's laziness - the
             # cursor is created+executed on the first next() (inside this
@@ -264,7 +304,7 @@ class MintModelIterable(HydrateOnlyModelIterable):
                 plan.helpers,
             )
             try:
-                yield from it if known is None else _with_known_related(it, known)
+                yield from it if plain else finished_rows(it, peers, known)
             finally:
                 # cursor_iter's finally: close on abandonment too (a suspended
                 # generator is closed by the GC - RowIter.drop() can't touch
@@ -277,7 +317,7 @@ class MintModelIterable(HydrateOnlyModelIterable):
                 plan.helpers,
                 execute_native(compiler, compiled, self.chunked_fetch, self.chunk_size),
             )
-            yield from objs if known is None else _with_known_related(objs, known)
+            yield from objs if plain else finished_rows(objs, peers, known)
 
 
 class ValuesKind(IntEnum):
