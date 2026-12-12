@@ -1,12 +1,16 @@
 name: test
 
+# Draft PRs don't run CI: steps are verified locally while in draft, and the full matrix runs
+# once a PR is marked ready for review (and on every later push), then again on main.
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 jobs:
   test:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -36,6 +40,7 @@ jobs:
         run: pytest tests/unit
 
   test-postgres:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -76,6 +81,7 @@ jobs:
         run: pytest tests/unit
 
   bench:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -102,6 +108,7 @@ jobs:
             scaling.json
 
   lint:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
