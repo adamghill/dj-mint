@@ -12,7 +12,7 @@ rather than against hand-written expectations.
 
 import pytest
 
-from testapp.settings import configure, is_postgres
+from testapp.settings import configure, drop_leftover_tables, is_postgres
 
 configure(["dj_mint", "testapp"])
 
@@ -55,6 +55,7 @@ def _populate():
 
         signals.get_hstore_oids.cache_clear()
         connection.close()
+    drop_leftover_tables(connection)
     with connection.schema_editor() as ed:
         for m in MODELS:
             ed.create_model(m)

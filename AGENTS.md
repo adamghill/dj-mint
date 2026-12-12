@@ -12,7 +12,9 @@ maturin develop --release        # build the extension -> python/dj_mint/_djmint
                                  # RE-RUN after ANY src/*.rs change: tests import the compiled .so
                                  # and nothing rebuilds it for you (a stale .so fails confusingly)
 pytest tests/unit                # ~25s, in-memory SQLite; DJ_MINT_TEST_DB=postgres:NAME for Postgres
-                                 # (leftover testapp_* tables from a crashed run make every test error: drop them)
+                                 # (setup drops testapp_* tables a killed run left behind. On a Mac with
+                                 # Postgres.app, a detached `( .. ) &` job is refused with a "trust"
+                                 # authentication error: run Postgres tests in the foreground)
 pytest tests/bench --benchmark-disable   # bench suite as a smoke test; separate invocation (see below)
 just bench-calls                 # exact gates: Python call counts per query / per row (no timing noise)
 just bench-scaling [--quick]     # fit t = a + b*n: fixed us/query vs us/row, stock vs mint
