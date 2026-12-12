@@ -57,7 +57,7 @@ from django.utils import timezone
 from ._djmint import convert_iter, fetch_convert, fetch_hydrate, hydrate_iter
 from .cache import LEFT_TO_DJANGO, MAX_SHAPES, SHAPE_CACHE, ShapeCache
 from .eligibility import fetch_mode
-from .execute import compile_fingerprint, detach_compiler, execute_native
+from .execute import CompileCache, compile_fingerprint, detach_compiler, execute_native
 from .iterables import (
     MintFlatValuesListIterable,
     MintModelIterable,
@@ -1437,11 +1437,9 @@ def _fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
     post_shape = query_shape(qs.query, connection)
     if post_shape is not None and post_shape != real_shape:
         SHAPE_CACHE.put_if_absent((qs.model, key[1], post_shape), (detached, compiled[0]))
-    qs.query._dj_mint_compile = (
-        key[1],
-        compile_fingerprint(qs.query),
-        detached,  # not `compiler`: that would make a Query <-> compiler reference cycle
-        compiled,
+    # `detached`, not `compiler`: the latter would make a Query <-> compiler reference cycle.
+    qs.query._dj_mint_compile = CompileCache(
+        (key[1], compile_fingerprint(qs.query), detached, compiled)
     )
     return entry
 
@@ -1633,8 +1631,10 @@ def _single(lqs, kind, db, pins):
         # DISTINCT changes count()'s and exists()'s SQL; their cache keys don't carry it.
         qs = _realize_pinned(lqs, db, pins)
         return qs.count() if kind == "count" else qs.exists()
+    sliced_count = False
     if kind == "count":
         if shape[-2] or shape[-1] is not None:
+            sliced_count = True
             # A sliced count wraps the sliced query in a subquery, ordering included: its SQL
             # depends on the whole shape (the limits are literals in the text, not params).
             key = (lqs.model, db, "count_sliced", shape)
@@ -1673,13 +1673,15 @@ def _single(lqs, kind, db, pins):
         qs = _realize_pinned(lqs, db, pins)
         real_shape = query_shape(qs.query, connection)
         if real_shape is not None and real_shape[:verified] == shape[:verified]:
-            cap = {}
+            # Only a sliced count may capture a count() that wraps a subquery: a grouped one
+            # looks the same, and its SQL depends on ordering, which the plain count key omits.
+            cap: dict = {"wrapped": True} if sliced_count else {}
             QS_CAPTURE.current = cap
             try:
                 result = stock(qs)
             finally:
                 QS_CAPTURE.current = None
-            if cap:
+            if "sql" in cap:
                 try:
                     extracted = _single_params(prefix_exprs, leafs, lqs.model, db, connection)
                 except EmptyResultSet:
