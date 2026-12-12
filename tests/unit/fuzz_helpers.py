@@ -548,7 +548,10 @@ def apply_chain(chain):
     if tz:
         timezone.activate(zoneinfo.ZoneInfo(tz))
     global _ROW_ORDER_UNSPECIFIED
-    _ROW_ORDER_UNSPECIFIED = connection.vendor == "postgresql" and not _total_order(qs)
+    unspecified = connection.vendor == "postgresql" and not _total_order(qs)
+    # "window": which rows an unordered OFFSET/LIMIT picks is itself unspecified, so the queries
+    # that depend on *which* rows came back (deferred loads, prefetch) can't be compared either.
+    _ROW_ORDER_UNSPECIFIED = ("window" if qs.query.is_sliced else True) if unspecified else False
     try:
         return _canonical(term, qs, typed(_terminal(target, qs, term)))
     finally:
@@ -655,9 +658,15 @@ def run(chain):
         if type(e).__name__ in ("DoesNotExist", "MultipleObjectsReturned"):
             return ("EXC", type(e).__name__, str(e)), []  # get(): the message is part of the API
         return ("EXC", type(e).__name__), []
-    return out, [
+    sqls = [
         _normalise_sql(_CURSOR_NAME.sub("_django_curs_N", q["sql"])) for q in ctx.captured_queries
     ]
+    if _ROW_ORDER_UNSPECIFIED == "window" and sqls:
+        sqls = [
+            sqls[0],
+            f"+{len(sqls) - 1} row-dependent queries",
+        ]  # main query exact, rest by count
+    return out, sqls
 
 
 def differential(chains):
