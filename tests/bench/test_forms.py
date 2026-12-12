@@ -45,7 +45,7 @@ FORMS = {
     ),  # 0.24 sqlite / 0.31 pg
     "slice": (lambda: list(B.filter(pages__gt=1)[:3]), 0.45),  # 0.29 sqlite / 0.39 pg
     "slice offset": (lambda: list(B.order_by("pk")[2:5]), 0.39),  # 0.22 sqlite / 0.32 pg
-    "distinct": (lambda: list(B.filter(pages__lt=3).distinct()), 0.99),  # 0.88 sqlite / 0.92 pg
+    "distinct": (lambda: list(B.filter(pages__lt=3).distinct()), 0.45),  # 0.29 sqlite / 0.39 pg
     "only": (lambda: list(B.filter(pages__lt=3).only("title")), 0.95),  # 0.86 sqlite / 0.89 pg
     "defer": (lambda: list(B.filter(pages__lt=3).defer("doc")), 0.82),  # 0.69 sqlite / 0.76 pg
     "select_related": (

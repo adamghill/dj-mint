@@ -317,7 +317,8 @@ def mint_count(self):
     db = self.db
     connection = connections[db]
     shape = query_shape(query, connection)
-    if shape is None:
+    # shape[-3] is DISTINCT: it changes count()'s and exists()'s SQL and their keys omit it.
+    if shape is None or shape[-3]:
         return STOCK_COUNT(self)
     # get_aggregation() clears ordering and limits on the outer query, so
     # only positions 0..7 (select/deferred/aliases/where) shape the SQL;
@@ -349,7 +350,8 @@ def mint_exists(self):
     db = self.db
     connection = connections[db]
     shape = query_shape(query, connection)
-    if shape is None:
+    # shape[-3] is DISTINCT: it changes count()'s and exists()'s SQL and their keys omit it.
+    if shape is None or shape[-3]:
         return STOCK_EXISTS(self)
     # exists() clears ordering but keeps low_mark and clamps high_mark to 1
     # (min), so the source limits stay in the key; annotations/group_by

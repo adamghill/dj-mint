@@ -107,12 +107,27 @@ def test_empty_in_is_cached_as_empty(monkeypatch):
 
 
 def test_ineligible_shapes_fall_back(monkeypatch):
-    """extra() and DISTINCT compile normally and never cache."""
+    """extra() compiles normally and never caches."""
     calls = counting_as_sql(monkeypatch)
     list(Book.objects.extra(select={"x": "1"}))
-    list(Book.objects.filter(pages__gt=0).distinct())
+    list(Book.objects.extra(select={"x": "1"}))
     assert len(calls) == 2
     assert not SHAPE_CACHE  # nothing was even marked
+
+
+def test_distinct_caches_and_keeps_its_own_shape(monkeypatch):
+    """DISTINCT is in the shape key: it shares nothing with the same query without it."""
+    with stock():
+        expected = list(
+            Book.objects.filter(pages__gt=0).distinct().order_by("pk").values_list("pk")
+        )
+    calls = counting_as_sql(monkeypatch)
+    for pages in (0, 1):
+        got = list(Book.objects.filter(pages__gt=pages).distinct().order_by("pk").values_list("pk"))
+        assert got == (expected if pages == 0 else got)
+    assert len(calls) == 1
+    list(Book.objects.filter(pages__gt=0).order_by("pk").values_list("pk"))
+    assert len(calls) == 2  # not served by the DISTINCT entry
 
 
 def test_annotate_joined_aggregate_caches(monkeypatch):
@@ -1083,3 +1098,25 @@ def test_iterator_rhs_in_q_and_ann_ref():
     with stock():
         expected = list(Book.objects.alias(pid=F("pk")).filter(pid__in=iter([1, 2])))
     assert list(Book.objects.alias(pid=F("pk")).filter(pid__in=iter([1, 2]))) == expected
+
+
+def _shape(qs):
+    from dj_mint.shape import query_shape
+
+    return query_shape(qs.query, connection)
+
+
+def test_empty_in_proves_nothing_only_when_it_must_hold():
+    """An empty `IN` makes the query empty only under un-negated ANDs; under OR or NOT the rest of
+    the tree still matches rows, so a cached "no rows" there would be wrong."""
+    from dj_mint.shape import shape_matches_nothing
+
+    with stock():
+        assert shape_matches_nothing(_shape(Book.objects.filter(pk__in=[])))
+        assert shape_matches_nothing(_shape(Book.objects.filter(pages__gt=1, pk__in=[])))
+        assert not shape_matches_nothing(_shape(Book.objects.filter(Q(pk__in=[]) | Q(pages__gt=1))))
+        assert not shape_matches_nothing(_shape(Book.objects.exclude(pk__in=[])))
+        assert not shape_matches_nothing(_shape(Book.objects.filter(~Q(pk__in=[], pages__gt=1))))
+        assert not shape_matches_nothing(
+            _shape(Book.objects.filter(Q(pages__gt=1) & (Q(pk__in=[]) | Q(pages__lt=0))))
+        )
