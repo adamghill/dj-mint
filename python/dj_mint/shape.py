@@ -248,7 +248,7 @@ def join_spec(query):
 def query_shape(query, connection):
     """The structural fingerprint of a cacheable query, or None to compile
     normally. Everything not covered by the key is required to be absent:
-    extra, combinators, DISTINCT, FOR UPDATE, subquery/prefetch internals.
+    extra, combinators, DISTINCT ON (distinct fields), FOR UPDATE, subquery/prefetch internals.
     Joins - from select_related or lookups spanning relations - are covered
     by the key itself: leaf sigs carry their resolved lhs alias, and
     _lookup_joins/used_aliases/alias_map/sig of select_related pin down the
@@ -264,7 +264,6 @@ def query_shape(query, connection):
         or query.extra_tables
         or query.extra_order_by
         or query.combinator
-        or query.distinct
         or query.distinct_fields
         or query.select_for_update
         or query.select_for_update_nowait
@@ -352,6 +351,8 @@ def query_shape(query, connection):
         join_spec(query),
         tuple(ann_sig),
         group_sig,
+        # Plain DISTINCT (no fields) only changes the SELECT keyword and what ORDER BY adds.
+        bool(query.distinct),
         # low/high stay last: shape_matches_nothing() reads shape[-2:].
         query.low_mark,
         query.high_mark,
@@ -442,8 +443,14 @@ def shape_matches_nothing(shape):
 
 
 def _sig_leaves(sig):
-    """Leaf sigs within a where sig tree."""
-    for child in sig[2]:
+    """Leaf sigs that must all hold for a row to match: those reached through un-negated ANDs.
+
+    An empty `in` under an OR or a NOT does not make the query empty (`NOT (x IN ())` matches
+    everything), so those subtrees are not searched."""
+    connector, negated, children = sig
+    if connector != "AND" or negated:
+        return
+    for child in children:
         if child[0] in ("AND", "OR"):  # nested WhereNode sig: (connector, negated, sigs)
             yield from _sig_leaves(child)
         else:

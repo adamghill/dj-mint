@@ -94,6 +94,7 @@ _STOCK_SELECT_RELATED = QuerySet.select_related
 _STOCK_VALUES = QuerySet.values
 _STOCK_VALUES_LIST = QuerySet.values_list
 _STOCK_REVERSE = QuerySet.reverse
+_STOCK_DISTINCT = QuerySet.distinct
 _STOCK_GETITEM = QuerySet.__getitem__
 _STOCK_ANNOTATE = QuerySet.annotate
 _STOCK_ALIAS = QuerySet.alias
@@ -864,6 +865,7 @@ def _lazy_build(lqs, connection):
     default_ordering = True
     standard_ordering = True
     low, high = 0, None
+    distinct = False
     # Join bookkeeping mirrors the real Query's pre-compile state:
     # - _lookup_joins is ASSIGNED (not accumulated) inside solve_lookup_type,
     #   once per kwarg - the last leaf-bearing kwarg's tables win.
@@ -922,6 +924,8 @@ def _lazy_build(lqs, connection):
                 default_ordering = False
         elif kind == "reverse":
             standard_ordering = not standard_ordering
+        elif kind == "distinct":
+            distinct = True
         elif kind == "slice":
             low, high = _apply_limits(low, high, op[1], op[2])
         elif kind == "values" or kind == "values_list":
@@ -996,6 +1000,7 @@ def _lazy_build(lqs, connection):
         alias_map,  # alias_map names
         (),  # ann_sig: annotate-bearing chains go through _lazy_build_ann
         None,  # group_sig: group_by stays unset without annotations
+        distinct,
         low,
         high,
     )
@@ -1617,6 +1622,10 @@ def _single(lqs, kind, db, pins):
         # subquery - stock machinery handles the rewrite.
         qs = _realize_pinned(lqs, db, pins)
         return qs.count() if kind == "count" else qs.exists()
+    if shape[-3]:
+        # DISTINCT changes count()'s and exists()'s SQL; their cache keys don't carry it.
+        qs = _realize_pinned(lqs, db, pins)
+        return qs.count() if kind == "count" else qs.exists()
     if kind == "count":
         if shape[-2] or shape[-1] is not None:
             # Sliced counts wrap in an aggregate subquery - stock machinery.
@@ -1822,6 +1831,8 @@ class LazyQuerySet(QuerySet):
                     qs = _STOCK_GETITEM(qs, slice(op[1], op[2]))
                 elif kind == "reverse":
                     qs = _STOCK_REVERSE(qs)
+                elif kind == "distinct":
+                    qs = _STOCK_DISTINCT(qs)
                 elif kind == "values":
                     qs = _STOCK_VALUES(qs, *op[1])
                 elif kind == "values_list":
@@ -2450,6 +2461,24 @@ def mint_reverse(self):
     return _STOCK_REVERSE(self)
 
 
+def mint_distinct(self, *field_names):
+    if field_names:
+        return _STOCK_DISTINCT(self, *field_names)
+    if isinstance(self, LazyQuerySet):
+        if (
+            self._realized is not None
+            or not getattr(self, "_cloning_enabled", True)
+            or _ops_sliced(self._lazy_ops)
+        ):
+            return _STOCK_DISTINCT(self._realize() if self._realized is not None else self)
+        return LazyQuerySet(self._lazy_base, self._lazy_ops + (("distinct",),))
+    if self.query.is_sliced:
+        return _STOCK_DISTINCT(self)
+    if _base_is_clean(self):
+        return LazyQuerySet(self, (("distinct",),))
+    return _STOCK_DISTINCT(self)
+
+
 def mint_getitem(self, k):
     if isinstance(self, LazyQuerySet):
         return LazyQuerySet.__getitem__(self, k)
@@ -2560,6 +2589,7 @@ def install_lazy():
     QuerySet.exclude = _name_like(mint_exclude, _STOCK_EXCLUDE, "exclude")
     QuerySet.order_by = _name_like(mint_order_by, _STOCK_ORDER_BY, "order_by")
     QuerySet.reverse = _name_like(mint_reverse, _STOCK_REVERSE, "reverse")
+    QuerySet.distinct = _name_like(mint_distinct, _STOCK_DISTINCT, "distinct")
     QuerySet.__getitem__ = _name_like(mint_getitem, _STOCK_GETITEM, "__getitem__")
     QuerySet.select_related = _name_like(
         mint_select_related, _STOCK_SELECT_RELATED, "select_related"
@@ -2576,6 +2606,7 @@ def uninstall_lazy():
     QuerySet.exclude = _STOCK_EXCLUDE
     QuerySet.order_by = _STOCK_ORDER_BY
     QuerySet.reverse = _STOCK_REVERSE
+    QuerySet.distinct = _STOCK_DISTINCT
     QuerySet.__getitem__ = _STOCK_GETITEM
     QuerySet.select_related = _STOCK_SELECT_RELATED
     QuerySet.values = _STOCK_VALUES
