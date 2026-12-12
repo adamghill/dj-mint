@@ -96,6 +96,7 @@ dev = [
     { name = "pytest-django" },
     { name = "ruff" },
     { name = "ty" },
+    { name = "tzdata" },
 ]
 
 [package.metadata]
@@ -112,6 +113,7 @@ dev = [
     { name = "pytest-django", specifier = ">=4.9" },
     { name = "ruff" },
     { name = "ty" },
+    { name = "tzdata" },
 ]
 
 [[package]]
