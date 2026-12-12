@@ -35,7 +35,14 @@ from django.core.exceptions import EmptyResultSet, FieldDoesNotExist
 from django.db import connections
 from django.db.models import Field, FilteredRelation, Model, Prefetch, Q
 from django.db.models.constants import LOOKUP_SEP
-from django.db.models.expressions import Col, Expression, Value
+from django.db.models.expressions import (
+    Col,
+    Expression,
+    OuterRef,
+    ResolvedOuterRef,
+    Subquery,
+    Value,
+)
 from django.db.models.fields.json import JSONField
 from django.db.models.fields.reverse_related import ForeignObjectRel
 from django.db.models.lookups import In, IsNull
@@ -2347,6 +2354,19 @@ def _norm_q(q):
 
 
 def _lazy_or_stock(qs, kind, stock, args, kwargs):
+    # A subquery value (OuterRef, a queryset for __in, Exists/Subquery) never records: skip the
+    # resolution attempt. isinstance only - probing a LazyQuerySet would realize it. Inline loops:
+    # this runs on every filter().
+    subquery = False
+    for v in kwargs.values():
+        if isinstance(v, _SUBQUERY_TYPES):
+            subquery = True
+            break
+    else:
+        for a in args:
+            if isinstance(a, _SUBQUERY_TYPES):
+                subquery = True
+                break
     # A queryset in the deferred-filter pipeline (related_descriptors) or
     # with cloning disabled keeps stock semantics; flags travel to the
     # realized object for the call.
@@ -2360,13 +2380,13 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
             q = Q(*args, **kwargs)
             qs.query.add_q(~q if kind == "exclude" else q)
             return qs
-        if qs._realized is not None:
+        if qs._realized is not None or subquery:
             return stock(qs._realize(), *args, **kwargs)
         sliced = _ops_sliced(qs._lazy_ops)
         clean = True
         ann = _ann_exprs(qs._lazy_ops)
     else:
-        if not getattr(qs, "_cloning_enabled", True):
+        if not getattr(qs, "_cloning_enabled", True) or subquery:
             return stock(qs, *args, **kwargs)
         sliced = qs.query.is_sliced
         clean = _base_is_clean(qs)
@@ -2520,12 +2540,37 @@ def _check_annotations(model, prior, items, select):
 _SCRATCH_QUERIES: dict = {}  # model -> a Query to run Query.check_alias() on (one per model class)
 
 
+_SUBQUERY_TYPES = (QuerySet, Query, Subquery, OuterRef, ResolvedOuterRef)  # Exists is a Subquery
+_LEAF_EXPRS = frozenset((Value, Col))  # no source expressions: skip the call
+
+
+def _has_subquery(exprs):
+    """Some expr in exprs is, or contains, a subquery (Subquery/Exists, a queryset used as an
+    expression, an OuterRef). query_shape() never accepts one, so a chain annotated with it always
+    ends up rebuilt the stock way: recording it lazily is wasted work. Walks source expressions
+    and Q trees iteratively (it runs on every annotate); a container it doesn't know is reported
+    as False, which only costs the lazy detour."""
+    stack = list(exprs)
+    while stack:
+        expr = stack.pop()
+        if isinstance(expr, _SUBQUERY_TYPES):
+            return True
+        if isinstance(expr, Q):
+            for child in expr.children:
+                stack.append(child[1] if isinstance(child, tuple) else child)
+        elif isinstance(expr, Expression) and type(expr) not in _LEAF_EXPRS:
+            stack.extend(expr.get_source_expressions())
+    return False
+
+
 def _lazy_annotate(qs, args, kwargs, select):
     stock = _STOCK_ANNOTATE if select else _STOCK_ALIAS
     if getattr(qs, "_defer_next_filter", False):
         target = qs._realize() if isinstance(qs, LazyQuerySet) else qs
         target._defer_next_filter = True
         return stock(target, *args, **kwargs)
+    if _has_subquery((*args, *kwargs.values())):
+        return stock(qs._realize() if isinstance(qs, LazyQuerySet) else qs, *args, **kwargs)
     if isinstance(qs, LazyQuerySet):
         if (
             not getattr(qs, "_cloning_enabled", True)

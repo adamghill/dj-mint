@@ -131,16 +131,28 @@ FORMS = {
     # --- known fallbacks: correct, served by stock, and not allowed to get costlier ---
     "values(alias=F)": (
         lambda: list(B.filter(pages__lt=3).values(t=F("title"))),
-        1.12,
-    ),  # 1.05 sqlite / 1.05 pg
+        1.10,
+    ),  # 1.07 sqlite / 1.06 pg (records then realizes the filter: step 7)
     "count of a slice": (
         lambda: B.filter(pages__gt=1)[:3].count(),
         0.40,
     ),  # 0.23 sqlite / 0.31 pg
+    # Subqueries go straight to stock (lazy._has_subquery / _subquery_args). `in queryset` still
+    # records the inner A.filter() and then realizes it: cheaper recording (step 7) moves that.
     "in queryset": (
         lambda: list(B.filter(pages__lt=3, author__in=A.filter(name="a1"))),
-        1.07,
-    ),  # 0.99 sqlite / 1.01 pg
+        1.03,
+    ),  # 0.99 sqlite / 1.00 pg
+    "annotate Subquery": (
+        lambda: list(
+            A.annotate(m=Subquery(B.filter(author=OuterRef("pk")).values("pages")[:1]))[:3]
+        ),
+        1.03,
+    ),  # 1.00 sqlite / 1.01 pg
+    "filter Exists": (
+        lambda: list(A.filter(Exists(B.filter(author=OuterRef("pk"), pages=1)))),
+        1.03,
+    ),  # 1.00 sqlite / 1.00 pg
     "select_for_update": (_for_update, 1.03),  # 0.93 sqlite / 0.97 pg
 }
 
@@ -203,17 +215,6 @@ REGRESSIONS = {
         lambda: A.annotate(n=Count("books")).exists(),
         1.19,
     ),  # 1.15 sqlite / 1.13 pg
-    # subqueries: step 6
-    "annotate Subquery": (
-        lambda: list(
-            A.annotate(m=Subquery(B.filter(author=OuterRef("pk")).values("pages")[:1]))[:3]
-        ),
-        1.16,
-    ),  # 1.12 sqlite / 1.12 pg
-    "filter Exists": (
-        lambda: list(A.filter(Exists(B.filter(author=OuterRef("pk"), pages=1)))),
-        1.06,
-    ),  # 1.01 sqlite / 1.02 pg
 }
 
 ALL_FORMS = {**FORMS, **REGRESSIONS}
@@ -244,6 +245,8 @@ def test_fallbacks_are_the_only_forms_above_stock(counts):
     fallbacks = {
         "values(alias=F)",
         "in queryset",
+        "annotate Subquery",
+        "filter Exists",
         "select_for_update",
         "aggregate",
         *REGRESSIONS,
