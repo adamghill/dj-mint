@@ -29,7 +29,7 @@ from .single import (
 )
 
 
-def install():
+def install(lazy=True):
     """Route Django's stock row iterables through dj_mint, globally.
 
     Patches ModelIterable/ValuesIterable/ValuesListIterable/
@@ -40,7 +40,8 @@ def install():
     can't prove safe fall back to the stock logic per iteration.
 
     Called automatically when dj_mint is in INSTALLED_APPS (see apps.py);
-    idempotent. uninstall() restores the stock methods.
+    idempotent. uninstall() restores the stock methods. `lazy=False` leaves out the lazy
+    queryset layer (the part that re-implements Django's query building).
     """
     ModelIterable.__iter__ = MintModelIterable.__iter__  # ty: ignore[invalid-assignment]
     ValuesIterable.__iter__ = MintValuesIterable.__iter__
@@ -63,7 +64,10 @@ def install():
     # Whitelisted queryset builders (filter/exclude/order_by/reverse/[a:b])
     # record ops on a LazyQuerySet instead of building a Query; evals map
     # the ops onto the shape cache without materializing anything.
-    install_lazy()
+    if lazy:
+        install_lazy()
+    else:
+        uninstall_lazy()
 
 
 def uninstall():

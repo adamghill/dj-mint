@@ -44,6 +44,11 @@ just test-django-suite queries lookup    # Django's own suite under dj_mint (clo
   6.1-only must be guarded by `django.VERSION` (and `getattr(qs, "_cloning_enabled", True)`).
 - Python 3.11-3.14 x Django 5.2 / 6.0 / 6.1 (`nox -s tests`). Build needs `cargo`.
 
+Runtime switches: `DJ_MINT = {"ENABLED": False}` in Django settings makes the app a no-op;
+`{"LAZY": False}` keeps hydration and the shape cache but drops the lazy layer. `dj_mint.stats()`
+returns cache sizes and fallback counts (`apps.py`, `stats.py`). It deliberately has no hit counters:
+a counter on every query costs more than it tells you.
+
 ## Architecture (three layers, each independently disable-able in principle)
 
 1. **Rust hydration** (`src/`). `ffi` raw CPython calls -> `convert` (per-column `Plan`/`ParsedPlan`)
