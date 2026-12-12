@@ -54,12 +54,12 @@ FORMS = {
     ),  # 0.23 sqlite / 0.30 pg
     "prefetch_related": (
         lambda: list(B.filter(pages__lt=3).prefetch_related("author")),
-        0.93,
-    ),  # 0.83 sqlite / 0.87 pg
+        0.80,
+    ),  # 0.67 sqlite / 0.71 pg
     "Prefetch object": (
         lambda: list(A.filter(pk__lte=2).prefetch_related(Prefetch("books"))),
-        0.80,
-    ),
+        0.55,
+    ),  # 0.43 sqlite / 0.46 pg
     "values": (lambda: list(B.filter(pages__lt=3).values("title")), 0.58),  # 0.42 sqlite / 0.51 pg
     "values_list": (
         lambda: list(B.filter(pages__lt=3).values_list("title", "pages")),
@@ -122,8 +122,8 @@ FORMS = {
     ),  # 1.05 sqlite / 1.05 pg
     "count of a slice": (
         lambda: B.filter(pages__gt=1)[:3].count(),
-        1.15,
-    ),  # 1.08 sqlite / 1.07 pg; wraps a subquery
+        0.40,
+    ),  # 0.23 sqlite / 0.31 pg
     "in queryset": (
         lambda: list(B.filter(pages__lt=3, author__in=A.filter(name="a1"))),
         1.07,
@@ -156,7 +156,6 @@ def test_fallbacks_are_the_only_forms_above_stock(counts):
     """Everything outside the explicit fallback block must beat stock outright."""
     fallbacks = {
         "values(alias=F)",
-        "count of a slice",
         "in queryset",
         "select_for_update",
         "aggregate",

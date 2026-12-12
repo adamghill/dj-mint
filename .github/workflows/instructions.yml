@@ -4,9 +4,9 @@ name: instructions
 # almost noise-free, so unlike wall-clock timings on shared runners they can gate small
 # regressions - but only as the mint/stock *ratio* measured in the same job.
 #
-# Not a required check yet: this workflow has no committed baseline. To turn it into a gate,
-# download the `instructions` artifact of a good run, commit it as tests/bench/instructions.base.json
-# and add `--compare tests/bench/instructions.base.json` to the run step below.
+# The job fails if a workload's ratio rose more than 2% over tests/bench/instructions.base.json.
+# To move the baseline after an intended change, download the `instructions` artifact of a good run
+# and commit it over that file.
 
 on:
   workflow_dispatch:
@@ -30,8 +30,11 @@ jobs:
           pip install maturin "django>=6.1,<7.0"
           pip install -e .
       - name: Count instructions
-        run: python tests/bench/instructions.py --json instructions.json
+        run: >
+          python tests/bench/instructions.py --json instructions.json
+          --compare tests/bench/instructions.base.json
       - uses: actions/upload-artifact@v4
+        if: always()  # a failed comparison is when the new numbers are wanted
         with:
           name: instructions
           path: instructions.json

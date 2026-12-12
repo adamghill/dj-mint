@@ -51,8 +51,13 @@ a counter on every query costs more than it tells you.
 
 Lazy ops recorded today: filter, exclude, order_by, reverse, slice, values, values_list,
 select_related, annotate/alias, distinct (no fields), only/defer (one deferral per chain, plain
-concrete fields). `count()`/`exists()` on a distinct chain go to stock because their cache keys
-omit DISTINCT. Anything else realizes a real Query.
+concrete fields), prefetch_related (never touches the Query: the shape ignores it and the lookups
+run after the fetch). `count()` of a sliced chain is cached under the whole shape. `count()`/
+`exists()` on a distinct chain go to stock because their cache keys omit DISTINCT. Anything else
+realizes a real Query.
+
+Never probe an unknown value with `hasattr()` before ruling out querysets: a missing attribute on a
+`LazyQuerySet` goes through `__getattr__` and realizes it (`lazy._is_iterator`).
 
 ## Architecture (three layers, each independently disable-able in principle)
 

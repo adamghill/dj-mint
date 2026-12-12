@@ -1,0 +1,46 @@
+{
+  "workloads": {
+    "list": {
+      "stock": 5008572.0825,
+      "mint": 2920184.865,
+      "ratio": 0.5830374040543721,
+      "rows": 100,
+      "reliable": false
+    },
+    "select_related": {
+      "stock": 12253773.455,
+      "mint": 4506593.46,
+      "ratio": 0.36777189300501884,
+      "rows": 100,
+      "reliable": true
+    },
+    "values_list": {
+      "stock": 1289962.2175,
+      "mint": 807559.595,
+      "ratio": 0.6260335256679717,
+      "rows": 100,
+      "reliable": true
+    },
+    "get_pk": {
+      "stock": 991206.2075,
+      "mint": 443678.8,
+      "ratio": 0.44761503372647105,
+      "rows": 0,
+      "reliable": true
+    },
+    "filter_first": {
+      "stock": 1347941.0975,
+      "mint": 451288.855,
+      "ratio": 0.334798646496495,
+      "rows": 0,
+      "reliable": true
+    },
+    "count": {
+      "stock": 989085.05,
+      "mint": 348376.3125,
+      "ratio": 0.35222078475455676,
+      "rows": 0,
+      "reliable": true
+    }
+  }
+}
