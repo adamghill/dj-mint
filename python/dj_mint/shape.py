@@ -317,17 +317,7 @@ def query_shape(query, connection):
     # entries (subquery machinery).
     if not plain_joins(query):
         return None
-    where = where_sig(query.where, base_table, connection, query.alias_map)
-    if where is None:
-        return None
-    # values()/values_list() put their columns in select; each must be a
-    # whitelisted select-clause expr (Cols over booked aliases, Values,
-    # expression trees expr_sig() understands).
-    for expr in query.select:
-        if expr_sig(expr, base_table, query.alias_map, connection) is None:
-            return None
-    if not all(isinstance(n, str) for n in (*query.order_by, *query.extra_order_by)):
-        return None
+    # Annotations first: one that can't be sig'd (a Subquery) ends the walk before the where tree.
     # Selected annotations sig through expr_sig(). Annotations masked out
     # of annotation_select (annotate().values() subsets) are still keyed:
     # resolved joins live in alias_map and the selected mask is in the key.
@@ -339,6 +329,17 @@ def query_shape(query, connection):
         if sig is None:
             return None
         ann_sig.append((alias, sig))
+    where = where_sig(query.where, base_table, connection, query.alias_map)
+    if where is None:
+        return None
+    # values()/values_list() put their columns in select; each must be a
+    # whitelisted select-clause expr (Cols over booked aliases, Values,
+    # expression trees expr_sig() understands).
+    for expr in query.select:
+        if expr_sig(expr, base_table, query.alias_map, connection) is None:
+            return None
+    if not all(isinstance(n, str) for n in (*query.order_by, *query.extra_order_by)):
+        return None
     if query.selected is not None:
         # Mask entries holding expr objects directly bypass the select and
         # annotation_select loops - sig them too.
