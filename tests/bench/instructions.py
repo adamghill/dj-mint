@@ -32,7 +32,7 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
-R1, R2 = 20, 120
+R1, R2 = 50, 450  # a wide gap: the delta must dominate run-to-run noise
 # (workload, rows) - rows is ignored for the fixed-cost workloads
 WORKLOADS = [
     ("list", 100),
@@ -57,11 +57,23 @@ def per_call(ir_small, ir_large, rounds_small=R1, rounds_large=R2):
     return (ir_large - ir_small) / (rounds_large - rounds_small)
 
 
+def reliable(ir_small, ir_small_again, ir_large, factor=5):
+    """Is the (large - small) delta clearly above the noise between two identical runs?
+
+    Two runs of the same command differ slightly (allocator, GC timing, hash-dependent
+    layouts); startup is ~1e9 instructions, so a ~1% wobble is ~1e7 - bigger than one query's
+    worth of work. A delta under `factor` x that wobble is not a measurement."""
+    noise = abs(ir_small - ir_small_again)
+    return (ir_large - ir_small) > factor * max(noise, 1)
+
+
 def compare(old, new, tolerance):
     """Workloads whose mint/stock instruction ratio rose by more than `tolerance`."""
     bad = []
     for name, entry in new["workloads"].items():
         before = old["workloads"].get(name)
+        if before and not (entry.get("reliable", True) and before.get("reliable", True)):
+            continue  # a noisy measurement can neither prove nor disprove a regression
         if before and entry["ratio"] > before["ratio"] * (1 + tolerance):
             bad.append(f"{name}: mint/stock {before['ratio']:.3f} -> {entry['ratio']:.3f}")
     return bad
@@ -124,18 +136,23 @@ def main(argv=None):
     results = {"workloads": {}}
     print(f"{'workload':<18}{'stock Minstr':>14}{'mint Minstr':>13}{'mint/stock':>12}")
     for name, rows in WORKLOADS:
-        calls = {}
+        calls, ok = {}, True
         for impl in ("stock", "mint"):
-            small, large = (run_child(impl, name, rows, r) for r in (R1, R2))
+            small, again, large = (run_child(impl, name, rows, r) for r in (R1, R1, R2))
             calls[impl] = per_call(small, large)
+            ok = ok and reliable(small, again, large)
         ratio = calls["mint"] / calls["stock"]
         results["workloads"][name] = {
             "stock": calls["stock"],
             "mint": calls["mint"],
             "ratio": ratio,
             "rows": rows,
+            "reliable": ok,
         }
-        print(f"{name:<18}{calls['stock'] / 1e6:>14.3f}{calls['mint'] / 1e6:>13.3f}{ratio:>12.3f}")
+        flag = "" if ok else "   (noisy: delta not clearly above run-to-run noise; not comparable)"
+        print(
+            f"{name:<18}{calls['stock'] / 1e6:>14.3f}{calls['mint'] / 1e6:>13.3f}{ratio:>12.3f}{flag}"
+        )
     if args.json:
         Path(args.json).write_text(json.dumps(results, indent=2))
     if args.compare:

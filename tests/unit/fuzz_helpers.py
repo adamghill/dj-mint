@@ -27,14 +27,19 @@ from django.db import connection
 from django.db.models import (
     Case,
     Count,
+    Exists,
     F,
+    FilteredRelation,
     Max,
+    OuterRef,
     Q,
+    Subquery,
     Sum,
     Value,
     When,
+    Window,
 )
-from django.db.models.functions import Lower, Upper
+from django.db.models.functions import Lower, Rank, RowNumber, Upper
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
@@ -66,6 +71,10 @@ class Target:
     annotations: dict = field(default_factory=dict)  # name -> factory()
     aggregates: dict = field(default_factory=dict)  # name -> factory() (kwargs for aggregate())
     pools: dict = field(default_factory=dict)  # full filter key -> candidate values (overrides)
+    # annotation name -> (lookup suffix, candidate values) for filter(<name><suffix>=value)
+    ann_filters: dict = field(default_factory=dict)
+    # FilteredRelation name -> (relation, condition factory, filter path, candidate values)
+    frs: dict = field(default_factory=dict)
 
     def options(self):
         """[(kwarg key, kind)] with kind in scalar/in/isnull/text."""
@@ -73,7 +82,7 @@ class Target:
         for path in self.fields:
             for lookup in self.lookups.get(path, DEFAULT_LOOKUPS):
                 kind = {"__in": "in", "__isnull": "isnull"}.get(lookup, "scalar")
-                if lookup in ("__contains", "__iexact", "__startswith"):
+                if lookup in ("__contains", "__iexact", "__startswith", "__icontains"):
                     kind = "text"
                 if lookup in ("__year", "__month", "__hour", "__len"):
                     kind = "int"
@@ -93,12 +102,28 @@ BOOK = Target(
         "author_id": [1, 2, 1.0, None],
         "author__city": ["nyc", None, "1"],
         "author__profile__bio": NUMS,
+        # JSONField key transforms: the rhs is JSON-encoded, so 1 / 1.0 / True / "1" all differ
+        "doc": [{"z": 1}, {"z": 1, "bb": "x", "k": 1}, None, 1, "x"],
+        "doc__z": [0, 1, 2, 1.0, True, "1", None],
+        "doc__bb": ["x", "y", None, 1],
+        "doc__a__0": [1.5, 1, None],
     },
     lookups={
+        "doc": ["", "__isnull"],
+        "doc__z": ["", "__gt", "__in", "__isnull"],
+        "doc__bb": ["", "__in", "__icontains", "__startswith"],
+        "doc__a__0": ["", "__gt"],
         "title": TEXT_LOOKUPS,
         "author__name": TEXT_LOOKUPS,
         "author__profile__bio": TEXT_LOOKUPS,
         "pages": ["", "__in", "__gt", "__lte"],
+    },
+    pools={
+        "doc__contains": [{"z": 1}, {"bb": "x"}, {}, {"z": 1.0}],
+        "doc__contained_by": [{"z": 1, "bb": "x", "a": [1.5, None], "k": 1}, {}],
+        "doc__has_key": ["z", "bb", "nope"],
+        "doc__has_keys": [["z", "bb"], ["z", "q"]],
+        "doc__has_any_keys": [["q", "bb"], ["q"]],
     },
     selects=[("author",), ("author__profile",)],
     prefetches=[("author",)],
@@ -114,6 +139,29 @@ BOOK = Target(
         "lit_str": lambda: Value("1"),
         "lit_dec": lambda: Value(Decimal("1.0")),
         "flagged": lambda: Case(When(flag=True, then=Value("y")), default=Value("n")),
+        "has_big": lambda: Exists(Book.objects.filter(author=OuterRef("author"), pages__gt=5)),
+        "latest_pages": lambda: Subquery(
+            Book.objects.filter(author=OuterRef("author")).order_by("-pages").values("pages")[:1]
+        ),
+        "rn": lambda: Window(RowNumber(), order_by=F("pk").asc()),
+        "author_pages": lambda: Window(
+            Sum("pages"), partition_by=F("author"), order_by=F("pk").asc()
+        ),
+    },
+    ann_filters={
+        "n": ("__gte", [0, 1, 2]),
+        "plus": ("__gt", [1, 2, 1.0]),
+        "lit_int": ("", [1, 1.0, True, 2]),
+        "lit_str": ("", ["1", "2", 1]),
+        "flagged": ("", ["y", "n"]),
+        "has_big": ("", [True, False]),
+        "latest_pages": ("__gt", [3, 3.0, 99]),
+        "rn": ("__lte", [1, 3, 500]),
+        "author_pages": ("__gt", [5, 100]),
+    },
+    frs={
+        "big_author": ("author", lambda: Q(author__name="1"), "big_author__city", ["nyc", None]),
+        "named": ("author", lambda: Q(author__city="nyc"), "named__name", ["1", "2.0", 1]),
     },
     aggregates={"c": lambda: {"c": Count("id"), "m": Max("pages"), "s": Sum("pages")}},
 )
@@ -182,6 +230,45 @@ GADGET = Target(
         "lit_dec": lambda: Value(Decimal("1.0")),
         "lit_uuid": lambda: Value(UUID(int=2)),
         "when": lambda: Case(When(price__gt=Decimal("1.5"), then=Value(1)), default=Value(0)),
+        "exists_kid": lambda: Exists(Gadget.objects.filter(parent=OuterRef("pk"))),
+        "sub_n": lambda: Subquery(
+            Gadget.objects.filter(parent=OuterRef("pk"))
+            .values("parent")
+            .annotate(c=Count("pk"))
+            .values("c")
+        ),
+        "sub_price": lambda: Subquery(
+            Gadget.objects.filter(maker=OuterRef("maker"))
+            .order_by("-price", "pk")
+            .values("price")[:1]
+        ),
+        "rank": lambda: Window(Rank(), order_by=F("price").desc()),
+        "running": lambda: Window(Sum("price"), partition_by=F("maker"), order_by=F("pk").asc()),
+    },
+    ann_filters={
+        "n_tags": ("__gt", [0, 1]),
+        "n_kids": ("__gte", [0, 1, 2]),
+        "total": ("__gt", [Decimal("1"), 2, 1.5]),
+        "double": ("__lte", [3, Decimal("3.0"), 3.0]),
+        "up": ("", ["G1", "g1", 1]),
+        "lit_int": ("", [1, 1.0, True]),
+        "lit_dec": ("", [Decimal("1.0"), Decimal("1"), 1]),
+        "when": ("", [0, 1, 1.0, True]),
+        "exists_kid": ("", [True, False]),
+        "sub_n": ("__gte", [1, 2]),
+        "sub_price": ("__gt", [Decimal("1"), 1.5]),
+        "rank": ("__lte", [1, 3, 20]),
+        "running": ("__gt", [Decimal("2"), 5]),
+    },
+    frs={
+        "kids": (
+            "children",
+            lambda: Q(children__price__gt=Decimal("1.5")),
+            "kids__slug",
+            ["g3", "g4", "g9", None],
+        ),
+        "my_tags": ("tags", lambda: Q(tags__label="django"), "my_tags__label", ["django", "1"]),
+        "mk": ("maker", lambda: Q(maker__name="1"), "mk__city", ["nyc", None]),
     },
     aggregates={
         "c": lambda: {"c": Count("id"), "m": Max("price"), "s": Sum("ratio")},
@@ -258,6 +345,10 @@ STEP_KINDS = [
     "defer",
     "distinct",
     "annotate",
+    "annotate",
+    "filter_ann",
+    "filter_ann",
+    "fr",
     "reverse",
     "tz",
 ]
@@ -312,7 +403,7 @@ def create_rows():
             pages=i,
             author=[a1, a2, None][i % 3],
             flag=bool(i % 2),
-            doc={"k": i},
+            doc={"z": i % 4, "a": [1.5, None], "bb": "x" if i % 2 else "y", "k": i},
         )
         for i in range(12)
     ]
@@ -402,6 +493,13 @@ def build_queryset(chain):
             qs = qs.filter(build_q(arg))
         elif kind == "annotate":
             qs = qs.annotate(**{arg: target.annotations[arg]()})
+        elif kind == "filter_ann":
+            qs = qs.filter(**{arg[0] + arg[1]: arg[2]})
+        elif kind == "fr":
+            name, value = arg
+            relation, condition, path, _pool = target.frs[name]
+            qs = qs.annotate(**{name: FilteredRelation(relation, condition=condition())})
+            qs = qs.filter(**{path: value})
         elif kind == "distinct":
             qs = qs.distinct()
         else:  # order_by / select_related / prefetch_related / only / defer / reverse
@@ -521,7 +619,20 @@ def differential(chains):
     mint = [run(c) for c in chains]
     with stock():
         expected = [run(c) for c in chains]
-    return [(c, m, s) for c, m, s in zip(chains, mint, expected, strict=True) if m != s]
+    suspects = [(c, m, s) for c, m, s in zip(chains, mint, expected, strict=True) if m != s]
+    return [x for x in suspects if not _nondeterministic(*x)]
+
+
+def _nondeterministic(chain, _mint_first, stock_first):
+    """True when the mismatch is the database's, not ours.
+
+    Without an ORDER BY (an empty order_by(), a join that Postgres plans differently after
+    VACUUM/ANALYZE ran between the two passes) row order and the rows an OFFSET/LIMIT window
+    picks are unspecified, so two runs of the *same* SQL can disagree. Only stock-vs-stock
+    disagreement is forgiven: a mint result that merely differs from a *stable* stock result
+    is always reported (re-running mint would be warm, and could hide a first-use bug)."""
+    with stock():
+        return run(chain) != stock_first
 
 
 # --- random generation ----------------------------------------------------------------------
@@ -565,7 +676,7 @@ def random_q(rnd, target, depth=0):
 def random_chain(rnd, target_name="book"):
     target = TARGETS[target_name]
     steps = [("target", target_name)] if target_name != "book" else []
-    annotated = False
+    annotated = []
     for _ in range(rnd.randint(0, 4)):
         kind = rnd.choice(STEP_KINDS)
         if kind in ("filter", "exclude"):
@@ -580,9 +691,25 @@ def random_chain(rnd, target_name="book"):
             steps.append((kind, rnd.choice(target.prefetches)))
         elif kind in ("only", "defer") and target.only:
             steps.append((kind, rnd.choice(target.only)))
-        elif kind == "annotate" and not annotated:
-            annotated = True
-            steps.append((kind, rnd.choice(sorted(target.annotations))))
+        elif kind == "annotate" and len(annotated) < 2:
+            name = rnd.choice(sorted(target.annotations))
+            if name not in annotated:
+                annotated.append(name)
+                steps.append((kind, name))
+                if name in target.ann_filters and rnd.random() < 0.6:
+                    # filtering on the annotation (HAVING / QUALIFY / a plain WHERE over an
+                    # expression) is where annotation shapes get interesting
+                    lookup, pool = target.ann_filters[name]
+                    steps.append(("filter_ann", (name, lookup, rnd.choice(pool))))
+        elif kind == "filter_ann":
+            candidates = [n for n in annotated if n in target.ann_filters]
+            if candidates:
+                name = rnd.choice(candidates)
+                lookup, pool = target.ann_filters[name]
+                steps.append((kind, (name, lookup, rnd.choice(pool))))
+        elif kind == "fr" and target.frs:
+            name = rnd.choice(sorted(target.frs))
+            steps.append((kind, (name, rnd.choice(target.frs[name][3]))))
         elif kind == "tz":
             steps.append((kind, rnd.choice(ZONES)))
         elif kind in ("reverse", "distinct"):

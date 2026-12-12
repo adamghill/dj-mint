@@ -18,6 +18,9 @@ just bench-calls                 # exact gates: Python call counts per query / p
 just bench-scaling [--quick]     # fit t = a + b*n: fixed us/query vs us/row, stock vs mint
                                  #   --json base.json / --compare base.json gate a quiet machine
 just bench-instructions          # callgrind instruction counts (Linux + valgrind only; CI: instructions.yml)
+just bench-instructions-docker   # the same on a Mac: valgrind has no Apple Silicon support, so it runs in a
+                                 #   python:3.13-bookworm container (ci/valgrind.Dockerfile); needs Docker
+just matrix                      # uvx nox -s tests: python x django matrix locally (`-s tests-3.13` for one)
 HYPOTHESIS_PROFILE=thorough pytest tests/unit/test_fuzz.py   # long differential fuzz
 ruff check python tests && ruff format python tests
 cargo fmt --check && cargo clippy -- -D warnings
@@ -119,6 +122,28 @@ fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
 - Rust: `Cargo.lock` pins `indexmap` 2.7.x (older stable cargo). `#[pyclass(frozen)]` + `Py<..>` fields
   for anything cached on the Python side. Both default and `--features abi3` builds must pass clippy.
 - Don't commit `target/`, `.cache/`, `*.so` (already ignored).
+
+## Things that bit before
+
+- **A lazy chain that never verifies is silent, not wrong.** `_lazy_fill` compares the lazy shape to
+  Django's `query_shape()`; a mismatch puts the chain in `_LAZY_LEFT` and stock serves it forever. Output
+  stays correct, so only a *realization spy* notices (`tests/unit/test_lazy_get.py::test_no_query_is_realized`).
+  Example: `Query.chain()` resets `used_aliases` on every clone, so `_lazy_build` clears `used` at the start
+  of every op - without that, `filter(..).order_by()[:n]` (and so every `get()`) fell back to stock.
+- **Routers see every `qs.db`.** `db_for_read` is observable (Django's suite asserts it is called once). The
+  lazy fill and `count()/exists()` paths resolve the alias once and pin it on the scratch queryset
+  (`_lazy_fill`, `_realize_pinned`); never read `qs.db` twice for one evaluation.
+- **Version-gated stock behaviour.** `first()/last()` honour a bare `order_by()` only on Django >= 6.1. The
+  fuzzer's empty ordering found it on 5.2/6.0 - run the matrix venvs before committing lazy changes.
+- **Unordered queries are nondeterministic on Postgres** (OFFSET windows, join plans after ANALYZE).
+  `fuzz_helpers.differential` forgives a mismatch only when *stock disagrees with itself* on a rerun; never
+  re-run the mint side (warm) to excuse a mismatch, that hides first-use bugs.
+- **Fuzzer blind spots.** Mutation-check every new fuzz target: the JSON/annotation-value tests catch a
+  `==`-keyed memo, but the FilteredRelation / `contains` tests did not fail under that mutation (a different
+  bug class); no FilteredRelation-specific mutation has been shown to be caught yet.
+- **Instruction counts are noisy at startup scale** (~1e9 instr of interpreter startup vs ~1e5 per query):
+  `instructions.py` runs the small config twice and marks a workload `reliable: false` when the delta is
+  not 5x the run-to-run wobble; `--compare` skips unreliable entries.
 
 ## Debugging a wrong result
 

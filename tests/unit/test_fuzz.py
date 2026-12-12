@@ -284,3 +284,112 @@ def test_exact_expr_key_distinguishes_equal_literals():
     assert len({_exact_expr_key(e) for e in exprs}) == len(exprs)
     assert _exact_expr_key(F("pages") + 1) == _exact_expr_key(F("pages") + 1)
     assert _exact_expr_key(F("pages") + 1) != _exact_expr_key(F("pages") + 1.0)
+
+
+# --- annotations, subqueries, windows, FilteredRelation, JSON ---------------------------------
+
+_ANN_CASES = [
+    (name, ann, lookup, pool)
+    for name, target in sorted(TARGETS.items())
+    if target.ann_filters
+    for ann, (lookup, pool) in sorted(target.ann_filters.items())
+    if name != "pgthing"
+]
+
+
+@pytest.mark.parametrize(("target", "ann", "lookup", "pool"), _ANN_CASES)
+def test_filter_on_every_annotation_value(target, ann, lookup, pool):
+    """annotate(x=...).filter(x<lookup>=v) for every candidate v, back to back, so a shape
+    cached for one spelling (1 / 1.0 / True, Decimal('1') / Decimal('1.0')) is offered the
+    next - through HAVING, QUALIFY (windows) and plain WHERE-over-expression alike."""
+    head = [] if target == "book" else [("target", target)]
+    chains = [
+        ([*head, ("annotate", ann), ("filter_ann", (ann, lookup, v))], None, terminal)
+        for terminal in ("list", "count", "values")
+        for v in [*pool, *pool[::-1]]
+    ]
+    bad = differential(chains)
+    assert not bad, report(bad)
+
+
+@pytest.mark.parametrize(
+    ("target", "name"),
+    [(t, n) for t, tg in sorted(TARGETS.items()) for n in sorted(tg.frs)],
+)
+def test_filtered_relation_every_value(target, name):
+    tg = TARGETS[target]
+    head = [] if target == "book" else [("target", target)]
+    pool = tg.frs[name][3]
+    chains = [
+        ([*head, ("fr", (name, v))], sl, terminal)
+        for terminal in ("list", "count", "values", "iterator")
+        for sl in (None, (0, 2))
+        for v in [*pool, *pool[::-1]]
+    ]
+    # the same name with another condition's relation in between must not share a shape
+    other = next((n for n in tg.frs if n != name), None)
+    if other:
+        chains.insert(
+            len(chains) // 2, ([*head, ("fr", (other, tg.frs[other][3][0]))], None, "list")
+        )
+    bad = differential(chains)
+    assert not bad, report(bad)
+
+
+def test_filtered_relation_condition_values_are_not_conflated():
+    """Two FilteredRelations over one relation whose conditions differ only in a literal."""
+    from django.db.models import FilteredRelation, Q
+
+    from testapp.models import Gadget
+
+    def run_with(price):
+        qs = Gadget.objects.annotate(
+            k=FilteredRelation("children", condition=Q(children__price__gt=price))
+        ).filter(k__slug__isnull=False)
+        return sorted(qs.values_list("pk", flat=True))
+
+    values = [Decimal("1.5"), 1.5, Decimal("0"), Decimal("1.50"), 3, Decimal("3.0"), 0]
+    got = [run_with(v) for v in values + values[::-1]]
+    with stock():
+        expected = [run_with(v) for v in values + values[::-1]]
+    assert got == expected
+
+
+_JSON_VALUES = [1, 1.0, True, "1", None, 0, False, "x", [1], {"a": 1}]
+
+
+@pytest.mark.parametrize("terminal", ["list", "count", "values", "exists"])
+@pytest.mark.parametrize(
+    "key", ["doc__z", "doc__bb", "doc__a__0", "doc", "doc__z__gt", "doc__bb__in", "doc__z__in"]
+)
+def test_json_lookups_do_not_conflate_equal_values(key, terminal):
+    """JSON rhs values are encoded, so 1 / 1.0 / True / "1" are four different filters; and
+    `doc=None` is JSON null while `doc__isnull=True` is SQL NULL (and key transforms differ again)."""
+    if key.endswith("__in"):
+        values = [[v] for v in _JSON_VALUES] + [[1, 1.0], [1.0, 1], [True, 1]]
+    else:
+        values = _JSON_VALUES
+    chains = [([("filter", {key: v})], None, terminal) for v in [*values, *values[::-1]]]
+    bad = differential(chains)
+    assert not bad, report(bad)
+
+
+@pytest.mark.parametrize("terminal", ["list", "count", "exists", "values"])
+def test_json_containment_and_key_lookups(terminal):
+    cases = [
+        {"doc__contains": {"z": 1}},
+        {"doc__contains": {"z": 1.0}},
+        {"doc__contains": {}},
+        {"doc__contained_by": {"z": 1, "bb": "x", "a": [1.5, None], "k": 1}},
+        {"doc__has_key": "z"},
+        {"doc__has_key": "nope"},
+        {"doc__has_keys": ["z", "bb"]},
+        {"doc__has_any_keys": ["q", "bb"]},
+        {"doc__isnull": True},
+        {"doc__isnull": False},
+        {"doc__z__isnull": True},
+        {"doc__bb__icontains": "X"},
+        {"doc__bb__startswith": "x"},
+    ]
+    bad = differential([([("filter", c)], None, terminal) for c in cases + cases[::-1]])
+    assert not bad, report(bad)

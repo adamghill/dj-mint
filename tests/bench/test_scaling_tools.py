@@ -87,3 +87,20 @@ def test_instruction_compare_uses_the_ratio():
     old = {"workloads": {"list": {"ratio": 0.50}}}
     assert instructions.compare(old, {"workloads": {"list": {"ratio": 0.505}}}, 0.02) == []
     assert instructions.compare(old, {"workloads": {"list": {"ratio": 0.53}}}, 0.02)
+
+
+def test_reliable_flags_deltas_inside_the_noise():
+    startup = 900_000_000
+    assert instructions.reliable(startup, startup + 1_000, startup + 100_000_000)
+    assert not instructions.reliable(
+        startup, startup + 40_000_000, startup + 10_000_000
+    )  # noise > delta
+    assert not instructions.reliable(
+        startup, startup, startup - 5
+    )  # negative delta (seen for real)
+
+
+def test_instruction_compare_ignores_noisy_measurements():
+    old = {"workloads": {"list": {"ratio": 0.50, "reliable": True}}}
+    noisy = {"workloads": {"list": {"ratio": 0.90, "reliable": False}}}
+    assert instructions.compare(old, noisy, 0.02) == []
