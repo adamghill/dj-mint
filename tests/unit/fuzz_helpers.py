@@ -554,19 +554,24 @@ def apply_chain(chain):
             timezone.deactivate()
 
 
+def _total_order(qs):
+    """True when row order is fully specified: the ordering ends in the primary key."""
+    return any(isinstance(o, str) and o.lstrip("-") in ("pk", "id") for o in qs.query.order_by)
+
+
 def _canonical(term, qs, out):
     """Drop what the database does not promise, so only real differences remain.
 
-    On Postgres a query without ORDER BY may return rows in any order, and which rows an
-    OFFSET/LIMIT window (or first()/get() after `order_by()` on Django 6.1) picks is unspecified:
-    a planner change between the mint pass and the stock pass (autovacuum/ANALYZE on a fresh CI
-    database) makes two runs of the *same SQL* disagree. For those, keep the row *multiset* when the
-    whole result is requested, and only the size/type when a window or a single arbitrary row is.
-    The SQL text is always compared exactly (see run()), and SQLite - which is deterministic -
-    stays fully strict."""
-    if connection.vendor != "postgresql" or qs.ordered:
+    On Postgres, rows that tie on the ORDER BY key (or have no ORDER BY) come back in any order,
+    and which rows an OFFSET/LIMIT window - or first()/last() - picks among ties is unspecified: a
+    planner change between the mint pass and the stock pass (autovacuum/ANALYZE on a fresh CI
+    database) makes two runs of the *same SQL* disagree. Unless the ordering ends in the primary
+    key, keep the row *multiset* when the whole result is requested, and only the size/type when
+    a window or a single arbitrary row is. The SQL text is always compared exactly (see run()),
+    and SQLite - which is deterministic - stays fully strict."""
+    if connection.vendor != "postgresql" or _total_order(qs):
         return out
-    if term in ("first", "last", "get", "get_pk1", "get_pk7"):
+    if term in ("first", "last"):
         return type(out).__name__ if not isinstance(out, tuple) else out[:1]
     if isinstance(out, list):
         if qs.query.is_sliced:
