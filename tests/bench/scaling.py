@@ -24,6 +24,7 @@ hardware-independent gate see test_calls.py (Python call counts) and instruction
 
 import argparse
 import gc
+import itertools
 import json
 import platform
 import sys
@@ -37,7 +38,8 @@ from testapp.settings import configure  # noqa: E402
 configure(["testapp"])  # NOT dj_mint: install()/uninstall() are toggled per measurement
 
 import django  # noqa: E402
-from django.db import connection  # noqa: E402
+from django.db import connection, transaction  # noqa: E402
+from django.db.models import F, OuterRef, Subquery, Sum  # noqa: E402
 
 import dj_mint  # noqa: E402
 from testapp.models import Author, Book, Tag  # noqa: E402
@@ -74,6 +76,37 @@ def fixed_workloads():
         "count": lambda: Book.objects.filter(pages__lt=500).count(),
         "exists": lambda: Book.objects.filter(pages=3).exists(),
         "join_filter": lambda: list(Book.objects.filter(author__name="a1", pages__lt=40)[:3]),
+    }
+
+
+def regression_workloads():
+    """Forms that must never be slower than stock, timed wall-clock (the frame gate in
+    test_forms.py cannot see every cost), plus fixed workloads whose literal changes on every
+    call: real traffic rarely repeats a value, so the value-keyed memos miss. name -> callable."""
+    pks = list(Book.objects.order_by("pk").values_list("pk", flat=True)[:500])
+    obj = Book.objects.order_by("pk").first()
+    author = Author.objects.order_by("pk").first()
+    nxt = itertools.cycle(range(len(pks))).__next__
+
+    def update():
+        with transaction.atomic():
+            Book.objects.filter(pk=obj.pk).update(pages=F("pages"))
+
+    return {
+        "get_pk_varying": lambda: Book.objects.get(pk=pks[nxt()]),
+        "filter_first_varying": lambda: Book.objects.filter(pages=nxt()).first(),
+        "save": obj.save,
+        "update": update,
+        "annotated_exists": lambda: (
+            Book.objects.order_by("pk").annotate(s=Sum("pages")).filter(pages__lt=3).exists()
+        ),
+        "related_manager": lambda: list(author.books.all()[:3]),
+        "union": lambda: list(Book.objects.filter(pages=1).union(Book.objects.filter(pages=2))),
+        "subquery": lambda: list(
+            Author.objects.annotate(
+                m=Subquery(Book.objects.filter(author=OuterRef("pk")).values("pages")[:1])
+            )[:3]
+        ),
     }
 
 
@@ -136,7 +169,7 @@ def timed(which, fn, min_time, rounds):
 
 def collect(sizes, min_time, rounds):
     """Interleave stock and mint per point so drift (thermal, other processes) hits both."""
-    results = {"sized": {}, "fixed": {}}
+    results = {"sized": {}, "fixed": {}, "regressions": {}}
     for name, make in sized_workloads().items():
         pts = {"stock": {}, "mint": {}}
         for n in sizes:
@@ -155,6 +188,10 @@ def collect(sizes, min_time, rounds):
         results["sized"][name] = entry
     for name, fn in fixed_workloads().items():
         results["fixed"][name] = {
+            which: {"us": timed(which, fn, min_time, rounds) * 1e6} for which in ("stock", "mint")
+        }
+    for name, fn in regression_workloads().items():
+        results["regressions"][name] = {
             which: {"us": timed(which, fn, min_time, rounds) * 1e6} for which in ("stock", "mint")
         }
     return results
@@ -193,6 +230,12 @@ def render(results):
     for name, e in results["fixed"].items():
         s, m = e["stock"]["us"], e["mint"]["us"]
         out.append(f"{name:<18}{s:>10.1f}{m:>10.1f}{s / m:>8.2f}x")
+    if results.get("regressions"):
+        out += ["", f"{'must beat stock':<22}{'stock us':>10}{'mint us':>10}{'speedup':>9}"]
+        for name, e in results["regressions"].items():
+            s, m = e["stock"]["us"], e["mint"]["us"]
+            flag = "   <-- slower than stock" if m > s else ""
+            out.append(f"{name:<22}{s:>10.1f}{m:>10.1f}{s / m:>8.2f}x{flag}")
     out.append("")
     out.append("x columns: stock/mint (higher is better for mint). a = per-query, b = per-row.")
     return "\n".join(out)
@@ -211,10 +254,11 @@ def compare(old, new, tolerance):
                 bad.append(
                     f"{name}: mint {label} {before:.3f} -> {after:.3f} us ({after / before - 1:+.0%})"
                 )
-    for name, e in new["fixed"].items():
-        o = old["fixed"].get(name)
-        if o and e["mint"]["us"] > o["mint"]["us"] * (1 + tolerance):
-            bad.append(f"{name}: mint {o['mint']['us']:.1f} -> {e['mint']['us']:.1f} us")
+    for section in ("fixed", "regressions"):
+        for name, e in new.get(section, {}).items():
+            o = old.get(section, {}).get(name)
+            if o and e["mint"]["us"] > o["mint"]["us"] * (1 + tolerance):
+                bad.append(f"{name}: mint {o['mint']['us']:.1f} -> {e['mint']['us']:.1f} us")
     return bad
 
 

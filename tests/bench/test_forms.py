@@ -13,7 +13,7 @@ silently starts falling back shows up as its ratio jumping towards 1.
 
 import pytest
 from django.db import transaction
-from django.db.models import Count, F, Max, Prefetch, Q
+from django.db.models import Count, Exists, F, Max, OuterRef, Prefetch, Q, Subquery, Sum
 from test_calls import steady_state_counts, under
 
 from testapp.models import Author, Book
@@ -131,6 +131,92 @@ FORMS = {
     "select_for_update": (_for_update, 1.03),  # 0.93 sqlite / 0.97 pg
 }
 
+# --- known regressions: slower than stock today (frames here, or wall-clock in scaling.py's
+# fixed workloads). Each step of the perf plan moves its own forms into FORMS with a ceiling
+# <= 1.0. Writes are idempotent: no row changes.
+
+
+def _save():
+    obj = _one_book()
+    obj.save()
+
+
+def _one_book(_cache={}):  # noqa: B006 - one instance per process is the point
+    if "obj" not in _cache:
+        _cache["obj"] = B.order_by("pk").first()
+    return _cache["obj"]
+
+
+def _update():
+    with transaction.atomic():
+        B.filter(pk=_one_book().pk).update(pages=F("pages"))
+
+
+def _delete():
+    with transaction.atomic():
+        B.filter(pages=-1).delete()
+
+
+def _related_author():
+    return A.order_by("pk").first()
+
+
+REGRESSIONS = {
+    # writes: step 4 (writes are always stock)
+    "save": (_save, 1.14),  # 1.10 sqlite / 1.08 pg
+    "update": (_update, 1.13),  # 1.09 sqlite / 1.07 pg
+    "delete": (_delete, 1.13),  # 1.09 sqlite / 1.08 pg
+    # read terminals that fall back: step 4
+    "filter().aggregate()": (
+        lambda: B.filter(pages__lt=500).aggregate(m=Max("pages")),
+        1.11,
+    ),  # 1.07 sqlite / 1.06 pg
+    "union": (
+        lambda: list(B.filter(pages=1).union(B.filter(pages=2))),
+        1.11,
+    ),  # 1.07 sqlite / 1.07 pg
+    "extra": (
+        lambda: list(B.filter(pages__lt=3).extra(select={"x": "1"})),
+        1.12,
+    ),  # 1.08 sqlite / 1.07 pg
+    # annotated count()/exists(): step 3
+    "annotate Sum exists": (
+        lambda: B.order_by("pk").annotate(s=Sum("pages")).filter(pages__lt=3).exists(),
+        1.45,
+    ),  # 1.41 sqlite / 1.40 pg
+    "annotate Sum count": (
+        lambda: B.order_by("pk").annotate(s=Sum("pages")).filter(pages__lt=3).count(),
+        1.45,
+    ),  # 1.41 sqlite / 1.38 pg
+    "annotate Count exists": (
+        lambda: A.annotate(n=Count("books")).exists(),
+        1.46,
+    ),  # 1.42 sqlite / 1.36 pg
+    # related managers: step 5. Fewer frames than stock but 0.96x wall-clock: the fallback costs
+    # time in C-level work frames don't see. scaling.py's related_manager workload gates the time.
+    "related manager all": (
+        lambda: list(_related_author().books.all()[:3]),
+        0.84,
+    ),  # 0.77 sqlite / 0.80 pg
+    "related manager filter": (
+        lambda: list(_related_author().books.filter(pages__lt=30)),
+        0.88,
+    ),  # 0.82 sqlite / 0.84 pg
+    # subqueries: step 6
+    "annotate Subquery": (
+        lambda: list(
+            A.annotate(m=Subquery(B.filter(author=OuterRef("pk")).values("pages")[:1]))[:3]
+        ),
+        1.16,
+    ),  # 1.12 sqlite / 1.12 pg
+    "filter Exists": (
+        lambda: list(A.filter(Exists(B.filter(author=OuterRef("pk"), pages=1)))),
+        1.06,
+    ),  # 1.01 sqlite / 1.02 pg
+}
+
+ALL_FORMS = {**FORMS, **REGRESSIONS}
+
 
 @pytest.fixture(scope="module")
 def counts(data):
@@ -139,14 +225,14 @@ def counts(data):
             which: under(which, lambda fn=fn: steady_state_counts(fn))
             for which in ("stock", "mint")
         }
-        for name, (fn, _ceiling) in FORMS.items()
+        for name, (fn, _ceiling) in ALL_FORMS.items()
     }
 
 
-@pytest.mark.parametrize("name", FORMS)
+@pytest.mark.parametrize("name", ALL_FORMS)
 def test_form_never_costs_more_than_its_ceiling(counts, name):
     (mint, _), (stock, _) = counts[name]["mint"], counts[name]["stock"]
-    ceiling = FORMS[name][1]
+    ceiling = ALL_FORMS[name][1]
     assert mint / stock <= ceiling, (
         f"{name}: mint {mint} frames / stock {stock} = {mint / stock:.2f} > {ceiling}"
     )
@@ -159,6 +245,7 @@ def test_fallbacks_are_the_only_forms_above_stock(counts):
         "in queryset",
         "select_for_update",
         "aggregate",
+        *REGRESSIONS,
     }
     worse = {
         name: f"{c['mint'][0]}/{c['stock'][0]}"
