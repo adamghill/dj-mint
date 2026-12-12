@@ -547,11 +547,28 @@ def apply_chain(chain):
     term = chain[2]
     if tz:
         timezone.activate(zoneinfo.ZoneInfo(tz))
+    global _ROW_ORDER_UNSPECIFIED
+    _ROW_ORDER_UNSPECIFIED = connection.vendor == "postgresql" and not _total_order(qs)
     try:
         return _canonical(term, qs, typed(_terminal(target, qs, term)))
     finally:
         if tz:
             timezone.deactivate()
+
+
+# Set by apply_chain() for the chain being run: row order is not fully specified, so SQL that is
+# *built from the rows* (prefetch_related's `IN (<ids of the main query's rows>)`) may list the
+# same ids in a different order. Only the order inside an IN list is normalised, never the rest.
+_ROW_ORDER_UNSPECIFIED = False
+_IN_TUPLES = re.compile(r"\bIN \(((?:\([^()]*\), )*\([^()]*\))\)")  # IN ((2), (1))  (Django 6.1)
+_IN_FLAT = re.compile(r"\bIN \(([^()]*)\)")  # IN (2, 1)
+
+
+def _normalise_sql(sql):
+    if not _ROW_ORDER_UNSPECIFIED:
+        return sql
+    sql = _IN_TUPLES.sub(lambda m: "IN (" + ", ".join(sorted(m.group(1).split(", "))) + ")", sql)
+    return _IN_FLAT.sub(lambda m: "IN (" + ", ".join(sorted(m.group(1).split(", "))) + ")", sql)
 
 
 def _total_order(qs):
@@ -577,6 +594,8 @@ def _canonical(term, qs, out):
         if qs.query.is_sliced:
             return ("unordered window", len(out))
         return sorted(out, key=repr)
+    if term == "aggregate" and qs.query.is_sliced:
+        return ("unordered window", sorted(out))  # which rows were summed is unspecified
     return out
 
 
@@ -636,7 +655,9 @@ def run(chain):
         if type(e).__name__ in ("DoesNotExist", "MultipleObjectsReturned"):
             return ("EXC", type(e).__name__, str(e)), []  # get(): the message is part of the API
         return ("EXC", type(e).__name__), []
-    return out, [_CURSOR_NAME.sub("_django_curs_N", q["sql"]) for q in ctx.captured_queries]
+    return out, [
+        _normalise_sql(_CURSOR_NAME.sub("_django_curs_N", q["sql"])) for q in ctx.captured_queries
+    ]
 
 
 def differential(chains):
