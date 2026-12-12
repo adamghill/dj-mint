@@ -28,6 +28,7 @@ from itertools import chain
 from typing import Any
 from uuid import UUID
 
+import django
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet, FieldDoesNotExist
 from django.db import connections
@@ -39,6 +40,7 @@ from django.db.models.fields.reverse_related import ForeignObjectRel
 from django.db.models.lookups import In, IsNull
 from django.db.models.query import (
     GET_ITERATOR_CHUNK_SIZE,
+    MAX_GET_RESULTS,
     REPR_OUTPUT_SIZE,
     FlatValuesListIterable,
     ModelIterable,
@@ -94,6 +96,10 @@ _STOCK_REVERSE = QuerySet.reverse
 _STOCK_GETITEM = QuerySet.__getitem__
 _STOCK_ANNOTATE = QuerySet.annotate
 _STOCK_ALIAS = QuerySet.alias
+_STOCK_GET = QuerySet.get
+_FIRST_LAST_HONORS_NO_ORDERING = django.VERSION >= (6, 1)
+_STOCK_FIRST = QuerySet.first
+_STOCK_LAST = QuerySet.last
 
 
 _REALIZE = object()
@@ -881,6 +887,11 @@ def _lazy_build(lqs, connection):
     sr_names = []
     for op in lqs._lazy_ops:
         kind = op[0]
+        # Every queryset op clones through Query.chain(), which resets used_aliases (the
+        # filter_is_sticky escape hatch is excluded by _base_is_clean). Aliases marked by an
+        # earlier op are therefore invisible to the next one's join reuse, and to the final
+        # shape: filter(a).order_by()[:3] ends with an *empty* set.
+        used.clear()
         if kind == "filter" or kind == "exclude":
             items = op[3]
             # add_q() re-demotes joins that were already INNER before the
@@ -1319,6 +1330,24 @@ def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
 
 
 def _lazy_fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
+    """_fill() with the caller's already-resolved database pinned on the scratch queryset.
+
+    `qs.db` is a router call, and routers can see (and count) every call: the caller resolved
+    it once for this evaluation, so the verifying queryset must not ask again. The pin is
+    removed afterwards - the realized queryset is latched onto `lqs`, and later evaluations
+    must consult the router themselves, as stock does."""
+    qs = lqs._realize()
+    pinned = qs._db is None
+    if pinned:
+        qs._db = connection.alias
+    try:
+        return _fill(lqs, key, lazy_shape, leafs, connection, ann_exprs)
+    finally:
+        if pinned:
+            qs._db = None
+
+
+def _fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
     """Shape-miss path: replay the ops onto a real queryset, verify the lazy
     key reproduces query_shape() and lazy params reproduce as_sql()'s
     params, then store Django's own (sql, spec, plan, compiler)."""
@@ -1525,30 +1554,49 @@ def _single_params(prefix_exprs, leafs, model, db, connection):
     return prefix + _lazy_params(leafs, compiler, connection, db)
 
 
+def _realize_pinned(lqs, db, pins):
+    """lqs._realize() with the caller's resolved database pinned (see _lazy_fill): a stock
+    count()/exists() on the realized queryset must not ask the router a second time."""
+    qs = lqs._realize()
+    if qs._db is None:
+        qs._db = db
+        pins.append(qs)
+    return qs
+
+
 def _lazy_single(lqs, kind):
+    db = lqs.db
+    pins = []
+    try:
+        return _single(lqs, kind, db, pins)
+    finally:
+        for qs in pins:  # later evaluations consult the router themselves, as stock does
+            qs._db = None
+
+
+def _single(lqs, kind, db, pins):
     """count()/exists() on a lazy qs via the shape cache - no Query, no
     get_aggregation() clone, no as_sql() on a hit.
 
     Miss: replay ops, verify lazy_shape[:8] == query_shape()[:8], run the
     stock call under QS_CAPTURE and verify lazily-derived params match
     Django's captured params. Mismatch → _LAZY_LEFT → materialize forever."""
-    db = lqs.db
     connection = connections[db]
     built = _lazy_built(lqs, connection, db)
     qs = None
     if built is _NO_SHAPE:
-        qs = lqs._realize()
+        qs = _realize_pinned(lqs, db, pins)
         return qs.count() if kind == "count" else qs.exists()
     shape, leafs, _vkind, ann_exprs = built
     if ann_exprs:
         # count()/exists() over annotated queries wraps the GROUP BY in a
         # subquery - stock machinery handles the rewrite.
-        qs = lqs._realize()
+        qs = _realize_pinned(lqs, db, pins)
         return qs.count() if kind == "count" else qs.exists()
     if kind == "count":
         if shape[-2] or shape[-1] is not None:
             # Sliced counts wrap in an aggregate subquery - stock machinery.
-            return STOCK_COUNT(lqs._realize())
+            return STOCK_COUNT(_realize_pinned(lqs, db, pins))
         key = (lqs.model, db, "count", shape[:8])
         prefix_exprs = ()
         empty = 0
@@ -1561,7 +1609,7 @@ def _lazy_single(lqs, kind):
     if key not in _LAZY_LEFT:
         entry = SHAPE_CACHE.get(key)
         if entry is LEFT_TO_DJANGO:
-            return stock(lqs._realize())
+            return stock(_realize_pinned(lqs, db, pins))
         if entry is not None:
             if entry[0] is None:
                 return empty
@@ -1570,14 +1618,14 @@ def _lazy_single(lqs, kind):
             except EmptyResultSet:
                 return empty
             if params is UNEXTRACTABLE:
-                return stock(lqs._realize())
+                return stock(_realize_pinned(lqs, db, pins))
             val = fetch_one(connection, entry[0], tuple(params))
             if kind == "exists":
                 return bool(val)
             return val[0] if val else 0
         # Miss: verify the lazy shape against the realized query, then
         # capture stock's SQL the same way single_capture() does.
-        qs = lqs._realize()
+        qs = _realize_pinned(lqs, db, pins)
         real_shape = query_shape(qs.query, connection)
         if real_shape is not None and real_shape[:8] == shape[:8]:
             cap = {}
@@ -1608,7 +1656,7 @@ def _lazy_single(lqs, kind):
                 _LAZY_LEFT.add(key)
             return result
         _LAZY_LEFT.add(key)
-    qs = qs if qs is not None else lqs._realize()
+    qs = qs if qs is not None else _realize_pinned(lqs, db, pins)
     return qs.count() if kind == "count" else qs.exists()
 
 
@@ -1620,6 +1668,8 @@ class LazyQuerySet(QuerySet):
     materializes immediately. Every method not overridden here works because
     .query and _chain()/_clone() materialize transparently.
     """
+
+    _iterable_class: Any  # ModelIterable / ValuesIterable / (Flat)ValuesListIterable
 
     def __init__(self, base=None, ops=(), model=None, query=None, using=None, hints=None):
         if base is None:
@@ -1648,34 +1698,40 @@ class LazyQuerySet(QuerySet):
             self._fetch_mode = None
             self._defer_next_filter = False
             return
-        self._lazy_base = base
-        self._lazy_ops = ops
-        self._lazy_built = None
-        self._lazy_query = None
-        self._realized = None
-        self.model = base.model
-        self._db = base._db
-        self._hints = base._hints
-        self._result_cache: list | None = None
-        self._sticky_filter = getattr(base, "_sticky_filter", False)
-        self._for_write = base._for_write
-        self._cloning_enabled = getattr(base, "_cloning_enabled", True)
-        self._defer_next_filter = getattr(base, "_defer_next_filter", False)
-        self._prefetch_related_lookups: tuple = ()
-        self._prefetch_done = False
-        self._known_related_objects = getattr(base, "_known_related_objects", {})
-        self._iterable_class = base._iterable_class
-        self._fields = getattr(base, "_fields", None)
-        self._fetch_mode = getattr(base, "_fetch_mode", None)
+        # One __dict__ write instead of ~20 setattr calls: this class overrides __setattr__
+        # (to forward writes to a realized qs), and nothing is realized yet at construction.
+        fields = getattr(base, "_fields", None)
+        iterable_class = base._iterable_class
         # values()/values_list() ops determine the iterable class; the chain
         # always builds on _lazy_base (the pristine qs), so derive from ops.
         for op in ops:
             if op[0] == "values":
-                self._fields = op[1]
-                self._iterable_class = ValuesIterable
+                fields = op[1]
+                iterable_class = ValuesIterable
             elif op[0] == "values_list":
-                self._fields = op[1]
-                self._iterable_class = FlatValuesListIterable if op[2] else ValuesListIterable
+                fields = op[1]
+                iterable_class = FlatValuesListIterable if op[2] else ValuesListIterable
+        self.__dict__.update(
+            _lazy_base=base,
+            _lazy_ops=ops,
+            _lazy_built=None,
+            _lazy_query=None,
+            _realized=None,
+            model=base.model,
+            _db=base._db,
+            _hints=base._hints,
+            _result_cache=None,
+            _sticky_filter=getattr(base, "_sticky_filter", False),
+            _for_write=base._for_write,
+            _cloning_enabled=getattr(base, "_cloning_enabled", True),
+            _defer_next_filter=getattr(base, "_defer_next_filter", False),
+            _prefetch_related_lookups=(),
+            _prefetch_done=False,
+            _known_related_objects=getattr(base, "_known_related_objects", {}),
+            _iterable_class=iterable_class,
+            _fields=fields,
+            _fetch_mode=getattr(base, "_fetch_mode", None),
+        )
 
     # Query-set state _realize() copies onto the realized qs. If the realize
     # already happened (stock internals chain through clone.query.set_values,
@@ -1938,6 +1994,50 @@ class LazyQuerySet(QuerySet):
         if self._realized is None:
             return LazyQuerySet(self._lazy_base, self._lazy_ops)
         return self._realized.all()
+
+    def _first_last_target(self):
+        """The queryset first()/last() slice, or None to leave the call to stock.
+
+        Mirrors QuerySet.first(): `self` when it is ordered (or default ordering was switched
+        off), else self ordered by pk - decided from the recorded ops, without realizing a
+        Query. Anything that needs the real query (realized, sliced, cloning disabled, an
+        annotation that may add GROUP BY and so needs Django's aggregation check) is stock's."""
+        if (
+            self._realized is not None
+            or not self._cloning_enabled
+            or self._defer_next_filter
+            or _ops_sliced(self._lazy_ops)
+        ):
+            return None
+        if self.ordered:
+            return self, True
+        # Django 6.1 added `or not self.query.default_ordering` to first()/last(): an explicit
+        # order_by() (no ordering at all) is honoured instead of forcing pk ordering.
+        if _FIRST_LAST_HONORS_NO_ORDERING and any(
+            op[0] == "order_by" and not op[1] for op in self._lazy_ops
+        ):
+            return self, True
+        if any(op[0] == "annotate" for op in self._lazy_ops):
+            return None
+        return self, False
+
+    def first(self):
+        """Return the first object of a query or None if no match is found."""
+        target = self._first_last_target()
+        if target is None:
+            return _STOCK_FIRST(self)
+        queryset = self if target[1] else self.order_by("pk")
+        for obj in queryset[:1]:
+            return obj
+
+    def last(self):
+        """Return the last object of a query or None if no match is found."""
+        target = self._first_last_target()
+        if target is None:
+            return _STOCK_LAST(self)
+        queryset = self.reverse() if target[1] else self.order_by("-pk")
+        for obj in queryset[:1]:
+            return obj
 
     def __getitem__(self, k):
         if not isinstance(k, (int, slice)):
@@ -2324,6 +2424,45 @@ def mint_getitem(self, k):
     return _STOCK_GETITEM(self, k)
 
 
+def _lazy_get_clone(qs, args, kwargs):
+    """filter(...).order_by()[:MAX_GET_RESULTS] as lazy ops, or None for stock's get().
+
+    That is what QuerySet.get() builds (clear ordering, LIMIT 21), except that stock reaches
+    for `clone.query` along the way and so realizes a full Query for every get(). Only chains
+    the lazy layer already accepts qualify, and those can never have distinct fields, a
+    combinator or select_for_update - the other branches of stock's get()."""
+    if getattr(qs, "_defer_next_filter", False) or not getattr(qs, "_cloning_enabled", True):
+        return None
+    if isinstance(qs, LazyQuerySet):
+        if qs._realized is not None or _ops_sliced(qs._lazy_ops):
+            return None
+    elif not _base_is_clean(qs):
+        return None
+    clone = qs.filter(*args, **kwargs)
+    if not isinstance(clone, LazyQuerySet) or clone._realized is not None:
+        return None
+    clone = clone.order_by()
+    if not isinstance(clone, LazyQuerySet) or clone._realized is not None:
+        return None
+    return clone[:MAX_GET_RESULTS]
+
+
+def mint_get(self, *args, **kwargs):
+    clone = _lazy_get_clone(self, args, kwargs)
+    if clone is None:
+        return _STOCK_GET(self, *args, **kwargs)
+    num = len(clone)
+    if num == 1:
+        return clone._result_cache[0]
+    name = self.model._meta.object_name
+    if not num:
+        raise self.model.DoesNotExist(f"{name} matching query does not exist.")
+    shown = num if num < MAX_GET_RESULTS else f"more than {MAX_GET_RESULTS - 1}"
+    raise self.model.MultipleObjectsReturned(
+        f"get() returned more than one {name} -- it returned {shown}!"
+    )
+
+
 def _name_like(fn, stock, name):
     # Manager methods are created via @wraps() on the QuerySet method;
     # introspection (and tests asserting __name__ parity) must see stock's.
@@ -2385,6 +2524,7 @@ def install_lazy():
     QuerySet.values_list = _name_like(mint_values_list, _STOCK_VALUES_LIST, "values_list")
     QuerySet.annotate = _name_like(mint_annotate, _STOCK_ANNOTATE, "annotate")
     QuerySet.alias = _name_like(mint_alias, _STOCK_ALIAS, "alias")
+    QuerySet.get = _name_like(mint_get, _STOCK_GET, "get")
 
 
 def uninstall_lazy():
@@ -2398,3 +2538,4 @@ def uninstall_lazy():
     QuerySet.values_list = _STOCK_VALUES_LIST
     QuerySet.annotate = _STOCK_ANNOTATE
     QuerySet.alias = _STOCK_ALIAS
+    QuerySet.get = _STOCK_GET

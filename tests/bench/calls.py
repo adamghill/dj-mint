@@ -86,10 +86,34 @@ def top_frames(fn, k=8):
         for event in (EV.PY_START, EV.PY_RESUME):
             mon.register_callback(TOOL, event, None)
         mon.free_tool_id(TOOL)
-    return [
-        (
-            n,
-            f"{c.co_filename.rsplit('/', 2)[-2]}/{c.co_filename.rsplit('/', 1)[-1]}:{c.co_firstlineno} {c.co_qualname}",
-        )
-        for c, n in seen.most_common(k)
-    ]
+    return [(n, _describe(c)) for c, n in seen.most_common(k)]
+
+
+def _describe(code):
+    parts = code.co_filename.replace("\\", "/").split("/")
+    return f"{'/'.join(parts[-2:])}:{code.co_firstlineno} {code.co_qualname}"
+
+
+def frames_by_module(fn):
+    """{"dj_mint/lazy.py": 41, "models/query.py": 12, ...}: where fn()'s Python frames live."""
+    from collections import Counter
+
+    mon = sys.monitoring
+    seen = Counter()
+
+    def py_start(code, offset):
+        parts = code.co_filename.replace("\\", "/").split("/")
+        seen["/".join(parts[-2:])] += 1
+
+    mon.use_tool_id(TOOL, "dj-mint-calls")
+    try:
+        mon.register_callback(TOOL, EV.PY_START, py_start)
+        mon.register_callback(TOOL, EV.PY_RESUME, py_start)
+        mon.set_events(TOOL, EV.PY_START | EV.PY_RESUME)
+        fn()
+    finally:
+        mon.set_events(TOOL, 0)
+        for event in (EV.PY_START, EV.PY_RESUME):
+            mon.register_callback(TOOL, event, None)
+        mon.free_tool_id(TOOL)
+    return dict(seen.most_common())

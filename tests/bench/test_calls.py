@@ -36,22 +36,23 @@ PER_ROW_CEILING = {
 
 # mint frames / stock frames of the fixed (per-query) part (measured ratio in the comment)
 FIXED_RATIO_CEILING = {
-    "list": 0.45,  # .34
-    "select_related": 0.40,  # .28
-    "values": 0.60,  # .51
-    "values_list": 0.70,  # .58
-    "iterator": 0.45,  # .34
-    "only": 0.70,  # .59
+    "list": 0.35,  # .24
+    "select_related": 0.30,  # .18
+    "values": 0.42,  # .32
+    "values_list": 0.46,  # .36
+    "iterator": 0.35,  # .24
+    "only": 0.70,  # .59 (only() is not a lazy op yet)
 }
-# Postgres iterator() declares a server-side cursor in both implementations (measured .62).
-POSTGRES_FIXED_RATIO_CEILING = {"iterator": 0.72}
+# Postgres: iterator() declares a server-side cursor in both implementations, and stock's
+# values_list conversion plan is costlier there, so the ratios differ per vendor.
+POSTGRES_FIXED_RATIO_CEILING = {"iterator": 0.72, "values_list": 0.57}  # measured .62 / .47
 QUERY_RATIO_CEILING = {
-    "get_pk": 0.93,  # .83
-    "filter_first": 0.70,  # .60
-    "filter_list_small": 0.45,  # .34
-    "count": 0.45,  # .32
-    "exists": 0.55,  # .46
-    "join_filter": 0.97,  # .87
+    "get_pk": 0.42,  # .32 (get() stays lazy: filter -> order_by() -> [:21])
+    "filter_first": 0.34,  # .24
+    "filter_list_small": 0.40,  # .30
+    "count": 0.37,  # .27
+    "exists": 0.49,  # .39
+    "join_filter": 0.36,  # .26
 }
 
 

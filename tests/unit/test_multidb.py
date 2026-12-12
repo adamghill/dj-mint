@@ -168,3 +168,54 @@ def test_router_changes_apply_to_a_warm_cache():
     assert plain == again == expected_plain
     assert routed_pks == expected_routed
     assert plain != routed_pks  # the guard: the two databases do answer differently
+
+
+class CountingRouter:
+    """Counts db_for_read calls: routers may log, meter or branch on every call."""
+
+    def __init__(self):
+        self.reads = 0
+
+    def db_for_read(self, model, **hints):
+        self.reads += 1
+
+    def db_for_write(self, model, **hints):
+        return None
+
+    def allow_relation(self, *a, **kw):
+        return True
+
+    def allow_migrate(self, *a, **kw):
+        return True
+
+
+ROUTER_CASES = {
+    "get": lambda: Book.objects.get(pk=3),
+    "get-missing": lambda: Book.objects.filter(pk=10**9).first(),
+    "first": lambda: Book.objects.filter(pages__gt=2).first(),
+    "last": lambda: Book.objects.filter(pages__gt=2).last(),
+    "list": lambda: list(Book.objects.filter(pages__gt=2)),
+    "values": lambda: list(Book.objects.filter(pages__gt=2).values("id")),
+    "ordered-slice": lambda: list(Book.objects.filter(pages__gt=2).order_by("pk")[:3]),
+    "count": lambda: Book.objects.filter(pages__gt=2).count(),
+    "exists": lambda: Book.objects.filter(pages__gt=2).exists(),
+    "iterator": lambda: list(Book.objects.filter(pages__gt=2).iterator()),
+    "refresh": lambda: Book.objects.filter(pk=3).first().refresh_from_db(),
+}
+
+
+@pytest.mark.parametrize("name", ROUTER_CASES)
+def test_router_is_not_consulted_more_often_than_stock(name):
+    def reads():
+        router = CountingRouter()
+        with override_settings(DATABASE_ROUTERS=[router]):
+            before = router.reads
+            ROUTER_CASES[name]()
+            return router.reads - before
+
+    with stock():
+        expected = reads()
+    # Never more often than stock (a router may log, meter or branch on each call; Django's own
+    # suite asserts `db_for_read` is called once). Fewer is harmless: iterator() asks once.
+    assert reads() <= expected  # cold: the first evaluation verifies against a real queryset
+    assert reads() <= expected  # warm

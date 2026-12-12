@@ -60,7 +60,7 @@ class Target:
     lookups: dict = field(default_factory=dict)  # filter path -> lookup suffixes (else default)
     selects: list = field(default_factory=list)
     prefetches: list = field(default_factory=list)
-    orderings: list = field(default_factory=lambda: [("pk",), ("-pk",)])
+    orderings: list = field(default_factory=lambda: [("pk",), ("-pk",), ()])
     only: list = field(default_factory=list)
     value_fields: tuple = ("id",)
     annotations: dict = field(default_factory=dict)  # name -> factory()
@@ -102,7 +102,7 @@ BOOK = Target(
     },
     selects=[("author",), ("author__profile",)],
     prefetches=[("author",)],
-    orderings=[("pk",), ("-pages",), ("title", "pk")],
+    orderings=[("pk",), ("-pages",), ("title", "pk"), ()],
     only=[("title",), ("pages", "title")],
     value_fields=("id", "title"),
     annotations={
@@ -167,7 +167,7 @@ GADGET = Target(
         ("parent__parent",),
     ],
     prefetches=[("tags",), ("children",), ("maker",)],
-    orderings=[("pk",), ("-price",), ("day", "pk"), ("-made", "slug")],
+    orderings=[("pk",), ("-price",), ("day", "pk"), ("-made", "slug"), ()],
     only=[("slug",), ("price", "made"), ("parent__slug",)],
     value_fields=("id", "slug", "price", "made", "span"),
     annotations={
@@ -237,7 +237,7 @@ if is_postgres():
             "attrs__has_any_keys": [["k", "zz"], ["zz"], ["j"]],
             "attrs__keys": [["k"], ["j", "k"], []],
         },
-        orderings=[("pk",), ("-name", "pk"), ("tags", "pk")],
+        orderings=[("pk",), ("-name", "pk"), ("tags", "pk"), ()],
         only=[("name",), ("tags", "attrs")],
         value_fields=("id", "name", "tags", "nums", "attrs"),
         annotations={"lit": lambda: Value(1), "up": lambda: Upper("name")},
@@ -272,6 +272,9 @@ TERMINALS = [
     "iterator",
     "first",
     "last",
+    "get",
+    "get_pk1",
+    "get_pk7",
     "aggregate",
     "values_annotate",
     "in_bulk",
@@ -403,7 +406,7 @@ def build_queryset(chain):
             qs = qs.distinct()
         else:  # order_by / select_related / prefetch_related / only / defer / reverse
             qs = getattr(qs, kind)(*arg)
-    if sl and term not in ("first", "last", "in_bulk"):
+    if sl and term not in ("first", "last", "in_bulk", "get", "get_pk1", "get_pk7"):
         qs = qs[sl[0] : sl[1]]
     return target, qs, tz
 
@@ -473,6 +476,12 @@ def _terminal(target, qs, term):
             return qs.first()
         case "last":
             return qs.last()
+        case "get":
+            return qs.get()
+        case "get_pk1":
+            return qs.get(pk=1)
+        case "get_pk7":
+            return qs.get(pk=7)
         case "aggregate":
             return qs.aggregate(**next(iter(target.aggregates.values()))())
         case "values_annotate":
@@ -500,6 +509,8 @@ def run(chain):
     except Exception as e:
         if os.environ.get("FUZZ_TRACE"):  # debugging aid: show where an outcome-by-type came from
             traceback.print_exc()
+        if type(e).__name__ in ("DoesNotExist", "MultipleObjectsReturned"):
+            return ("EXC", type(e).__name__, str(e)), []  # get(): the message is part of the API
         return ("EXC", type(e).__name__), []
     return out, [_CURSOR_NAME.sub("_django_curs_N", q["sql"]) for q in ctx.captured_queries]
 
