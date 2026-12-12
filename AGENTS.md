@@ -138,9 +138,19 @@ fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
 - **Unordered queries are nondeterministic on Postgres** (OFFSET windows, join plans after ANALYZE).
   `fuzz_helpers.differential` forgives a mismatch only when *stock disagrees with itself* on a rerun; never
   re-run the mint side (warm) to excuse a mismatch, that hides first-use bugs.
-- **Fuzzer blind spots.** Mutation-check every new fuzz target: the JSON/annotation-value tests catch a
-  `==`-keyed memo, but the FilteredRelation / `contains` tests did not fail under that mutation (a different
-  bug class); no FilteredRelation-specific mutation has been shown to be caught yet.
+- **Fuzzer teeth.** Every fuzz target has been mutation-checked: a `==`-keyed param memo is killed by the
+  JSON / annotation-value tests; recording a `FilteredRelation` as a lazy annotate op is killed by all six
+  `test_filtered_relation_*` tests plus the seeded chains. Removing `shape.py`'s `_filtered_relations` guard
+  alone is *not* detectable and is harmless: the execute path regenerates SQL from the live query, so FR
+  conditions missing from a shape key can't leak (the guards are defence in depth). Only the lazy layer
+  reuses cached SQL text, and only `lazy.py`'s FilteredRelation check keeps FR out of it.
+- **Frame gates can't see everything.** `tests/bench/test_forms.py` pins mint/stock Python frames for ~45
+  query forms (including the ones that fall back) on SQLite and Postgres. Wasted work that costs time but
+  few frames (e.g. nested `annotate` inside stock `values(**expr)`) needs a spy test instead
+  (`test_values_with_expressions_skips_the_lazy_annotate_path`).
+- **Cache-key helpers are on the hot path.** `_exact_expr_key` runs per evaluation; it caches its result on
+  the expression stamped with `id(obj)` (copies get new ids, so a `resolve_expression()` copy never
+  inherits a stale key). Keep leaf-type tests first in that function: the walk, not the dict lookup, is the cost.
 - **Instruction counts are noisy at startup scale** (~1e9 instr of interpreter startup vs ~1e5 per query):
   `instructions.py` runs the small config twice and marks a workload `reliable: false` when the delta is
   not 5x the run-to-run wobble; `--compare` skips unreliable entries.

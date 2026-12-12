@@ -144,3 +144,23 @@ def test_get_sql_matches_stock():
         mint = captured(CASES[name])
         with stock():
             assert mint == captured(CASES[name]), name
+
+
+def test_values_with_expressions_skips_the_lazy_annotate_path(monkeypatch):
+    """Stock values(**expr) calls self.annotate() internally. That nested call must go straight to
+    stock: recording a lazy annotate (and keying its expressions) only to have stock's `.query`
+    access realize it again was ~35% extra work per call, invisible to frame-count gates."""
+    from django.db.models import F
+
+    seen = []
+    original = lazy._lazy_annotate
+    monkeypatch.setattr(
+        lazy, "_lazy_annotate", lambda *a, **k: (seen.append(1), original(*a, **k))[1]
+    )
+    got = list(Book.objects.filter(pages__lt=5).values(t=F("title")))
+    assert not seen
+    with stock():
+        assert got == list(Book.objects.filter(pages__lt=5).values(t=F("title")))
+    # and the flag must not leak into the next, ordinary annotate
+    list(Book.objects.annotate(x=F("pages") + 1)[:1])
+    assert seen

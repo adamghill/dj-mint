@@ -22,6 +22,7 @@ from Django's own as_sql() on the miss.
 
 import copy
 import datetime
+import threading
 import warnings
 from decimal import Decimal
 from itertools import chain
@@ -1263,13 +1264,32 @@ def _exact_expr_key(obj):
     keying a memo on the expression object itself serves one literal's params for another's.
     Walk the identity and key every literal exactly instead. Raises TypeError for anything it
     can't key exactly (the memo then just skips)."""
+    cls = type(obj)
+    # The walk is the cost, and most nodes are the strings/ints/tuples of an identity: test
+    # those first, before the isinstance/hasattr probes meant for expression objects.
+    if cls in _EQ_EXACT:
+        return (cls, obj)
+    if cls is tuple or cls is list:
+        return (cls, tuple([_exact_expr_key(o) for o in obj]))
     if isinstance(obj, type | Field):  # classes, and model fields (hashed by field identity)
         return obj
     if hasattr(obj, "identity"):  # expressions, F, Q, When, ... - Django's constructor-args tuple
-        return (type(obj), _exact_expr_key(obj.identity))
-    if isinstance(obj, tuple | list):
-        return (type(obj), tuple(_exact_expr_key(o) for o in obj))
-    if hasattr(obj, "deconstruct") and hasattr(obj, "__class__") and not isinstance(obj, Model):
+        # One expression is keyed several times per evaluation (ops signature, annotation
+        # check, params memo), and the walk is the cost. Cache it on the object, stamped with
+        # the object's id: copy.copy() (resolve_expression() makes copies and then edits them)
+        # duplicates __dict__ but not the id, so a copy never inherits its source's key. Django
+        # caches `identity` itself on the instance the same way.
+        state = getattr(obj, "__dict__", None)
+        cached = state.get("_dj_mint_key") if state is not None else None
+        if cached is not None and cached[0] == id(obj):
+            return cached[1]
+        key = (cls, _exact_expr_key(obj.identity))
+        if state is not None:
+            state["_dj_mint_key"] = (id(obj), key)
+        return key
+    if isinstance(obj, tuple | list):  # namedtuple-ish subclasses
+        return (cls, tuple([_exact_expr_key(o) for o in obj]))
+    if hasattr(obj, "deconstruct") and not isinstance(obj, Model):
         path, args, kwargs = obj.deconstruct()  # F("x"), OrderBy-free leaf helpers
         return (path, _exact_expr_key(tuple(args)), _exact_expr_key(tuple(sorted(kwargs.items()))))
     return _param_vkey(obj)
@@ -1582,6 +1602,10 @@ def _single(lqs, kind, db, pins):
     stock call under QS_CAPTURE and verify lazily-derived params match
     Django's captured params. Mismatch → _LAZY_LEFT → materialize forever."""
     connection = connections[db]
+    if kind == "count" and _ops_sliced(lqs._lazy_ops):
+        # Sliced counts wrap in an aggregate subquery - stock machinery; no need to build a
+        # shape first just to find that out.
+        return STOCK_COUNT(_realize_pinned(lqs, db, pins))
     built = _lazy_built(lqs, connection, db)
     qs = None
     if built is _NO_SHAPE:
@@ -1934,7 +1958,7 @@ class LazyQuerySet(QuerySet):
             return _STOCK_VALUES(target, *fields, **expressions)
         if expressions:
             # values(**expr) annotates - out of lazy scope.
-            return _STOCK_VALUES(self._realize(), *fields, **expressions)
+            return _stock_values_expressions(self._realize(), fields, expressions)
         if _resolve_values_fields(self.model, fields) is None:
             return _STOCK_VALUES(self._realize(), *fields)
         lqs = LazyQuerySet(self._lazy_base, self._lazy_ops + (("values", fields),))
@@ -2166,7 +2190,25 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
     return LazyQuerySet(qs, (op,))
 
 
+# Stock values(**expressions) calls self.annotate(**expressions) internally. Left alone, that
+# lands in our patched annotate: it records a lazy annotate op, keys the expressions, and then
+# stock's `.query` access realizes it straight away - all wasted, and the result is the same
+# stock queryset. This flag makes that one nested annotate go straight to stock.
+_NESTED = threading.local()
+
+
+def _stock_values_expressions(target, fields, expressions):
+    _NESTED.stock_annotate = True
+    try:
+        return _STOCK_VALUES(target, *fields, **expressions)
+    finally:
+        _NESTED.stock_annotate = False
+
+
 def mint_annotate(self, *args, **kwargs):
+    if getattr(_NESTED, "stock_annotate", False):
+        _NESTED.stock_annotate = False  # only the immediate call; expressions may nest others
+        return _STOCK_ANNOTATE(self, *args, **kwargs)
     return _lazy_annotate(self, args, kwargs, True)
 
 
@@ -2475,8 +2517,10 @@ def _name_like(fn, stock, name):
 def mint_values(self, *fields, **expressions):
     if isinstance(self, LazyQuerySet):
         return self.values(*fields, **expressions)
-    if expressions or not _base_is_clean(self):
-        return _STOCK_VALUES(self, *fields, **expressions)
+    if expressions:
+        return _stock_values_expressions(self, fields, expressions)
+    if not _base_is_clean(self):
+        return _STOCK_VALUES(self, *fields)
     if _resolve_values_fields(self.model, fields) is None:
         return _STOCK_VALUES(self, *fields)
     lqs = LazyQuerySet(self, (("values", fields),))
