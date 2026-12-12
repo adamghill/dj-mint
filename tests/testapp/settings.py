@@ -64,3 +64,19 @@ def configure(installed_apps):
         DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
     )
     django.setup()
+
+
+def drop_leftover_tables(connection):
+    """Drop testapp tables a previous run left behind. The suites drop their own tables when they
+    finish, but a killed run never gets there, and every later run would fail on CREATE TABLE.
+    Only Postgres keeps anything between processes."""
+    if connection.vendor != "postgresql":
+        return
+    with connection.cursor() as cursor:
+        names = [
+            connection.ops.quote_name(name)
+            for name in connection.introspection.table_names(cursor)
+            if name.startswith("testapp_")
+        ]
+        if names:
+            cursor.execute(f"DROP TABLE {', '.join(names)} CASCADE")

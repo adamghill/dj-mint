@@ -16,7 +16,7 @@ Three things are measured separately:
 
 import pytest
 
-from testapp.settings import configure
+from testapp.settings import configure, drop_leftover_tables
 
 configure(["testapp"])  # NOT dj_mint: patch explicitly per test
 
@@ -35,6 +35,7 @@ def data(django_db_blocker):  # we create the schema ourselves; pytest-django mu
 
 
 def _populate():
+    drop_leftover_tables(connection)
     with connection.schema_editor() as ed:
         for m in (Tag, Author, Book):  # Author's M2M through table needs Tag (enforced on Postgres)
             ed.create_model(m)
