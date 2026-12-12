@@ -1,5 +1,10 @@
 """Global opt-in: patch Django's own iterables in place."""
 
+import sys
+
+from django.apps import apps
+from django.db.models import Model
+from django.db.models.fields import related_descriptors
 from django.db.models.query import (
     FlatValuesListIterable,
     ModelIterable,
@@ -7,6 +12,7 @@ from django.db.models.query import (
     ValuesIterable,
     ValuesListIterable,
 )
+from django.db.models.signals import class_prepared
 from django.db.models.sql.compiler import SQLCompiler
 
 from .iterables import (
@@ -19,6 +25,13 @@ from .iterables import (
     _fetch_all,
 )
 from .lazy import install_lazy, uninstall_lazy
+from .mode import (
+    cached_manager_classes,
+    stock_mode_manager_factory,
+    stock_mode_wrapper,
+    unwrap,
+    wrap_manager_class,
+)
 from .single import (
     STOCK_COUNT,
     STOCK_EXECUTE_SQL,
@@ -68,6 +81,59 @@ def install(lazy=True):
         install_lazy()
     else:
         uninstall_lazy()
+    # Writes are stock, and so is every queryset Django builds inside one (see mode.py).
+    for owner, name in WRITE_ENTRY_POINTS:
+        setattr(owner, name, stock_mode_wrapper(owner.__dict__[name]))
+    for module, name in RELATED_MANAGER_FACTORIES:
+        setattr(module, name, stock_mode_manager_factory(getattr(module, name)))
+    if not _wrap_generic_factory():
+        # contenttypes' fields module isn't loaded yet (install() ran from settings, before the
+        # app registry): wrap its factory as soon as it is, before any model can use it.
+        class_prepared.connect(_on_class_prepared, weak=False, dispatch_uid=_GENERIC_UID)
+    if apps.models_ready:  # before that, no descriptor can have built a manager class
+        for cls in cached_manager_classes():
+            wrap_manager_class(cls)
+
+
+# Django's write entry points (the async variants call these through sync_to_async).
+WRITE_ENTRY_POINTS = (
+    (Model, "save_base"),
+    (Model, "delete"),
+    (QuerySet, "update"),
+    (QuerySet, "_update"),
+    (QuerySet, "delete"),
+    (QuerySet, "_raw_delete"),
+    (QuerySet, "bulk_create"),
+    (QuerySet, "bulk_update"),
+)
+
+
+RELATED_MANAGER_FACTORIES = (
+    (related_descriptors, "create_reverse_many_to_one_manager"),
+    (related_descriptors, "create_forward_many_to_many_manager"),
+)
+# Generic relations' factory lives in a module that imports contenttypes' models, so it can only
+# be reached once something else has imported it: never import it here.
+_GENERIC_MODULE = "django.contrib.contenttypes.fields"
+_GENERIC_FACTORY = "create_generic_related_manager"
+_GENERIC_UID = "dj_mint.wrap_generic_related_manager"
+
+
+def _wrap_generic_factory(wrap=True):
+    """Wrap (or unwrap) the generic-relation manager factory if its module is loaded."""
+    module = sys.modules.get(_GENERIC_MODULE)
+    if module is None:
+        return False
+    factory = getattr(module, _GENERIC_FACTORY)
+    setattr(
+        module, _GENERIC_FACTORY, stock_mode_manager_factory(factory) if wrap else unwrap(factory)
+    )
+    return True
+
+
+def _on_class_prepared(sender, **kwargs):
+    if _wrap_generic_factory():
+        class_prepared.disconnect(dispatch_uid=_GENERIC_UID)
 
 
 def uninstall():
@@ -79,3 +145,12 @@ def uninstall():
     QuerySet.count = STOCK_COUNT
     QuerySet.exists = STOCK_EXISTS
     uninstall_lazy()
+    for owner, name in WRITE_ENTRY_POINTS:
+        setattr(owner, name, unwrap(owner.__dict__[name]))
+    for module, name in RELATED_MANAGER_FACTORIES:
+        setattr(module, name, unwrap(getattr(module, name)))
+    class_prepared.disconnect(dispatch_uid=_GENERIC_UID)
+    _wrap_generic_factory(wrap=False)
+    if apps.models_ready:
+        for cls in cached_manager_classes():
+            wrap_manager_class(cls, wrap=False)

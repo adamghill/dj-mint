@@ -162,11 +162,13 @@ def _related_author():
 
 
 REGRESSIONS = {
-    # writes: step 4 (writes are always stock)
-    "save": (_save, 1.14),  # 1.10 sqlite / 1.08 pg
-    "update": (_update, 1.13),  # 1.09 sqlite / 1.07 pg
-    "delete": (_delete, 1.13),  # 1.09 sqlite / 1.08 pg
-    # read terminals that fall back: step 4
+    # Writes run stock (mode.py): save() pays only the stock-mode gates. A write at the end of a
+    # lazy chain (filter().update()) also pays for recording the filter, which the write then
+    # replays onto a real queryset; cheaper recording (step 7) is what moves these two.
+    "save": (_save, 1.06),  # 1.02 sqlite / 1.02 pg
+    "update": (_update, 1.12),  # 1.08 sqlite / 1.07 pg
+    "delete": (_delete, 1.13),  # 1.09 sqlite / 1.07 pg
+    # read terminals that fall back: handed to the real queryset in one step (lazy._realized_call)
     "filter().aggregate()": (
         lambda: B.filter(pages__lt=500).aggregate(m=Max("pages")),
         1.11,

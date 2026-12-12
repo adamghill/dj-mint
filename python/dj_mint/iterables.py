@@ -40,6 +40,7 @@ from .execute import (
     execute_native,
 )
 from .hydration import hydrate_py, hydrate_rust, state_proto
+from .mode import MODE
 from .shape import shaped_compile
 from .specs import flat_query_plan, plain_root_columns, root_spec, tree_query_plan
 
@@ -118,6 +119,8 @@ class HydrateOnlyPyModelIterable(HydrateOnlyModelIterable):
 def model_plan(iterable):
     """(spec, plan, compiler, compiled) for a model read, a fallback reason
     string, or None when the query can't match any rows."""
+    if MODE.depth:
+        return "stock mode"
     qs = iterable.queryset
     if reason := ineligible_reason(qs, allow_select_related=True, allow_annotations=True):
         return reason
@@ -232,6 +235,8 @@ def values_plan(iterable, kind):
     """(keys, plan, compiler, compiled) for a values() read, "fallback" when
     the conversion plan can't reproduce apply_converters(), or None when the
     query can't match any rows."""
+    if MODE.depth:
+        return "stock mode"
     qs = iterable.queryset
     db = qs.db  # once: qs.db asks the router, and stock asks it once per evaluation
     if (hit := shaped_compile(qs.query, db)) is not None:
@@ -366,6 +371,8 @@ def _fetch_all(self):
     this Django's stock _fetch_all() constructs it, so cursor semantics
     (server-side chunked reads on versions that use them) are unchanged.
     """
+    if MODE.depth:
+        return STOCK_FETCH_ALL(self)
     if self._result_cache is None:
         if _FETCH_ALL_CHUNKED:
             iterable = self._iterable_class(self, chunked_fetch=True)

@@ -86,6 +86,14 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
 
 ## Invariants (break these and results go silently wrong)
 
+- **dj-mint only serves reads.** Any method that writes runs stock, and so does every
+  queryset Django builds while it runs (`_do_update`'s `filter(pk=..)`, the deletion Collector's cascade
+  reads, a related manager's lookups): `mode.py` wraps the write entry points (`patching.WRITE_ENTRY_POINTS`,
+  related-manager `add/remove/clear/set/create`) and every patched read entry checks `MODE.depth` first.
+  The goal for writes is *no slower than stock*, never faster: don't add a write fast path.
+  (`select_for_update()` reads stay on the read path: same rows, and stock would be slower.)
+  `tests/unit/test_writes_are_stock.py` fails if any other dj_mint code runs inside a write.
+
 - **Cache keys must contain everything that changes the SQL *or the params*, and value keys must
   be exact.** `==`/hash is not exact: `1 == 1.0 == True`, `Decimal("1") == Decimal("1.0")`,
   `0.0 == -0.0`, yet they prepare to different params. Key on `(type, repr)` - see
@@ -176,6 +184,11 @@ fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
 - **Instruction counts are noisy at startup scale** (~1e9 instr of interpreter startup vs ~1e5 per query):
   `instructions.py` runs the small config twice and marks a workload `reliable: false` when the delta is
   not 5x the run-to-run wobble; `--compare` skips unreliable entries.
+
+- **Django caches classes built at first use.** A relation descriptor caches its manager class
+  (`related_manager_cls`); one built before `install()` came from the unwrapped factory, so wrapping the factory
+  alone missed it (reverse-FK `add()`/`set()` ran mint code inside the write). `install()` also wraps the classes
+  already cached (`mode.cached_manager_classes`), and `uninstall()` unwraps them.
 
 ## Debugging a wrong result
 

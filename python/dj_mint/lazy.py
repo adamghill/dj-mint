@@ -67,6 +67,7 @@ from .iterables import (
     model_plan,
     values_plan,
 )
+from .mode import MODE
 from .shape import (
     BAD_DETAIL,
     column_sig,
@@ -1811,6 +1812,29 @@ def _single(lqs, kind, db, pins):
     return qs.count() if kind == "count" else qs.exists()
 
 
+def _realized_call(name, sync=()):
+    """A LazyQuerySet method that hands the call to the realized queryset in one step.
+
+    Inherited, `QuerySet.update()` (say) runs against the LazyQuerySet: every `self.query`,
+    `self._chain()` and attribute write goes through the lazy indirection on its way to the
+    real queryset, which made chains ending in a write slower than stock. `sync` names the
+    attributes stock sets on `self` (update() sets _for_write, clears _result_cache) - copied
+    back so the lazy queryset is left exactly as stock leaves its own.
+    """
+
+    def method(self, *args, **kwargs):
+        target = self._realize()
+        result = getattr(QuerySet, name)(target, *args, **kwargs)
+        for attr in sync:
+            object.__setattr__(self, attr, getattr(target, attr))
+        return result
+
+    method.__name__ = name
+    method.__qualname__ = f"LazyQuerySet.{name}"
+    method.__doc__ = getattr(QuerySet, name).__doc__
+    return method
+
+
 class LazyQuerySet(QuerySet):
     """A QuerySet that records whitelisted ops instead of building a Query.
 
@@ -2041,6 +2065,8 @@ class LazyQuerySet(QuerySet):
         return bool(order_by or (default_ordering and not has_group_by and model._meta.ordering))
 
     def _fetch_all(self):
+        if MODE.depth:
+            self._realize()  # stock mode (writes): every path below then defers to stock
         if self._result_cache is None:
             # Once materialized (or externally mutated through .query), the
             # realized queryset is authoritative.
@@ -2056,6 +2082,8 @@ class LazyQuerySet(QuerySet):
             self._prefetch_related_objects()
 
     def iterator(self, chunk_size=None):
+        if MODE.depth:
+            self._realize()  # stock mode (writes): every path below then defers to stock
         if chunk_size is None:
             if self._prefetch_related_lookups:
                 raise ValueError(
@@ -2075,6 +2103,8 @@ class LazyQuerySet(QuerySet):
         return self._realize().iterator(chunk_size)
 
     def count(self):
+        if MODE.depth:
+            self._realize()  # stock mode (writes): every path below then defers to stock
         if self._result_cache is not None:
             return len(self._result_cache)
         if self._realized is None:
@@ -2082,6 +2112,8 @@ class LazyQuerySet(QuerySet):
         return self._realized.count()
 
     def exists(self):
+        if MODE.depth:
+            self._realize()  # stock mode (writes): every path below then defers to stock
         if self._result_cache is not None:
             return bool(self._result_cache)
         if self._realized is None:
@@ -2089,6 +2121,8 @@ class LazyQuerySet(QuerySet):
         return self._realized.exists()
 
     def values(self, *fields, **expressions):
+        if MODE.depth:
+            self._realize()  # stock mode (writes): every path below then defers to stock
         if self._realized is not None:
             return _STOCK_VALUES(self._realize(), *fields, **expressions)
         if not self._cloning_enabled:
@@ -2107,6 +2141,8 @@ class LazyQuerySet(QuerySet):
         return lqs
 
     def values_list(self, *fields, flat=False, named=False):
+        if MODE.depth:
+            self._realize()  # stock mode (writes): every path below then defers to stock
         if flat and named:
             raise TypeError("'flat' and 'named' can't be used together.")
         if flat and len(fields) != 1:
@@ -2137,6 +2173,8 @@ class LazyQuerySet(QuerySet):
         return lqs
 
     def select_related(self, *fields):
+        if MODE.depth:
+            self._realize()  # stock mode (writes): every path below then defers to stock
         # select_related() is allowed after slicing (unlike filter/order_by).
         if not self._cloning_enabled:
             q = self.query
@@ -2156,7 +2194,21 @@ class LazyQuerySet(QuerySet):
         op = ("sr_clear",) if fields == (None,) else ("select_related", tuple(fields))
         return LazyQuerySet(self._lazy_base, self._lazy_ops + (op,))
 
+    # Writes (always stock: see mode.py) and terminals the lazy layer never serves.
+    update = _realized_call("update", sync=("_for_write", "_result_cache"))
+    _update = _realized_call("_update", sync=("_result_cache",))
+    delete = _realized_call("delete", sync=("_result_cache",))
+    _raw_delete = _realized_call("_raw_delete")
+    select_for_update = _realized_call("select_for_update")
+    aggregate = _realized_call("aggregate")
+    union = _realized_call("union")
+    intersection = _realized_call("intersection")
+    difference = _realized_call("difference")
+    extra = _realized_call("extra")
+
     def all(self):
+        if MODE.depth:
+            self._realize()  # stock mode (writes): every path below then defers to stock
         if self._realized is None:
             return LazyQuerySet(self._lazy_base, self._lazy_ops)
         return self._realized.all()
@@ -2189,6 +2241,8 @@ class LazyQuerySet(QuerySet):
 
     def first(self):
         """Return the first object of a query or None if no match is found."""
+        if MODE.depth:
+            self._realize()  # stock mode (writes): every path below then defers to stock
         target = self._first_last_target()
         if target is None:
             return _STOCK_FIRST(self)
@@ -2198,6 +2252,8 @@ class LazyQuerySet(QuerySet):
 
     def last(self):
         """Return the last object of a query or None if no match is found."""
+        if MODE.depth:
+            self._realize()  # stock mode (writes): every path below then defers to stock
         target = self._first_last_target()
         if target is None:
             return _STOCK_LAST(self)
@@ -2206,6 +2262,8 @@ class LazyQuerySet(QuerySet):
             return obj
 
     def __getitem__(self, k):
+        if MODE.depth:
+            self._realize()  # stock mode (writes): every path below then defers to stock
         if not isinstance(k, (int, slice)):
             raise TypeError(f"QuerySet indices must be integers or slices, not {type(k).__name__}.")
         if (isinstance(k, int) and k < 0) or (
@@ -2237,11 +2295,20 @@ class LazyQuerySet(QuerySet):
         return self._realize().__deepcopy__(memo)
 
 
+def _in_stock_mode(stock, qs, *args, **kwargs):
+    """`stock(qs, ...)` on a real queryset: a builder called in stock mode (inside a write)."""
+    return stock(qs._realize() if isinstance(qs, LazyQuerySet) else qs, *args, **kwargs)
+
+
 def mint_filter(self, *args, **kwargs):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_FILTER, self, *args, **kwargs)
     return _lazy_or_stock(self, "filter", _STOCK_FILTER, args, kwargs)
 
 
 def mint_exclude(self, *args, **kwargs):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_EXCLUDE, self, *args, **kwargs)
     return _lazy_or_stock(self, "exclude", _STOCK_EXCLUDE, args, kwargs)
 
 
@@ -2351,6 +2418,8 @@ def _stock_values_expressions(target, fields, expressions):
 
 
 def mint_annotate(self, *args, **kwargs):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_ANNOTATE, self, *args, **kwargs)
     if getattr(_NESTED, "stock_annotate", False):
         _NESTED.stock_annotate = False  # only the immediate call; expressions may nest others
         return _STOCK_ANNOTATE(self, *args, **kwargs)
@@ -2358,6 +2427,8 @@ def mint_annotate(self, *args, **kwargs):
 
 
 def mint_alias(self, *args, **kwargs):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_ALIAS, self, *args, **kwargs)
     return _lazy_annotate(self, args, kwargs, False)
 
 
@@ -2523,6 +2594,8 @@ def _lazy_annotate(qs, args, kwargs, select):
 
 
 def mint_order_by(self, *field_names):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_ORDER_BY, self, *field_names)
     if isinstance(self, LazyQuerySet):
         if not getattr(self, "_cloning_enabled", True):
             # Mutate self like stock's no-clone _chain().
@@ -2568,6 +2641,8 @@ def _order_fields_lazy_ok(qs, field_names):
 
 
 def mint_select_related(self, *fields):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_SELECT_RELATED, self, *fields)
     if isinstance(self, LazyQuerySet):
         return LazyQuerySet.select_related(self, *fields)
     if not getattr(self, "_cloning_enabled", True):
@@ -2582,6 +2657,8 @@ def mint_select_related(self, *fields):
 
 
 def mint_reverse(self):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_REVERSE, self)
     if isinstance(self, LazyQuerySet):
         if not getattr(self, "_cloning_enabled", True):
             if _ops_sliced(self._lazy_ops):
@@ -2601,6 +2678,8 @@ def mint_reverse(self):
 
 
 def mint_distinct(self, *field_names):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_DISTINCT, self, *field_names)
     if field_names:
         return _STOCK_DISTINCT(self, *field_names)
     if isinstance(self, LazyQuerySet):
@@ -2650,16 +2729,22 @@ def _deferrable(qs, kind, name):
 
 
 def mint_only(self, *fields):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_ONLY, self, *fields)
     return _deferral(self, "only", fields, _STOCK_ONLY)
 
 
 def mint_defer(self, *fields):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_DEFER, self, *fields)
     return _deferral(self, "defer", fields, _STOCK_DEFER)
 
 
 def mint_prefetch_related(self, *lookups):
     """prefetch_related() never touches the Query - it only appends to the queryset's lookups,
     which run after the rows are fetched - so it is a lazy op the shape build ignores."""
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_PREFETCH, self, *lookups)
     if lookups != (None,) and not (
         lookups and all(isinstance(n, (str, Prefetch)) for n in lookups)
     ):
@@ -2680,6 +2765,8 @@ def mint_prefetch_related(self, *lookups):
 
 
 def mint_getitem(self, k):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_GETITEM, self, k)
     if isinstance(self, LazyQuerySet):
         return LazyQuerySet.__getitem__(self, k)
     if not isinstance(k, (int, slice)) or self._result_cache is not None:
@@ -2719,6 +2806,8 @@ def _lazy_get_clone(qs, args, kwargs):
 
 
 def mint_get(self, *args, **kwargs):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_GET, self, *args, **kwargs)
     clone = _lazy_get_clone(self, args, kwargs)
     if clone is None:
         return _STOCK_GET(self, *args, **kwargs)
@@ -2744,6 +2833,8 @@ def _name_like(fn, stock, name):
 
 
 def mint_values(self, *fields, **expressions):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_VALUES, self, *fields, **expressions)
     if isinstance(self, LazyQuerySet):
         return self.values(*fields, **expressions)
     if expressions:
@@ -2759,6 +2850,8 @@ def mint_values(self, *fields, **expressions):
 
 
 def mint_values_list(self, *fields, flat=False, named=False):
+    if MODE.depth:
+        return _in_stock_mode(_STOCK_VALUES_LIST, self, *fields, flat=flat, named=named)
     if flat and named:
         raise TypeError("'flat' and 'named' can't be used together.")
     if flat and len(fields) != 1:
