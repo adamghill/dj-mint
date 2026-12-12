@@ -95,6 +95,8 @@ _STOCK_VALUES = QuerySet.values
 _STOCK_VALUES_LIST = QuerySet.values_list
 _STOCK_REVERSE = QuerySet.reverse
 _STOCK_DISTINCT = QuerySet.distinct
+_STOCK_ONLY = QuerySet.only
+_STOCK_DEFER = QuerySet.defer
 _STOCK_GETITEM = QuerySet.__getitem__
 _STOCK_ANNOTATE = QuerySet.annotate
 _STOCK_ALIAS = QuerySet.alias
@@ -866,6 +868,7 @@ def _lazy_build(lqs, connection):
     standard_ordering = True
     low, high = 0, None
     distinct = False
+    deferred = (frozenset(), True)
     # Join bookkeeping mirrors the real Query's pre-compile state:
     # - _lookup_joins is ASSIGNED (not accumulated) inside solve_lookup_type,
     #   once per kwarg - the last leaf-bearing kwarg's tables win.
@@ -926,12 +929,19 @@ def _lazy_build(lqs, connection):
             standard_ordering = not standard_ordering
         elif kind == "distinct":
             distinct = True
+        elif kind == "only" or kind == "defer":
+            if deferred != (frozenset(), True):
+                return _NO_SHAPE  # a second deferral merges with the first: stock's job
+            pk = lqs.model._meta.pk.name
+            names = frozenset(pk if n == "pk" else n for n in op[1])
+            deferred = (names, False) if kind == "only" else (names, True)
         elif kind == "slice":
             low, high = _apply_limits(low, high, op[1], op[2])
         elif kind == "values" or kind == "values_list":
             fields = op[1]
             # set_values() rebinds everything: later ops replace earlier.
             default_cols = False
+            deferred = (frozenset(), True)
             values_select = fields or tuple(f.attname for f in lqs.model._meta.concrete_fields)
             selected = tuple(fields) if fields else None
             vkind = (
@@ -987,7 +997,7 @@ def _lazy_build(lqs, connection):
         default_cols,
         values_select,
         selected,
-        (frozenset(), True),  # deferred_loading
+        deferred,  # deferred_loading
         joined,  # _lookup_joins
         frozenset(used),  # used_aliases
         frozenset(),  # external_aliases
@@ -1833,6 +1843,10 @@ class LazyQuerySet(QuerySet):
                     qs = _STOCK_REVERSE(qs)
                 elif kind == "distinct":
                     qs = _STOCK_DISTINCT(qs)
+                elif kind == "only":
+                    qs = _STOCK_ONLY(qs, *op[1])
+                elif kind == "defer":
+                    qs = _STOCK_DEFER(qs, *op[1])
                 elif kind == "values":
                     qs = _STOCK_VALUES(qs, *op[1])
                 elif kind == "values_list":
@@ -2479,6 +2493,45 @@ def mint_distinct(self, *field_names):
     return _STOCK_DISTINCT(self)
 
 
+def _deferral(self, kind, names, stock):
+    """only()/defer() as a lazy op when the names are plain concrete fields and nothing else has
+    deferred yet (a second only()/defer() merges with the first: stock's job)."""
+    if not names or not all(_deferrable(self, kind, n) for n in names):
+        return stock(self, *names)
+    if isinstance(self, LazyQuerySet):
+        if (
+            self._realized is not None
+            or not getattr(self, "_cloning_enabled", True)
+            or self._fields is not None
+            or any(op[0] in ("only", "defer") for op in self._lazy_ops)
+        ):
+            return stock(self._realize() if self._realized is not None else self, *names)
+        return LazyQuerySet(self._lazy_base, self._lazy_ops + ((kind, tuple(names)),))
+    if _base_is_clean(self) and self._fields is None:
+        return LazyQuerySet(self, ((kind, tuple(names)),))
+    return stock(self, *names)
+
+
+def _deferrable(qs, kind, name):
+    if not isinstance(name, str) or LOOKUP_SEP in name:
+        return False
+    if name == "pk":
+        return kind == "only"  # defer("pk") is stock's job
+    try:
+        field = qs.model._meta.get_field(name)
+    except FieldDoesNotExist:
+        return False
+    return bool(field.concrete) and not field.many_to_many and field.name == name
+
+
+def mint_only(self, *fields):
+    return _deferral(self, "only", fields, _STOCK_ONLY)
+
+
+def mint_defer(self, *fields):
+    return _deferral(self, "defer", fields, _STOCK_DEFER)
+
+
 def mint_getitem(self, k):
     if isinstance(self, LazyQuerySet):
         return LazyQuerySet.__getitem__(self, k)
@@ -2590,6 +2643,8 @@ def install_lazy():
     QuerySet.order_by = _name_like(mint_order_by, _STOCK_ORDER_BY, "order_by")
     QuerySet.reverse = _name_like(mint_reverse, _STOCK_REVERSE, "reverse")
     QuerySet.distinct = _name_like(mint_distinct, _STOCK_DISTINCT, "distinct")
+    QuerySet.only = _name_like(mint_only, _STOCK_ONLY, "only")
+    QuerySet.defer = _name_like(mint_defer, _STOCK_DEFER, "defer")
     QuerySet.__getitem__ = _name_like(mint_getitem, _STOCK_GETITEM, "__getitem__")
     QuerySet.select_related = _name_like(
         mint_select_related, _STOCK_SELECT_RELATED, "select_related"
@@ -2607,6 +2662,8 @@ def uninstall_lazy():
     QuerySet.order_by = _STOCK_ORDER_BY
     QuerySet.reverse = _STOCK_REVERSE
     QuerySet.distinct = _STOCK_DISTINCT
+    QuerySet.only = _STOCK_ONLY
+    QuerySet.defer = _STOCK_DEFER
     QuerySet.__getitem__ = _STOCK_GETITEM
     QuerySet.select_related = _STOCK_SELECT_RELATED
     QuerySet.values = _STOCK_VALUES

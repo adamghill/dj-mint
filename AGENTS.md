@@ -49,6 +49,11 @@ Runtime switches: `DJ_MINT = {"ENABLED": False}` in Django settings makes the ap
 returns cache sizes and fallback counts (`apps.py`, `stats.py`). It deliberately has no hit counters:
 a counter on every query costs more than it tells you.
 
+Lazy ops recorded today: filter, exclude, order_by, reverse, slice, values, values_list,
+select_related, annotate/alias, distinct (no fields), only/defer (one deferral per chain, plain
+concrete fields). `count()`/`exists()` on a distinct chain go to stock because their cache keys
+omit DISTINCT. Anything else realizes a real Query.
+
 ## Architecture (three layers, each independently disable-able in principle)
 
 1. **Rust hydration** (`src/`). `ffi` raw CPython calls -> `convert` (per-column `Plan`/`ParsedPlan`)
