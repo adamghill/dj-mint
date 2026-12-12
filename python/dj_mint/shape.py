@@ -38,6 +38,8 @@ from django.db.models.expressions import (
     Value,
     When,
 )
+from django.db.models.fields.related import ForeignObject
+from django.db.models.fields.reverse_related import ForeignObjectRel
 from django.db.models.lookups import In, IntegerFieldOverflow, IsNull, Lookup, Transform
 from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.where import WhereNode
@@ -230,6 +232,35 @@ def sr_sig(select_related):
     return select_related
 
 
+def plain_join_field(join_field):
+    """True when join_field's JOIN condition is just its join columns.
+
+    A relation may add its own condition to the ON clause (`get_extra_restriction()`:
+    GenericRelation's content type, a custom ForeignObject's StartsWith). join_spec() keys a join
+    by its columns only, so two such relations over the same columns - even with no columns at
+    all - would share one cached SQL text. A reverse rel delegates to its field."""
+    if isinstance(join_field, ForeignObjectRel):
+        if type(join_field).get_extra_restriction is not ForeignObjectRel.get_extra_restriction:
+            return False
+        join_field = join_field.field
+    restriction = getattr(type(join_field), "get_extra_restriction", None)
+    return restriction is ForeignObject.get_extra_restriction
+
+
+def plain_joins(query):
+    """Every alias_map entry is the base table or a Join that join_spec() fully keys."""
+    for join in query.alias_map.values():
+        if type(join) is BaseTable:
+            continue
+        if (
+            not isinstance(join, Join)
+            or join.filtered_relation
+            or not plain_join_field(join.join_field)
+        ):
+            return False
+    return True
+
+
 def join_spec(query):
     """(alias, parent_alias, join_type, join_cols) per alias_map entry - the
     JOIN conditions distinguish same-table-different-column joins
@@ -281,11 +312,11 @@ def query_shape(query, connection):
     # alias_map may list tables that were joined for bookkeeping but never
     # Every alias_map entry is fully keyed by join_spec() below - alias,
     # parent, join type and ON columns. What must stay out is a join whose
-    # semantics the key can't see: filtered relations (custom ON clauses)
-    # and non-Join/BaseTable entries (subquery machinery).
-    for join in query.alias_map.values():
-        if not isinstance(join, (BaseTable, Join)) or getattr(join, "filtered_relation", None):
-            return None
+    # semantics the key can't see: filtered relations and relations with their own
+    # restriction (custom ON clauses, plain_join_field) and non-Join/BaseTable
+    # entries (subquery machinery).
+    if not plain_joins(query):
+        return None
     where = where_sig(query.where, base_table, connection, query.alias_map)
     if where is None:
         return None

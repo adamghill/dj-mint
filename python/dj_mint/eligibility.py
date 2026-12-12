@@ -89,7 +89,9 @@ def fetch_mode(qs):
     return getattr(qs, "_fetch_mode", None)
 
 
-def ineligible_reason(qs, allow_select_related=False, allow_annotations=False):
+def ineligible_reason(
+    qs, allow_select_related=False, allow_annotations=False, allow_known_related=False
+):
     """Return why this queryset must use stock ModelIterable, or None if the fast path is safe."""
     model, query = qs.model, qs.query
     if reason := model_reason(model):
@@ -106,6 +108,6 @@ def ineligible_reason(qs, allow_select_related=False, allow_annotations=False):
         return "union/intersection/difference"
     if query.select or not query.default_cols:
         return "explicit select list"
-    if qs._known_related_objects:
+    if qs._known_related_objects and not allow_known_related:
         return "known related objects"
     return None

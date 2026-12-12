@@ -190,6 +190,15 @@ fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
   alone missed it (reverse-FK `add()`/`set()` ran mint code inside the write). `install()` also wraps the classes
   already cached (`mode.cached_manager_classes`), and `uninstall()` unwraps them.
 
+- **A JOIN's ON clause is more than its columns.** A relation can add its own condition
+  (`get_extra_restriction()`: GenericRelation's content type, a custom ForeignObject). `join_spec()` keys
+  joins by columns, so `shape.plain_joins()` refuses any join whose relation overrides it; without that,
+  `filter(ascendants=x)` then `filter(descendants=x)` (no join columns, opposite ON clauses) shared SQL.
+  Django's suite found it (`foreign_object.test_empty_join`); `tests/unit/test_join_restrictions.py` pins it.
+- **Related managers mirror stock's known-related step per Django version.** 6.1 skips a row whose FK
+  column is deferred; 5.2/6.0 load it (a query per row). `iterables._SKIP_DEFERRED_KNOWN` reads which from
+  stock's source. The fuzzer starts 20% of chains from a related manager (`fuzz_helpers.RELATED_ROOTS`).
+
 ## Debugging a wrong result
 
 1. Reproduce under `with stock():` vs mint; diff rows *and* `CaptureQueriesContext` SQL.

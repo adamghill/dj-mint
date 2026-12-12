@@ -27,6 +27,10 @@ def _for_update():
 
 
 # name -> (callable, ceiling on mint_frames / stock_frames)
+def _related_author():
+    return A.order_by("pk").first()
+
+
 FORMS = {
     "all": (lambda: list(B.filter(pk__lte=2)), 0.47),  # 0.30 sqlite / 0.40 pg
     "filter": (lambda: list(B.filter(pages=3)), 0.48),  # 0.31 sqlite / 0.41 pg
@@ -115,6 +119,15 @@ FORMS = {
         lambda: list(B.filter(pages__gt=1).select_related("author").order_by("-pk")[:5]),
         0.35,
     ),
+    # related managers (`_known_related_objects`): hydrated natively, owner attached per row.
+    "related manager all": (
+        lambda: list(_related_author().books.all()[:3]),
+        0.68,
+    ),  # 0.55 sqlite / 0.62 pg
+    "related manager filter": (
+        lambda: list(_related_author().books.filter(pages__lt=30)),
+        0.75,
+    ),  # 0.64 sqlite / 0.69 pg
     # --- known fallbacks: correct, served by stock, and not allowed to get costlier ---
     "values(alias=F)": (
         lambda: list(B.filter(pages__lt=3).values(t=F("title"))),
@@ -157,10 +170,6 @@ def _delete():
         B.filter(pages=-1).delete()
 
 
-def _related_author():
-    return A.order_by("pk").first()
-
-
 REGRESSIONS = {
     # Writes run stock (mode.py): save() pays only the stock-mode gates. A write at the end of a
     # lazy chain (filter().update()) also pays for recording the filter, which the write then
@@ -194,16 +203,6 @@ REGRESSIONS = {
         lambda: A.annotate(n=Count("books")).exists(),
         1.19,
     ),  # 1.15 sqlite / 1.13 pg
-    # related managers: step 5. Fewer frames than stock but 0.96x wall-clock: the fallback costs
-    # time in C-level work frames don't see. scaling.py's related_manager workload gates the time.
-    "related manager all": (
-        lambda: list(_related_author().books.all()[:3]),
-        0.84,
-    ),  # 0.77 sqlite / 0.80 pg
-    "related manager filter": (
-        lambda: list(_related_author().books.filter(pages__lt=30)),
-        0.88,
-    ),  # 0.82 sqlite / 0.84 pg
     # subqueries: step 6
     "annotate Subquery": (
         lambda: list(
