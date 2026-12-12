@@ -26,6 +26,7 @@ from fuzz_helpers import (
     differential,
     random_chain,
     random_filter,
+    random_filter_like,
     random_q,
     run,
 )
@@ -392,4 +393,27 @@ def test_json_containment_and_key_lookups(terminal):
         {"doc__bb__startswith": "x"},
     ]
     bad = differential([([("filter", c)], None, terminal) for c in cases + cases[::-1]])
+    assert not bad, report(bad)
+
+
+@pytest.mark.parametrize("target", sorted(TARGETS))
+def test_in_lists_mutated_after_filter(target):
+    """Every __in option of every target, with the caller rewriting the list after filter():
+    stock captured it inside filter(), so the lazy chain must not see the rewrite. Each chain
+    runs cold and then warm (repeated), under every terminal."""
+    rnd = random.Random(7)
+    tgt = TARGETS[target]
+    head = [("target", target)] if target != "book" else []
+    chains = []
+    for key, _path, kind in tgt.options():
+        if kind != "in":
+            continue
+        _, before = random_filter_like(rnd, tgt, key)
+        _, after = random_filter_like(rnd, tgt, key)
+        for terminal in ("list", "count", "exists", "values"):
+            if terminal not in TERMINALS:
+                continue
+            chain = ([*head, ("filter_mutated", (key, before, after))], None, terminal)
+            chains += [chain, chain]
+    bad = differential(chains)
     assert not bad, report(bad)
