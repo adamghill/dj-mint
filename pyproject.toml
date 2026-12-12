@@ -24,6 +24,7 @@ dev = [
     "pytest-benchmark",
     "hypothesis>=6.100",
     "pytest-django>=4.9",
+    "tzdata",
     "psycopg[binary,pool]>=3.1",
 ]
 

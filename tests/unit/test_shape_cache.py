@@ -241,7 +241,7 @@ def test_q_args_negated_join_caches(monkeypatch):
 
 
 def test_json_key_transform_caches_and_hits(monkeypatch):
-    """doc__k resolves KeyTransform + KeyTransformExact: lhs params
+    r"""doc__k resolves KeyTransform + KeyTransformExact: lhs params
     ($\."k\") extract via compiler.compile so verify passes."""
     Book.objects.create(title="d", pages=1, doc={"k": 7})
     with stock():
@@ -812,7 +812,7 @@ def test_select_transform_sig_distinguishes_ctor_args():
     same = lhs_sig(Trunc(col, "day", output_field=DateTimeField()))
     assert same == day
     tz_a = lhs_sig(Extract(col, "year", tzinfo=__import__("zoneinfo").ZoneInfo("UTC")))
-    tz_b = lhs_sig(Extract(col, "year", tzinfo=__import__("zoneinfo").ZoneInfo("US/Central")))
+    tz_b = lhs_sig(Extract(col, "year", tzinfo=__import__("zoneinfo").ZoneInfo("America/Chicago")))
     assert tz_a is not None and tz_b is not None and tz_a != tz_b
 
 

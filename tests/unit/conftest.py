@@ -48,6 +48,13 @@ def _populate():
     if is_postgres():
         with connection.cursor() as cursor:
             cursor.execute("CREATE EXTENSION IF NOT EXISTS hstore")
+        # django.contrib.postgres registers the hstore adapters on `connection_created`, and only
+        # if the extension already exists - and caches the OID lookup per alias. On a fresh
+        # database the first connect found nothing, so drop that cache and reconnect.
+        from django.contrib.postgres import signals
+
+        signals.get_hstore_oids.cache_clear()
+        connection.close()
     with connection.schema_editor() as ed:
         for m in MODELS:
             ed.create_model(m)
