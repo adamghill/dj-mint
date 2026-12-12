@@ -581,6 +581,8 @@ def instance_state(obj, depth=3):
     peers = st.__dict__.get("peers")
     if peers is not None:
         peers = [None if (p := ref()) is None else p.pk for ref in peers]
+        if _ROW_ORDER_UNSPECIFIED:  # peers follow row order, which is then arbitrary
+            peers = sorted(peers, key=repr)
     return (type(obj).__name__, d, st.adding, st.db, cache, pre, mode, peers)
 
 
@@ -694,18 +696,22 @@ def _terminal(target, qs, term):
             return qs.in_bulk([1, 2, 3, 5])
         case "touch":
             # Load each row's first relation after the read: FETCH_PEERS batches it over the
-            # row's peers, FETCH_RAISE refuses, FETCH_ONE queries per row.
+            # row's peers, FETCH_RAISE refuses, FETCH_ONE queries per row. One (row, loaded) pair
+            # per row, so _canonical() can treat it like a row list. Without a total order the
+            # rows come back in any order on Postgres: touch them in pk order then, so the load
+            # queries don't follow the arbitrary row order.
             objs = list(qs)
             if target.touch is None:
                 return objs
-            loaded = []
-            for obj in objs:
+            order = sorted(objs, key=lambda o: o.pk) if _ROW_ORDER_UNSPECIFIED else objs
+            loaded = {}
+            for obj in order:
                 try:
                     rel = getattr(obj, target.touch)
-                    loaded.append(None if rel is None else rel.pk)
+                    loaded[id(obj)] = None if rel is None else rel.pk
                 except Exception as e:
-                    loaded.append(type(e).__name__)
-            return objs, loaded
+                    loaded[id(obj)] = type(e).__name__
+            return [(obj, loaded[id(obj)]) for obj in objs]
     raise AssertionError(term)
 
 
