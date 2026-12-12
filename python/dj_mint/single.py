@@ -151,7 +151,19 @@ def mint_execute_sql(
     query = self.query
     shape = _single_shape(query, self.connection)
     if shape is None:
-        return STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
+        cap = getattr(QS_CAPTURE, "current", None)
+        if cap is None or getattr(query, "inner_query", None) is None:
+            return STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
+        # A count() of a sliced queryset: its SQL wraps the sliced query in a subquery. Not
+        # cached here (there is no shape for the wrapper); run it as stock does, and hand the
+        # compiled SQL to the caller, which keys it by the source query's shape.
+        try:
+            sql, params = self.as_sql()
+            if not sql:
+                raise EmptyResultSet
+        except EmptyResultSet:
+            return None
+        return _run_single(self, sql, params, cap)
     key = (query.model, self.using, "single", shape)
     entry = SHAPE_CACHE.get(key)
     if entry is LEFT_TO_DJANGO:
@@ -185,8 +197,11 @@ def mint_execute_sql(
             SHAPE_CACHE.put(key, (sql, self.col_count))
         else:
             SHAPE_CACHE.put(key, LEFT_TO_DJANGO)
-    # execute_sql()'s SINGLE tail, unchanged.
-    cap = getattr(QS_CAPTURE, "current", None)
+    return _run_single(self, sql, params, getattr(QS_CAPTURE, "current", None))
+
+
+def _run_single(self, sql, params, cap):
+    """execute_sql()'s SINGLE tail, unchanged, after recording what ran for the caller."""
     if cap is not None:
         cap["sql"], cap["params"] = sql, params
     cursor = self.connection.cursor()
