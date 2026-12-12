@@ -15,6 +15,7 @@ Ceilings are the measured ratio plus ~0.1 headroom; tighten them when you make t
 Run `python tests/bench/scaling.py` for the matching wall-clock picture.
 """
 
+import gc
 from functools import partial
 
 import pytest
@@ -131,3 +132,10 @@ def test_counts_are_reproducible(data):
     make = sized_workloads()["list"]
     runs = {under("mint", partial(fit_calls, make))["py_a"] for _ in range(3)}
     assert len(runs) == 1, runs
+
+
+def test_measurements_run_with_the_garbage_collector_off():
+    seen = []
+    count_calls(lambda: seen.append(gc.isenabled()))
+    assert seen == [False]
+    assert gc.isenabled()
