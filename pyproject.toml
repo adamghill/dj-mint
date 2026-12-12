@@ -12,7 +12,9 @@ license = { text = "MIT" }
 authors = [{ name = "Adam Hill" }]
 dependencies = ["django>=5.2"]
 
-[project.optional-dependencies]
+# Development tools are a PEP 735 dependency group, not an extra: they never show up in the
+# published package's metadata, and `uv run` / `uv sync` install them by default.
+[dependency-groups]
 dev = [
     "maturin>=1.5,<2",
     "ruff",
@@ -20,6 +22,8 @@ dev = [
     "nox",
     "pytest",
     "pytest-benchmark",
+    "hypothesis>=6.100",
+    "pytest-django>=4.9",
     "psycopg[binary,pool]>=3.1",
 ]
 
@@ -27,6 +31,7 @@ dev = [
 python-source = "python"
 module-name = "dj_mint._djmint"
 features = ["pyo3/extension-module"]
+# Release wheels add `--features abi3` (one wheel per platform for every Python >= 3.11).
 
 [tool.pytest.ini_options]
 # tests/bench configures Django differently; run it separately: pytest tests/bench

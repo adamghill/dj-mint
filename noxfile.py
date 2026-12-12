@@ -27,7 +27,7 @@ _DJANGOS = sorted({d for v in _MATRIX.values() for d in v})
 def tests(session, django):
     if django not in _MATRIX[session.python]:
         session.skip(f"django {django} doesn't support python {session.python}")
-    session.install("maturin", django, "pytest", "psycopg[binary]")
+    session.install("maturin", django, "pytest", "pytest-django", "hypothesis", "psycopg[binary]")
     session.install("-e", ".")
     session.run("pytest", "tests/unit", *session.posargs)
 
@@ -36,7 +36,9 @@ def tests(session, django):
 def bench(session):
     """pytest-benchmark suite: per-workload stock-vs-mint benchmarks plus the
     fast-path eligibility catalog. --benchmark-compare for history."""
-    session.install("maturin", "django>=6.0", "pytest", "pytest-benchmark", "psycopg[binary]")
+    session.install(
+        "maturin", "django>=6.1", "pytest", "pytest-django", "pytest-benchmark", "psycopg[binary]"
+    )
     session.install("-e", ".")
     session.run("pytest", "tests/bench", "-v", "--benchmark-group-by=param:impl", *session.posargs)
 

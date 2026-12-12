@@ -13,19 +13,19 @@ fetch:
 
 # Build the Rust extension into the venv
 build:
-    uv run --all-extras maturin develop --release
+    uv run maturin develop --release
 
 # Run unit tests (in-memory SQLite)
 test *ARGS:
-    -uv run --all-extras pytest tests/unit {{ ARGS }}
+    uv run pytest tests/unit {{ ARGS }}
 
 # Run unit tests on Postgres (host via DJ_MINT_TEST_HOST, default /tmp socket)
 test-postgres DB="benchdb":
-    -DJ_MINT_TEST_DB=postgres:{{ DB }} uv run --all-extras pytest tests/unit
+    DJ_MINT_TEST_DB=postgres:{{ DB }} uv run pytest tests/unit
 
 # Run the full python x django matrix
 test-matrix:
-    -uv run --all-extras nox -s tests
+    uv run nox -s tests
 
 # Run Django's own test suite under dj_mint (clones the matching django
 # source once into .cache/; ARGS = modules, empty = full suite)
@@ -33,7 +33,7 @@ test-django-suite *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
     ROOT="{{ justfile_directory() }}"
-    VERSION=$(uv run --all-extras python -c "import django; print(django.get_version())")
+    VERSION=$(uv run python -c "import django; print(django.get_version())")
     SRC="$ROOT/.cache/django-$VERSION"
     if [ ! -d "$SRC/tests" ]; then
       git clone --depth 1 --branch "$VERSION" https://github.com/django/django "$SRC"
@@ -45,7 +45,7 @@ test-django-suite *ARGS:
     uv pip install -r "$SRC/tests/requirements/py3.txt" || true
     cd "$SRC/tests"
     set +e
-    uv run --project "$ROOT" --all-extras python runtests.py \
+    uv run --project "$ROOT" python runtests.py \
       --settings=djmint_sqlite --noinput {{ ARGS }} 2>&1 | tee mint.log
     MINT=${PIPESTATUS[0]}
     set -e
@@ -56,7 +56,7 @@ test-django-suite *ARGS:
       exit 1
     fi
     echo "--- failures found; running stock baseline ---"
-    uv run --project "$ROOT" --all-extras python runtests.py \
+    uv run --project "$ROOT" python runtests.py \
       --settings=test_sqlite --noinput {{ ARGS }} 2>&1 | tee baseline.log
     echo "baseline runtests exit=${PIPESTATUS[0]}"
     uv run --project "$ROOT" python "$ROOT/ci/compare_django_suite.py" \
@@ -64,33 +64,54 @@ test-django-suite *ARGS:
 
 # Run the benchmark suite
 bench *ARGS:
-    -uv run --all-extras pytest tests/bench --benchmark-only {{ ARGS }}
+    uv run pytest tests/bench --benchmark-only {{ ARGS }}
+
+# Fixed per-query cost vs per-row cost, stock vs mint (fit of t = a + b*n); --quick for a smoke run
+bench-scaling *ARGS:
+    uv run python tests/bench/scaling.py {{ ARGS }}
+
+# Deterministic gates: Python call counts per query / per row (exact; no timing noise)
+bench-calls:
+    uv run pytest tests/bench/test_calls.py tests/bench/test_scaling_tools.py --benchmark-disable
+
+# CPU instruction counts under callgrind (Linux + valgrind only)
+bench-instructions *ARGS:
+    uv run python tests/bench/instructions.py {{ ARGS }}
+
+# callgrind instruction counts inside a Linux container (valgrind doesn't run on Apple Silicon)
+bench-instructions-docker *ARGS:
+    docker build -q -t dj-mint-valgrind -f ci/valgrind.Dockerfile ci
+    docker run --rm -v "{{ justfile_directory() }}":/host:ro dj-mint-valgrind /host/ci/valgrind-run.sh {{ ARGS }}
+
+# The CI matrix (python x django) locally, via nox + uv. e.g. `just matrix`, `just matrix -s tests-3.13`
+matrix *ARGS="-s tests":
+    uvx nox {{ ARGS }}
 
 # Run benchmarks and compare to the last saved run
 bench-compare:
-    -uv run --all-extras pytest tests/bench --benchmark-only --benchmark-compare
+    uv run pytest tests/bench --benchmark-only --benchmark-compare
 
 # Run the stock-vs-mint comparison table
 bench-table *ARGS:
-    -uv run --all-extras python django_orm_bench.py {{ ARGS }}
+    uv run python django_orm_bench.py {{ ARGS }}
 
 # Same, with djox as a third column
 bench-djox *ARGS:
-    -uv run --all-extras --with djox python django_orm_bench.py --djox {{ ARGS }}
+    uv run --with djox python django_orm_bench.py --djox {{ ARGS }}
 
 # Lint Python
 lint:
-    -uv run --all-extras ruff check python tests
-    -uv run --all-extras ruff format --check python tests
+    uv run ruff check python tests
+    uv run ruff format --check python tests
 
 # Format Python
 fmt:
-    -uv run --all-extras ruff format python tests
-    -uv run --all-extras ruff check --fix python tests
+    uv run ruff format python tests
+    uv run ruff check --fix python tests
 
 # Check types
 type *ARGS="python":
-    -uv run --all-extras ty check {{ ARGS }}
+    uv run ty check {{ ARGS }}
 
 # Lint Rust
 rust:

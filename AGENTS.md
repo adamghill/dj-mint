@@ -1,0 +1,130 @@
+# AGENTS.md
+
+dj-mint is a Rust fast path for Django ORM reads. **The one rule: output must be identical to
+stock Django** (same rows, same SQL, same `_state`/`fields_cache`, same errors). Anything the
+fast path can't prove identical falls back to stock; a cache that guesses wrong is a
+correctness bug, not a performance bug.
+
+## Commands
+
+```bash
+maturin develop --release        # build the extension -> python/dj_mint/_djmint*.so
+                                 # RE-RUN after ANY src/*.rs change: tests import the compiled .so
+                                 # and nothing rebuilds it for you (a stale .so fails confusingly)
+pytest tests/unit                # ~25s, in-memory SQLite; DJ_MINT_TEST_DB=postgres:NAME for Postgres
+                                 # (leftover testapp_* tables from a crashed run make every test error: drop them)
+pytest tests/bench --benchmark-disable   # bench suite as a smoke test; separate invocation (see below)
+just bench-calls                 # exact gates: Python call counts per query / per row (no timing noise)
+just bench-scaling [--quick]     # fit t = a + b*n: fixed us/query vs us/row, stock vs mint
+                                 #   --json base.json / --compare base.json gate a quiet machine
+just bench-instructions          # callgrind instruction counts (Linux + valgrind only; CI: instructions.yml)
+HYPOTHESIS_PROFILE=thorough pytest tests/unit/test_fuzz.py   # long differential fuzz
+ruff check python tests && ruff format python tests
+cargo fmt --check && cargo clippy -- -D warnings
+just check                       # lint + ty + rust + tests (recipes no longer swallow failures)
+just test-django-suite queries lookup    # Django's own suite under dj_mint (clones into .cache/)
+```
+
+- `tests/unit` and `tests/bench` configure Django differently: **separate pytest invocations**.
+- pytest-django is installed, but only for its `settings`/`django_db_blocker` helpers: Django is set
+  up by `tests/testapp/settings.py::configure()` and the session `data` fixtures create the tables
+  themselves inside `django_db_blocker.unblock()` (pytest-django blocks DB access otherwise). Don't
+  switch tests to its `db` fixtures: they would run inside a transaction, which hides what the
+  cache/thread/multi-db tests exist to check.
+- Two aliases exist: `default` (SQLite shared-cache in-memory, so threads see one DB; or Postgres)
+  and `other` (always in-memory SQLite, so Postgres runs get a second *vendor*).
+- `tests/testapp/models.py::PgThing` (ArrayField/HStoreField) exists only on Postgres runs; the
+  `pgthing` fuzz target and `test_postgres_types.py` skip on SQLite.
+- Matrix: Django 5.2 / 6.0 / 6.1 all pass `tests/unit` (check with throwaway venvs; `uv venv` +
+  `uv pip install "django==5.2.*" pytest pytest-django hypothesis maturin`, then `maturin develop`).
+  Aggregate `get_source_expressions()` has a different layout on 5.2 (`shape.expr_sig`); anything
+  6.1-only must be guarded by `django.VERSION` (and `getattr(qs, "_cloning_enabled", True)`).
+- Python 3.11-3.14 x Django 5.2 / 6.0 / 6.1 (`nox -s tests`). Build needs `cargo`.
+
+## Architecture (three layers, each independently disable-able in principle)
+
+1. **Rust hydration** (`src/`). `ffi` raw CPython calls -> `convert` (per-column `Plan`/`ParsedPlan`)
+   -> `spec` (parsed column layouts) -> `emit` (rows -> model instances / dicts / tuples) ->
+   `fetch` / `iter` (the `cursor_iter` loop; `RowIter` for chunked reads). The Python side
+   decides eligibility; Rust only validates that specs are internally consistent.
+2. **Shape cache** (`shape.py`, `cache.py`, `execute.py`, `single.py`). Structurally identical
+   querysets (`filter(x=1)` / `filter(x=2)`) share one compile; params are re-derived by
+   `process_rhs()` and verified against Django's own on the *first* use of a shape.
+3. **Lazy querysets** (`lazy.py`, ~2.4k lines). `filter()/exclude()/order_by()/[a:b]/...` record ops
+   instead of building a `Query`; evaluation maps ops straight onto the shape cache. This
+   *reimplements* parts of Django's `names_to_path`, `trim_joins` and `JoinPromoter`.
+
+Data flow: `QuerySet.__iter__` -> `iterables.py` (`model_plan`/`values_plan`) -> `ineligible_reason()`
+-> shape-cache hit or compile -> `specs.py` + `conversion.py` plans (cached per connection) -> Rust.
+`install()` (called from `apps.py`) monkeypatches Django classes **in place** so class identity is
+preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
+
+## Invariants (break these and results go silently wrong)
+
+- **Cache keys must contain everything that changes the SQL *or the params*, and value keys must
+  be exact.** `==`/hash is not exact: `1 == 1.0 == True`, `Decimal("1") == Decimal("1.0")`,
+  `0.0 == -0.0`, yet they prepare to different params. Key on `(type, repr)` - see
+  `lazy._param_vkey`. (This exact mistake shipped once and returned wrong rows.)
+- **Classify values after `get_prep_value()`, never raw.** Django dedupes `IN` values and decides
+  `bool`-ness *after* prep: `[0, 0.0]` is 1 raw value but 2 placeholders on a CharField;
+  `flag=1`/`flag=0` are `True`/`False` and render as `WHERE flag` / `WHERE NOT flag` on Postgres.
+  `shape.lookup_detail(..., prepped=False)` does this for lazy (raw) values. Bugs of this kind only
+  show on some backends: run the fuzzer on Postgres too (`DJ_MINT_TEST_DB=postgres:NAME`).
+- First-use verification only checks the *first* values seen for a shape, so it cannot catch a
+  memo that conflates values. The differential fuzzer (`test_fuzz.py`) is what catches those.
+- Never read a mutable module global through `from x import _name` (it copies the value at import):
+  use an accessor (`conversion.plans_generation()`).
+- Never call Python from a Rust `Drop` (can run during `Py_Finalize`). `RowIter` closes its cursor
+  from the Python generator's `finally`.
+- Caches are bounded via `ShapeCache.put()` (evicts the oldest tenth). Don't write `d[k] = v` to a
+  cache or `clear()` it on overflow.
+- Fallback must be exact: when unsure, return `None`/`LEFT_TO_DJANGO` and let Django do it.
+- Global cache entries must not retain request data. `SHAPE_CACHE` entries and
+  `query._dj_mint_compile` hold `execute.detach_compiler(compiler)`: select layout, `klass_info`,
+  `col_count`, no where tree / params / literals. Storing the real compiler also creates a
+  `Query <-> compiler` reference cycle that Django's `test_select_related_memory_leak` flags. Add
+  a case to `tests/unit/test_retention.py` for any new cache.
+- The value-keyed memos in `lazy.py` (`ShapeCache(kind="memos")`) intentionally map *content* to
+  results, so they do hold literals until evicted. They are bounded; `cache.set_limits(memos=0)`
+  switches them off. Annotation memos are keyed by `_exact_expr_key` - never by the expression
+  object (`Value(1) == Value(1.0) == Value(True)` under `Expression.__eq__`).
+- `ShapeCache` writers take `.lock` (eviction iterates the dict); reads stay lock-free. Never
+  `del cache[k]` outside the lock.
+
+## Django internals this code depends on (re-audit on every Django release)
+
+`names_to_path`, `trim_joins`, `JoinPromoter` (reimplemented in `lazy.py`); the closures in
+`SQLCompiler.get_related_selections` (matched by *code object* in `specs._setter_codes`; a test
+fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
+`execute.compile_fingerprint`; `ModelState` fields (`hydration._build_state_proto`);
+`QuerySet._fetch_all`'s chunked-fetch detection (`iterables._FETCH_ALL_CHUNKED`);
+`ModelIterable`/`ValuesIterable` `__iter__` bodies (mirrored, not wrapped).
+`_PyDict_NewPresized` is a private CPython API (the `abi3` feature uses plain `PyDict::new`).
+
+## Conventions
+
+- Module boundaries: names used outside their module have no leading underscore; leading
+  underscore means module-private. Don't import underscored names across modules.
+- Tests compare against stock, not hand-written expectations: use
+  `helpers.assert_same_as_stock` / `with stock():` and `fuzz_helpers.differential`.
+- `conftest.py` clears `SHAPE_CACHE` before every test; tests asserting on compiles/hit counts
+  rely on it. Other memos in `lazy.py` are cleared on `setting_changed`.
+- New cacheable query form => add it to the fuzzer's field/lookup tables, not just a unit test.
+  `fuzz_helpers.TARGETS` (book / gadget / pgthing) hold the value pools. Random chains rarely build
+  the exact collision a bug needs (e.g. `IN [0, 0.0]`), so pin each found bug as its own test and
+  **mutation-check it**: reintroduce the bug and confirm the test fails (several first drafts of
+  mine passed with the bug present). Minimise a failing sweep by dropping earlier chains while the
+  mismatch persists - failures usually need a specific *sequence* of warm-cache queries.
+- `ConversionPlan.native` (a Rust `ParsedPlan`) is passed in place of `ops`; `helpers` is then ignored.
+- Rust: `Cargo.lock` pins `indexmap` 2.7.x (older stable cargo). `#[pyclass(frozen)]` + `Py<..>` fields
+  for anything cached on the Python side. Both default and `--features abi3` builds must pass clippy.
+- Don't commit `target/`, `.cache/`, `*.so` (already ignored).
+
+## Debugging a wrong result
+
+1. Reproduce under `with stock():` vs mint; diff rows *and* `CaptureQueriesContext` SQL.
+2. Run `tests/unit/fuzz_helpers.differential([chain, ...])` with the values involved.
+3. Suspect, in order: a memo/key that isn't exact (`lazy._PARAMS_MEMO`, `_BUILD_MEMO`, `_LEAF_MEMO`),
+   a shape key missing an input (`shape.query_shape`), a stale plan (`conversion` generation).
+4. `FUZZ_TRACE=1 pytest tests/unit/test_fuzz.py` prints the traceback behind each "EXC" outcome.
+5. `SHAPE_CACHE.clear()` + `lazy._forget_lazy_shapes()` to rule caching in or out.
