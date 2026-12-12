@@ -417,3 +417,21 @@ def test_in_lists_mutated_after_filter(target):
             chains += [chain, chain]
     bad = differential(chains)
     assert not bad, report(bad)
+
+
+def test_exact_expr_key_follows_live_lookup_state():
+    """Expression keys come from constructor args only where Django's own identity does
+    (Expression.identity). A Lookup's identity is its *live* lhs/rhs, which prep and
+    process_rhs() change after construction: two lookups built alike but holding different
+    rhs must not share a key."""
+    from django.db.models import F, Sum
+    from django.db.models.lookups import GreaterThan
+
+    from dj_mint.lazy import _exact_expr_key
+
+    a, b = GreaterThan(F("pages"), 1), GreaterThan(F("pages"), 1)
+    b.rhs = 2
+    assert _exact_expr_key(a) != _exact_expr_key(b)
+    # ...while constructor-identity expressions key by their args, distinct when they differ
+    assert _exact_expr_key(Sum("pages")) == _exact_expr_key(Sum("pages"))
+    assert _exact_expr_key(Sum("pages")) != _exact_expr_key(Sum("pages", distinct=True))

@@ -85,6 +85,8 @@ from .single import (
     UNEXTRACTABLE,
     fetch_one,
     prefix_params,
+    single_key,
+    stock_execute,
 )
 
 _STOCK_FILTER = QuerySet.filter
@@ -137,6 +139,7 @@ def _forget_lazy_shapes(**_details):
     _PARAM_COMPILERS.clear()
     _LEAF_MEMO.clear()
     _BUILD_MEMO.clear()
+    _ANN_SINGLE.clear()
     _ANN_PARAMS_MEMO.clear()
     _PARAMS_MEMO.clear()
     _PREFIX_MEMO.clear()
@@ -1320,6 +1323,9 @@ def _param_vkey(value):
     raise TypeError(f"cannot key {cls.__name__} exactly")
 
 
+_CTOR_IDENTITY = Expression.__dict__["identity"]
+
+
 def _exact_expr_key(obj):
     """Exact structural key for an expression (or a piece of its `identity`).
 
@@ -1337,7 +1343,9 @@ def _exact_expr_key(obj):
         return (cls, tuple([_exact_expr_key(o) for o in obj]))
     if isinstance(obj, type | Field):  # classes, and model fields (hashed by field identity)
         return obj
-    if hasattr(obj, "identity"):  # expressions, F, Q, When, ... - Django's constructor-args tuple
+    # The class, not the instance: hasattr() on the instance would compute the `identity`
+    # cached_property (an inspect.signature bind) just to answer the question.
+    if hasattr(cls, "identity"):  # expressions, Q, When, ... - Django's constructor-args tuple
         # One expression is keyed several times per evaluation (ops signature, annotation
         # check, params memo), and the walk is the cost. Cache it on the object, stamped with
         # the object's id: copy.copy() (resolve_expression() makes copies and then edits them)
@@ -1347,7 +1355,22 @@ def _exact_expr_key(obj):
         cached = state.get("_dj_mint_key") if state is not None else None
         if cached is not None and cached[0] == id(obj):
             return cached[1]
-        key = (cls, _exact_expr_key(obj.identity))
+        ctor = state.get("_constructor_args") if state is not None else None
+        if cls.identity is _CTOR_IDENTITY and type(ctor) is tuple and len(ctor) == 2:
+            # @deconstructible's record of the constructor call. Expression.identity is built
+            # from exactly these args, plus the signature's defaults bound through inspect (~6us
+            # per new expression): keying the args directly is at least as fine (Sum("x") and
+            # Sum("x", distinct=False) merely get two memo slots) and several times cheaper.
+            # Only for that identity: Lookup's is its live lhs/rhs, which prep and
+            # process_rhs() change after construction.
+            args, kwargs = ctor
+            key = (
+                cls,
+                _exact_expr_key(tuple(args)),
+                tuple([(k, _exact_expr_key(v)) for k, v in sorted(kwargs.items())]),
+            )
+        else:
+            key = (cls, _exact_expr_key(obj.identity))
         if state is not None:
             state["_dj_mint_key"] = (id(obj), key)
         return key
@@ -1656,6 +1679,11 @@ def _lazy_single(lqs, kind):
             qs._db = None
 
 
+# (model, db, kind, "annotated", lazy shape) -> LEFT_TO_DJANGO | True: whether count()/exists()
+# over an annotated chain of this shape is one mint_count()/mint_exists() can serve.
+_ANN_SINGLE = ShapeCache(kind="shapes")
+
+
 def _single(lqs, kind, db, pins):
     """count()/exists() on a lazy qs via the shape cache - no Query, no
     get_aggregation() clone, no as_sql() on a hit.
@@ -1663,6 +1691,17 @@ def _single(lqs, kind, db, pins):
     Miss: replay ops, verify lazy_shape[:8] == query_shape()[:8], run the
     stock call under QS_CAPTURE and verify lazily-derived params match
     Django's captured params. Mismatch → _LAZY_LEFT → materialize forever."""
+    if any(
+        res.contains_aggregate
+        for op in lqs._lazy_ops
+        if op[0] == "annotate"
+        for _alias, _raw, res in op[1]
+    ):
+        # count()/exists() over an aggregate annotation is a GROUP BY query (wrapped, for
+        # count()), which mint_execute_sql() has no shape for: stock, without building one.
+        qs = _realize_pinned(lqs, db, pins)
+        with stock_execute():
+            return STOCK_COUNT(qs) if kind == "count" else STOCK_EXISTS(qs)
     connection = connections[db]
     built = _lazy_built(lqs, connection, db)
     qs = None
@@ -1672,9 +1711,26 @@ def _single(lqs, kind, db, pins):
     shape, leafs, _vkind, ann_exprs = built
     if ann_exprs:
         # count()/exists() over annotated queries wraps the GROUP BY in a
-        # subquery - stock machinery handles the rewrite.
+        # subquery - stock machinery handles the rewrite. mint_count()/mint_exists() can still
+        # cache some of them (non-aggregate annotations); the rest are left to Django for good,
+        # and once this chain's shape is known to be one of those, skip their attempt (a
+        # query_shape() walk, a capture, mint_execute_sql()'s own shape walk) entirely.
+        akey = (lqs.model, db, kind, "annotated", shape)
         qs = _realize_pinned(lqs, db, pins)
-        return qs.count() if kind == "count" else qs.exists()
+        verdict = _ANN_SINGLE.get(akey)
+        if verdict is LEFT_TO_DJANGO:
+            with stock_execute():
+                return STOCK_COUNT(qs) if kind == "count" else STOCK_EXISTS(qs)
+        result = qs.count() if kind == "count" else qs.exists()
+        if verdict is None:
+            # Decided once per shape: whether mint_count()/mint_exists() serve it (then keep
+            # calling them) or left it to Django.
+            real = query_shape(qs.query, connection)
+            left = real is None or (
+                SHAPE_CACHE.get(single_key(qs.model, db, kind, real)) is LEFT_TO_DJANGO
+            )
+            _ANN_SINGLE.put(akey, LEFT_TO_DJANGO if left else True)
+        return result
     if shape[-3]:
         # DISTINCT changes count()'s and exists()'s SQL; their cache keys don't carry it.
         qs = _realize_pinned(lqs, db, pins)
@@ -2389,6 +2445,9 @@ def _check_annotations(model, prior, items, select):
     return ent
 
 
+_SCRATCH_QUERIES: dict = {}  # model -> a Query to run Query.check_alias() on (one per model class)
+
+
 def _lazy_annotate(qs, args, kwargs, select):
     stock = _STOCK_ANNOTATE if select else _STOCK_ALIAS
     if getattr(qs, "_defer_next_filter", False):
@@ -2447,7 +2506,9 @@ def _lazy_annotate(qs, args, kwargs, select):
             return stock(target, *args, **kwargs)
     # check_alias()'s pattern rejection + % deprecation warning run per
     # call in stock - not memoizable.
-    scratch = Query(qs.model)
+    scratch = _SCRATCH_QUERIES.get(qs.model)
+    if scratch is None:
+        scratch = _SCRATCH_QUERIES[qs.model] = Query(qs.model)  # check_alias() reads no state
     for alias in annotations:
         scratch.check_alias(alias)
     resolved = _check_annotations(qs.model, prior, tuple(annotations.items()), select)
