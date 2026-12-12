@@ -191,3 +191,14 @@ def test_unknown_kind_raises():
 def test_row_and_key_validation(kind, keys, rows, ops, exc):
     with pytest.raises(exc):
         convert_rows(kind, keys, rows, ops, [])
+
+
+def test_bool_op_matches_django_for_other_numerics():
+    """convert_booleanfield_value is `bool(v) if v in (0, 1) else v`: Decimal(1) == 1 counts."""
+    from decimal import Decimal
+
+    values = [0, 1, 2, True, 1.0, 0.0, 1.5, Decimal(1), Decimal(0), Decimal("1.5"), None, "1", b"1"]
+    expected = [bool(v) if v in (0, 1) else v for v in values]
+    got = convert1([2], [], *values)
+    assert got == expected
+    assert [type(x) for x in got] == [type(x) for x in expected]

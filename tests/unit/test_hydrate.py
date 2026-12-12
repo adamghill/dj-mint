@@ -93,7 +93,7 @@ def test_custom_init_falls_back():
     "iterable, patch",
     [
         (dj_mint.MintModelIterable, "dj_mint.specs.flat_spec"),
-        (dj_mint.HydrateOnlyModelIterable, "dj_mint.iterables.plain_root_columns"),
+        (dj_mint.iterables.HydrateOnlyModelIterable, "dj_mint.iterables.plain_root_columns"),
     ],
     ids=["mint", "hydrate_only"],
 )
@@ -112,7 +112,7 @@ def test_unexpected_shape_falls_back_before_executing(iterable, patch, monkeypat
 
 
 def _flat_plan(qs):
-    from dj_mint.compiler import compile_query
+    from dj_mint.execute import compile_query
     from dj_mint.specs import flat_query_plan
 
     compiler = qs.query.get_compiler("default")
@@ -151,7 +151,7 @@ def test_annotation_converters_resolved_per_query():
 
 
 def _tree_plan(qs):
-    from dj_mint.compiler import compile_query
+    from dj_mint.execute import compile_query
     from dj_mint.specs import tree_query_plan
 
     compiler = qs.query.get_compiler("default")

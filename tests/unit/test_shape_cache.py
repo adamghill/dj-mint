@@ -6,22 +6,25 @@ first compile (same_values), else the shape is marked LEFT_TO_DJANGO.
 
 import threading
 
+import django
 import pytest
 from django.db import connection, connections
 from django.db.models import Case, Count, F, FloatField, IntegerField, Q, Sum, Value, When
 from django.db.models.sql.compiler import SQLCompiler
 from django.test.utils import CaptureQueriesContext
 
-from dj_mint.compiler import _SHAPE_CACHE, cached_compile, shaped_compile
+from dj_mint.cache import SHAPE_CACHE
+from dj_mint.execute import cached_compile
+from dj_mint.shape import shaped_compile
 from helpers import stock
 from testapp.models import Author, Book, Tag
 
 
 @pytest.fixture(autouse=True)
 def clean_cache():
-    _SHAPE_CACHE.clear()
+    SHAPE_CACHE.clear()
     yield
-    _SHAPE_CACHE.clear()
+    SHAPE_CACHE.clear()
 
 
 def counting_as_sql(monkeypatch):
@@ -109,7 +112,7 @@ def test_ineligible_shapes_fall_back(monkeypatch):
     list(Book.objects.extra(select={"x": "1"}))
     list(Book.objects.filter(pages__gt=0).distinct())
     assert len(calls) == 2
-    assert not _SHAPE_CACHE  # nothing was even marked
+    assert not SHAPE_CACHE  # nothing was even marked
 
 
 def test_annotate_joined_aggregate_caches(monkeypatch):
@@ -177,7 +180,7 @@ def test_aggregate_over_join_caches(monkeypatch):
 
 def test_filter_on_annotation_caches(monkeypatch):
     """filter() on an annotation resolves to an aggregate lhs - a HAVING
-    clause, whose leaf sigs through _expr_sig() and whose params follow
+    clause, whose leaf sigs through expr_sig() and whose params follow
     split_having_qualify() order."""
     with stock():
         expected = [
@@ -277,7 +280,7 @@ def test_transforming_lookup_cached_when_params_check_out(monkeypatch):
 
 def test_as_sql_only_param_still_verifies(monkeypatch):
     """A lookup whose as_sql adds params process_rhs() alone never disclosed
-    still caches correctly: _extract_params() compiles the leaf itself, so
+    still caches correctly: extract_params() compiles the leaf itself, so
     the self-check sees the same (hidden) param as_sql emitted."""
     from django.db.models import Lookup
 
@@ -371,7 +374,7 @@ def test_extra_parts_are_shape_ineligible(monkeypatch):
     list(Book.objects.filter(pages__gte=0).extra(tables=["testapp_author"]))
     list(Book.objects.filter(pages__gte=0).extra(order_by=["pages"]))
     assert len(calls) == 3
-    assert not _SHAPE_CACHE
+    assert not SHAPE_CACHE
 
 
 def test_shape_hit_replays_alias_bookkeeping():
@@ -614,7 +617,8 @@ def test_fetch_mode_in_lazy_key():
     """_fetch_mode lives on the queryset, not the Query - a cached (sql, spec)
     entry hydrated under one mode must not be served to another mode's lazy
     chain of the same shape. (Django suite: test_fetch_mode_copied_*)"""
-    from django.db.models.fetch_modes import FETCH_ONE, FETCH_PEERS
+    fetch_modes = pytest.importorskip("django.db.models.fetch_modes")  # Django 6.1+
+    FETCH_ONE, FETCH_PEERS = fetch_modes.FETCH_ONE, fetch_modes.FETCH_PEERS
 
     plain = list(Book.objects.order_by("title"))  # cache the mode-less entry
     assert plain[0]._state.fetch_mode is FETCH_ONE
@@ -680,14 +684,15 @@ def test_lazy_select_related_ops():
     qs3 = Book.objects.select_related("author").select_related(None)
     assert qs3._lazy_ops[-1] == ("sr_clear",)
     assert all("author" not in b._state.fields_cache for b in qs3)
-    # select_related() with no args is deprecated: stock path, warns once.
+    # select_related() with no args is deprecated (Django 6.1+): stock path, warns once.
     import warnings
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         qs4 = Book.objects.select_related()
     assert not isinstance(qs4, LazyQuerySet)
-    assert any("no arguments" in str(w.message) for w in caught)
+    if django.VERSION >= (6, 1):
+        assert any("no arguments" in str(w.message) for w in caught)
 
 
 def test_lazy_joined_count_and_exists():
@@ -798,16 +803,16 @@ def test_select_transform_sig_distinguishes_ctor_args():
     from django.db.models.expressions import Col
     from django.db.models.functions import Extract, Trunc
 
-    from dj_mint.compiler import _lhs_sig
+    from dj_mint.shape import column_sig as lhs_sig
 
     col = Col("book", Book._meta.get_field("pages"))
-    hour = _lhs_sig(Trunc(col, "hour", output_field=DateTimeField()))
-    day = _lhs_sig(Trunc(col, "day", output_field=DateTimeField()))
+    hour = lhs_sig(Trunc(col, "hour", output_field=DateTimeField()))
+    day = lhs_sig(Trunc(col, "day", output_field=DateTimeField()))
     assert hour is not None and day is not None and hour != day
-    same = _lhs_sig(Trunc(col, "day", output_field=DateTimeField()))
+    same = lhs_sig(Trunc(col, "day", output_field=DateTimeField()))
     assert same == day
-    tz_a = _lhs_sig(Extract(col, "year", tzinfo=__import__("zoneinfo").ZoneInfo("UTC")))
-    tz_b = _lhs_sig(Extract(col, "year", tzinfo=__import__("zoneinfo").ZoneInfo("US/Central")))
+    tz_a = lhs_sig(Extract(col, "year", tzinfo=__import__("zoneinfo").ZoneInfo("UTC")))
+    tz_b = lhs_sig(Extract(col, "year", tzinfo=__import__("zoneinfo").ZoneInfo("US/Central")))
     assert tz_a is not None and tz_b is not None and tz_a != tz_b
 
 
@@ -971,7 +976,7 @@ def test_annotate_p6c_shapes_cache(monkeypatch):
 
 def test_having_param_order(monkeypatch):
     """as_sql() emits WHERE params before HAVING's whatever the children
-    order was - _extract_params() must follow split_having_qualify()."""
+    order was - extract_params() must follow split_having_qualify()."""
     with stock():
         expected = list(Book.objects.annotate(n=Count("pk")).filter(n__gt=0).filter(flag=True))
     calls = counting_as_sql(monkeypatch)

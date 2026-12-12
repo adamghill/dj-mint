@@ -68,3 +68,46 @@ def test_named_values_list():
     with stock():
         expected = list(Book.objects.values_list("id", "title", named=True))
     assert list(Book.objects.values_list("id", "title", named=True)) == expected
+
+
+# --- internals that must keep tracking Django ------------------------------------------------
+
+
+def test_related_setter_codes_are_found():
+    """Setters are recognised by code-object identity. If a Django release renames or reshapes
+    the closures in get_related_selections(), select_related() still works (setters are called
+    as-is) but silently loses the native fast setters: fail loudly here instead."""
+    from dj_mint.specs import _setter_codes
+
+    noop, local, remote = _setter_codes()
+    assert noop and local and remote
+
+
+def test_model_info_follows_field_changes():
+    from dj_mint.eligibility import model_info
+    from testapp.models import Book
+
+    before = model_info(Book)
+    assert model_info(Book) is before  # cached
+    Book._meta._expire_cache()  # what add_to_class()/apps.clear_cache() do
+    after = model_info(Book)
+    assert after is not before
+    assert after.concrete_attnames == before.concrete_attnames
+
+
+def test_setting_change_bumps_the_plan_generation_everyone_reads():
+    """Plan-cache keys must use the *live* generation (a `from ... import _plans_generation`
+    copies the int once and never sees the bump)."""
+    from django.test import override_settings
+
+    from dj_mint.conversion import plans_generation
+    from dj_mint.specs import _flat_key
+    from testapp.models import Book
+
+    qs = Book.objects.all()
+    compiler = qs.query.get_compiler("default")
+    compiler.as_sql()
+    key_before, gen_before = _flat_key(compiler, qs), plans_generation()
+    with override_settings(USE_TZ=False):
+        assert plans_generation() == gen_before + 1
+        assert _flat_key(compiler, qs) != key_before

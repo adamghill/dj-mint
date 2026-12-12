@@ -12,19 +12,42 @@ rather than against hand-written expectations.
 
 import pytest
 
-from testapp.settings import configure
+from testapp.settings import configure, is_postgres
 
 configure(["dj_mint", "testapp"])
 
 from django.db import connection
 
-from testapp.models import Attachment, Author, Book, CustomInit, Profile, Tag
+from testapp.models import (
+    Attachment,
+    Author,
+    Book,
+    CustomInit,
+    Gadget,
+    Place,
+    Profile,
+    Restaurant,
+    Tag,
+)
 
-MODELS = (Tag, Author, Book, Profile, Attachment, CustomInit)
+MODELS = (Tag, Author, Book, Profile, Attachment, CustomInit, Place, Restaurant, Gadget)
+if is_postgres():
+    from testapp.models import PgThing
+
+    MODELS += (PgThing,)
 
 
 @pytest.fixture(scope="session", autouse=True)
-def data():
+def data(django_db_blocker):
+    # pytest-django blocks DB access unless it manages the database; we create our own tables.
+    with django_db_blocker.unblock():
+        yield from _populate()
+
+
+def _populate():
+    if is_postgres():
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE EXTENSION IF NOT EXISTS hstore")
     with connection.schema_editor() as ed:
         for m in MODELS:
             ed.create_model(m)
@@ -54,8 +77,8 @@ def data():
 def clear_shape_cache():
     """The compiled-SQL shape cache is global; each test starts empty so a
     hit from an earlier test can't mask a compile it's asserting on."""
-    from dj_mint.compiler import _SHAPE_CACHE
+    from dj_mint.cache import SHAPE_CACHE
 
-    _SHAPE_CACHE.clear()
+    SHAPE_CACHE.clear()
     yield
-    _SHAPE_CACHE.clear()
+    SHAPE_CACHE.clear()

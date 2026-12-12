@@ -4,8 +4,8 @@ import pytest
 from django.db.models import Count, F
 from django.test.utils import override_settings
 
-from dj_mint.compiler import compile_query
 from dj_mint.conversion import _build_plan, conversion_plan
+from dj_mint.execute import compile_query
 from helpers import stock, tree
 from testapp.models import Author, Book
 
