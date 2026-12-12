@@ -8,10 +8,7 @@ instance has; shared logic lives in module-level helpers, not methods.
 import inspect
 from enum import IntEnum
 
-from django.core.exceptions import EmptyResultSet
-from django.db import DatabaseError, connections
 from django.db.models.base import ModelState
-from django.db.models.expressions import Value
 from django.db.models.query import (
     FlatValuesListIterable,
     ModelIterable,
@@ -27,33 +24,23 @@ from ._djmint import (
     hydrate_iter,
     hydrate_tree,
 )
-from .compiler import (
-    _LEFT_TO_DJANGO,
-    _MAX_SHAPES,
-    _QS_CAPTURE,
-    _SHAPE_CACHE,
-    _UNEXTRACTABLE,
-    _extract_params,
-    _query_shape,
-    _shape_matches_nothing,
-    _value_params,
+from .conversion import (
+    PASS,
+    cached_plan,
+    column_signature,
+    merged_plan,
+    plans_generation,
+)
+from .eligibility import fetch_mode, ineligible_reason
+from .exceptions import IneligibleError
+from .execute import (
     cached_compile,
     compile_query,
     execute_compiled,
     execute_native,
-    same_values,
-    shaped_compile,
 )
-from .conversion import (
-    PASS,
-    _plans_generation,
-    cached_plan,
-    column_signature,
-    merged_plan,
-)
-from .eligibility import fetch_mode, ineligible_reason
-from .exceptions import IneligibleError
 from .hydration import hydrate_py, hydrate_rust, state_proto
+from .shape import shaped_compile
 from .specs import flat_query_plan, plain_root_columns, root_spec, tree_query_plan
 
 # The stock __iter__ implementations, captured at import time. Every fallback
@@ -128,7 +115,7 @@ class HydrateOnlyPyModelIterable(HydrateOnlyModelIterable):
     hydrate = staticmethod(hydrate_py)
 
 
-def _model_plan(iterable):
+def model_plan(iterable):
     """(spec, plan, compiler, compiled) for a model read, a fallback reason
     string, or None when the query can't match any rows."""
     qs = iterable.queryset
@@ -166,7 +153,7 @@ def _model_plan(iterable):
 
 def _model_list(iterable):
     """MintModelIterable's read as a plain list, for _fetch_all()."""
-    planned = _model_plan(iterable)
+    planned = model_plan(iterable)
     if isinstance(planned, str):
         iterable.last_reason = planned
         return list(STOCK_ITER[ModelIterable](iterable))
@@ -176,7 +163,7 @@ def _model_list(iterable):
     spec, plan, compiler, compiled = planned
     return fetch_hydrate(
         spec,
-        plan.ops,
+        plan.native,
         plan.helpers,
         execute_native(compiler, compiled, iterable.chunked_fetch, iterable.chunk_size),
     )
@@ -192,7 +179,7 @@ class MintModelIterable(HydrateOnlyModelIterable):
     """
 
     def __iter__(self):
-        planned = _model_plan(self)
+        planned = model_plan(self)
         if isinstance(planned, str):
             yield from _fall_back(self, planned)
             return
@@ -207,7 +194,7 @@ class MintModelIterable(HydrateOnlyModelIterable):
             it = hydrate_iter(
                 execute_native(compiler, compiled, self.chunked_fetch, self.chunk_size),
                 spec,
-                plan.ops,
+                plan.native,
                 plan.helpers,
             )
             try:
@@ -220,7 +207,7 @@ class MintModelIterable(HydrateOnlyModelIterable):
         else:
             yield from fetch_hydrate(
                 spec,
-                plan.ops,
+                plan.native,
                 plan.helpers,
                 execute_native(compiler, compiled, self.chunked_fetch, self.chunk_size),
             )
@@ -241,7 +228,7 @@ def _values_keys(query):
     return [*query.extra_select, *query.values_select, *query.annotation_select]
 
 
-def _values_plan(iterable, kind):
+def values_plan(iterable, kind):
     """(keys, plan, compiler, compiled) for a values() read, "fallback" when
     the conversion plan can't reproduce apply_converters(), or None when the
     query can't match any rows."""
@@ -263,7 +250,7 @@ def _values_plan(iterable, kind):
         qs.model,
         tuple(keys),
         column_signature(compiler),
-        _plans_generation,
+        plans_generation(),
     )
     base, others = cached_plan(compiler.connection, "_dj_mint_col_plans", key, compiler)
     if (plan := merged_plan(compiler, base, others)) is None:
@@ -278,7 +265,7 @@ def _values_plan(iterable, kind):
 
 def _values_list(iterable, kind, stock_cls):
     """A values() iterable's read as a plain list, for _fetch_all()."""
-    planned = _values_plan(iterable, kind)
+    planned = values_plan(iterable, kind)
     if planned is None:
         return []
     if isinstance(planned, str):
@@ -287,7 +274,7 @@ def _values_list(iterable, kind, stock_cls):
     return fetch_convert(
         kind,
         keys,
-        plan.ops,
+        plan.native,
         plan.helpers,
         execute_native(compiler, compiled, iterable.chunked_fetch, iterable.chunk_size),
     )
@@ -302,7 +289,7 @@ def _values_iter(kind, stock_cls):
     stock_iter = STOCK_ITER[stock_cls]
 
     def __iter__(self):
-        planned = _values_plan(self, kind)
+        planned = values_plan(self, kind)
         if planned is None:
             return
         if isinstance(planned, str):
@@ -314,7 +301,7 @@ def _values_iter(kind, stock_cls):
                 execute_native(compiler, compiled, self.chunked_fetch, self.chunk_size),
                 kind,
                 keys,
-                plan.ops,
+                plan.native,
                 plan.helpers,
             )
             try:
@@ -325,7 +312,7 @@ def _values_iter(kind, stock_cls):
             yield from fetch_convert(
                 kind,
                 keys,
-                plan.ops,
+                plan.native,
                 plan.helpers,
                 execute_native(compiler, compiled, self.chunked_fetch, self.chunk_size),
             )
@@ -351,12 +338,12 @@ class MintFlatValuesListIterable(FlatValuesListIterable):
     __iter__ = _values_iter(ValuesKind.FLAT, FlatValuesListIterable)
 
 
-_STOCK_FETCH_ALL = QuerySet._fetch_all
+STOCK_FETCH_ALL = QuerySet._fetch_all
 
 try:
     # Stock _fetch_all() reads chunked (server-side cursor) on some Django
     # versions and eagerly on others; mirror whichever this version does.
-    _FETCH_ALL_CHUNKED = "chunked_fetch=True" in inspect.getsource(_STOCK_FETCH_ALL)
+    _FETCH_ALL_CHUNKED = "chunked_fetch=True" in inspect.getsource(STOCK_FETCH_ALL)
 except (OSError, TypeError):
     _FETCH_ALL_CHUNKED = False
 
@@ -400,167 +387,3 @@ _MATERIALIZERS = {
         it, ValuesKind.FLAT, FlatValuesListIterable
     ),
 }
-
-
-# --- count()/exists(): skip get_aggregation()/exists() machinery --------------
-#
-# The stock path builds a whole second Query (clone + add_annotation +
-# resolve/masking for count(), clone + clear_select_clause for exists()) just
-# to reach execute_sql(SINGLE). For whitelist shapes the emitted SQL depends
-# only on the where tree (+ limits for exists(): ordering is cleared, high is
-# clamped to <=1), so the first call captures Django's own compiled SQL via
-# _QS_CAPTURE in mint_execute_sql() and later calls re-derive params from the
-# source where exactly as _extract_params() does - same_values-verified on
-# the capture, LEFT_TO_DJANGO on mismatch.
-
-_STOCK_COUNT = QuerySet.count
-_STOCK_EXISTS = QuerySet.exists
-
-
-def _fetch_one(connection, sql, params):
-    """execute_sql()'s SINGLE tail: open, execute, fetchone, close."""
-    cursor = connection.cursor()
-    try:
-        cursor.execute(sql, tuple(params))
-    except Exception as e:
-        # Might fail for server-side cursors (e.g. connection closed)
-        try:
-            cursor.close()
-        except DatabaseError:
-            raise e from None
-        raise
-    try:
-        return cursor.fetchone()
-    finally:
-        cursor.close()
-
-
-def _prefix_params(prefix_exprs, connection):
-    params = []
-    for expr in prefix_exprs:
-        expr_params = _value_params(expr, connection)
-        if expr_params is _UNEXTRACTABLE:
-            return _UNEXTRACTABLE
-        params.extend(expr_params)
-    return params
-
-
-def _single_capture(self, stock, key, shape, prefix_exprs):
-    """Run the stock call with SQL capture armed; on success store
-    (captured sql,) under key if the re-derived params match Django's."""
-    db = self.db
-    connection = connections[db]
-    cap = {}
-    _QS_CAPTURE.current = cap
-    try:
-        result = stock(self)
-    finally:
-        _QS_CAPTURE.current = None
-    if cap:
-        try:
-            compiler = self.query.get_compiler(using=db)
-            prefix = _prefix_params(prefix_exprs, connection)
-            extracted = (
-                _UNEXTRACTABLE
-                if prefix is _UNEXTRACTABLE
-                else prefix
-                + _extract_params(compiler, self.query.where, self.query.group_by is not None)
-            )
-        except EmptyResultSet:
-            extracted = None
-        if (
-            extracted is not None
-            and extracted is not _UNEXTRACTABLE
-            and same_values(list(cap["params"]), extracted)
-        ):
-            if len(_SHAPE_CACHE) >= _MAX_SHAPES:
-                _SHAPE_CACHE.clear()
-            _SHAPE_CACHE[key] = (cap["sql"],)
-        else:
-            _SHAPE_CACHE[key] = _LEFT_TO_DJANGO
-    elif _shape_matches_nothing(shape):
-        if len(_SHAPE_CACHE) >= _MAX_SHAPES:
-            _SHAPE_CACHE.clear()
-        _SHAPE_CACHE[key] = (None,)
-    return result
-
-
-def _single_hit(self, connection, sql, prefix_exprs):
-    """The cached-SQL path shared by count()/exists(): re-derive the where
-    params and run the SINGLE tail. None on a provably-empty where;
-    _UNEXTRACTABLE when a prefix literal can't be reproduced."""
-    prefix = _prefix_params(prefix_exprs, connection)
-    if prefix is _UNEXTRACTABLE:
-        return _UNEXTRACTABLE
-    compiler = self.query.get_compiler(using=self.db)
-    try:
-        params = prefix + _extract_params(
-            compiler, self.query.where, self.query.group_by is not None
-        )
-    except EmptyResultSet:
-        return None
-    return _fetch_one(connection, sql, params)
-
-
-def mint_count(self):
-    """QuerySet.count() that skips get_aggregation() + as_sql() on cached
-    shapes (see the note above)."""
-    if self._result_cache is not None:
-        return len(self._result_cache)
-    query = self.query
-    if query.is_sliced:
-        # A sliced count wraps the query in a subquery; its LIMIT params are
-        # backend-parametrised and outside the where-only extraction.
-        return _STOCK_COUNT(self)
-    db = self.db
-    connection = connections[db]
-    shape = _query_shape(query, connection)
-    if shape is None:
-        return _STOCK_COUNT(self)
-    # get_aggregation() clears ordering and limits on the outer query, so
-    # only positions 0..7 (select/deferred/aliases/where) shape the SQL;
-    # annotations/group_by (14:16) still do - annotate(Count).count() wraps
-    # a GROUP BY subquery where a plain count() does not.
-    key = (query.model, db, "count", shape[:8] + shape[14:16])
-    entry = _SHAPE_CACHE.get(key)
-    if entry is not None:
-        if entry is _LEFT_TO_DJANGO:
-            return _STOCK_COUNT(self)
-        if entry[0] is None:
-            return 0
-        val = _single_hit(self, connection, entry[0], ())
-        if val is _UNEXTRACTABLE:
-            return _STOCK_COUNT(self)
-        # EmptyResultSet can only arise from a value-dependent 'in' becoming
-        # empty; the fallthrough matches stock's empty_set_result path
-        # (COUNT's empty value is 0).
-        return val[0] if val else 0
-    return _single_capture(self, _STOCK_COUNT, key, shape, ())
-
-
-def mint_exists(self):
-    """QuerySet.exists() that skips the exists() clone + as_sql() on cached
-    shapes."""
-    if self._result_cache is not None:
-        return bool(self._result_cache)
-    query = self.query
-    db = self.db
-    connection = connections[db]
-    shape = _query_shape(query, connection)
-    if shape is None:
-        return _STOCK_EXISTS(self)
-    # exists() clears ordering but keeps low_mark and clamps high_mark to 1
-    # (min), so the source limits stay in the key; annotations/group_by
-    # (14:16) shape the emitted SQL too.
-    key = (query.model, db, "exists", shape[:8] + shape[14:16] + shape[-2:])
-    entry = _SHAPE_CACHE.get(key)
-    if entry is not None:
-        if entry is _LEFT_TO_DJANGO:
-            return _STOCK_EXISTS(self)
-        if entry[0] is None:
-            return False
-        # The 'a' select of an exists query is Value(1): one literal param,
-        # db-prepped by _value_params and verified at capture time.
-        val = _single_hit(self, connection, entry[0], (Value(1),))
-        return _STOCK_EXISTS(self) if val is _UNEXTRACTABLE else bool(val)
-    return _single_capture(self, _STOCK_EXISTS, key, shape, (Value(1),))

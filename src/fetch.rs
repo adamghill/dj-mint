@@ -1,11 +1,11 @@
 //! Fetch: the cursor_iter() loop in Rust, feeding the builders directly so
 //! rows never pass through a Python generator.
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
 
-use crate::emit::{Ctx, RowKind};
+use crate::convert::PlanArg;
+use crate::emit::{check_kind_width, Ctx, RowKind};
 use crate::ffi::{intern_all, row_tuple};
 use crate::spec::{spec_node, RawSerNode, SerNode};
 
@@ -76,15 +76,17 @@ pub(crate) fn fetch_rows<'py>(
 pub(crate) fn fetch_hydrate<'py>(
     py: Python<'py>,
     root_spec: Bound<'py, PyAny>,
-    ops: Vec<i64>,
+    ops: &Bound<'py, PyAny>,
     helpers: &Bound<'py, PyList>,
     fetch: Fetch<'py>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let ctx = Ctx::new(py, &ops, helpers)?;
-    let root = spec_node(&root_spec, ops.len())?;
+    let plan = PlanArg::from_py(ops, helpers)?;
+    let ncols = plan.plan().ops.len();
+    let ctx = Ctx::new(py, plan.plan());
+    let root = spec_node(&root_spec, ncols)?;
     let out = PyList::empty(py);
     fetch_rows(&fetch, |row| {
-        out.append(ctx.build_obj(root.node(), &row_tuple(row, ops.len())?)?)
+        out.append(ctx.build_obj(root.node(), &row_tuple(row, ncols)?)?)
     })?;
     Ok(out)
 }
@@ -95,30 +97,22 @@ pub(crate) fn fetch_convert<'py>(
     py: Python<'py>,
     kind: u8,
     keys: Vec<Bound<'py, PyString>>,
-    ops: Vec<i64>,
+    ops: &Bound<'py, PyAny>,
     helpers: &Bound<'py, PyList>,
     fetch: Fetch<'py>,
 ) -> PyResult<Bound<'py, PyList>> {
     let kind = RowKind::try_from(kind)?;
-    let needed = match kind {
-        RowKind::Dict => keys.len(),
-        RowKind::Tuple => ops.len(),
-        RowKind::Scalar => 1,
-    };
-    if ops.len() < needed {
-        return Err(PyValueError::new_err(format!(
-            "ops has {} entries, need at least {needed}",
-            ops.len()
-        )));
-    }
-    let ctx = Ctx::new(py, &ops, helpers)?;
+    let plan = PlanArg::from_py(ops, helpers)?;
+    let ncols = plan.plan().ops.len();
+    check_kind_width(&kind, keys.len(), ncols)?;
+    let ctx = Ctx::new(py, plan.plan());
     let keys = match kind {
         RowKind::Dict => intern_all(&keys),
         _ => Vec::new(),
     };
     let out = PyList::empty(py);
     fetch_rows(&fetch, |row| {
-        out.append(ctx.emit_row(&kind, &keys, &row_tuple(row, ops.len())?)?)
+        out.append(ctx.emit_row(&kind, &keys, &row_tuple(row, ncols)?)?)
     })?;
     Ok(out)
 }
@@ -127,15 +121,17 @@ pub(crate) fn fetch_convert<'py>(
 pub(crate) fn fetch_serialize<'py>(
     py: Python<'py>,
     root_spec: RawSerNode<'py>,
-    ops: Vec<i64>,
+    ops: &Bound<'py, PyAny>,
     helpers: &Bound<'py, PyList>,
     fetch: Fetch<'py>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let ctx = Ctx::new(py, &ops, helpers)?;
-    let root = SerNode::parse(root_spec, ops.len())?;
+    let plan = PlanArg::from_py(ops, helpers)?;
+    let ncols = plan.plan().ops.len();
+    let ctx = Ctx::new(py, plan.plan());
+    let root = SerNode::parse(root_spec, ncols)?;
     let out = PyList::empty(py);
     fetch_rows(&fetch, |row| {
-        out.append(ctx.emit_dict(&root, &row_tuple(row, ops.len())?)?)
+        out.append(ctx.emit_dict(&root, &row_tuple(row, ncols)?)?)
     })?;
     Ok(out)
 }

@@ -8,22 +8,28 @@ non-whitelisted method (annotate, values, prefetch, ...) gets exact stock
 semantics transparently.
 
 The whitelisted evals (_fetch_all/list(), iterator(), count(), exists())
-translate the ops into _query_shape()'s format and share _SHAPE_CACHE with
+translate the ops into query_shape()'s format and share SHAPE_CACHE with
 the compiled path: on a hit no Query is materialized at all. Where params
 come from re-instantiated lookup objects (field.get_col() + get_lookup())
 driven through the same process_rhs() calls as_sql() makes.
 
 Safety: per lazy shape, the first eval replays the ops onto a real queryset,
-verifies lazy_shape == _query_shape(realized.query) AND that lazily-derived
+verifies lazy_shape == query_shape(realized.query) AND that lazily-derived
 params same_values() the real compiled params; either mismatch marks the
 lazy key LEFT_TO_DJANGO and every later eval materializes. SQL always comes
 from Django's own as_sql() on the miss.
 """
 
 import copy
+import datetime
+import threading
 import warnings
+from decimal import Decimal
 from itertools import chain
+from typing import Any
+from uuid import UUID
 
+import django
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet, FieldDoesNotExist
 from django.db import connections
@@ -35,6 +41,7 @@ from django.db.models.fields.reverse_related import ForeignObjectRel
 from django.db.models.lookups import In, IsNull
 from django.db.models.query import (
     GET_ITERATOR_CHUNK_SIZE,
+    MAX_GET_RESULTS,
     REPR_OUTPUT_SIZE,
     FlatValuesListIterable,
     ModelIterable,
@@ -48,37 +55,36 @@ from django.db.models.sql.where import WhereNode
 from django.utils import timezone
 
 from ._djmint import convert_iter, fetch_convert, fetch_hydrate, hydrate_iter
-from .compiler import (
-    _BAD_DETAIL,
-    _LEFT_TO_DJANGO,
-    _MAX_SHAPES,
-    _QS_CAPTURE,
-    _SHAPE_CACHE,
-    _UNEXTRACTABLE,
-    _compile_fingerprint,
-    _leaf_sig,
-    _lhs_sig,
-    _lookup_detail,
-    _query_shape,
-    _select_exprs,
-    _shape_matches_nothing,
-    _sr_sig,
-    execute_native,
-    same_values,
-)
+from .cache import LEFT_TO_DJANGO, MAX_SHAPES, SHAPE_CACHE, ShapeCache
 from .eligibility import fetch_mode
+from .execute import compile_fingerprint, detach_compiler, execute_native
 from .iterables import (
-    _STOCK_COUNT,
-    _STOCK_EXISTS,
     MintFlatValuesListIterable,
     MintModelIterable,
     MintValuesIterable,
     MintValuesListIterable,
     ValuesKind,
-    _fetch_one,
-    _model_plan,
-    _prefix_params,
-    _values_plan,
+    model_plan,
+    values_plan,
+)
+from .shape import (
+    BAD_DETAIL,
+    column_sig,
+    leaf_sig,
+    lookup_detail,
+    query_shape,
+    same_values,
+    select_exprs,
+    shape_matches_nothing,
+    sr_sig,
+)
+from .single import (
+    QS_CAPTURE,
+    STOCK_COUNT,
+    STOCK_EXISTS,
+    UNEXTRACTABLE,
+    fetch_one,
+    prefix_params,
 )
 
 _STOCK_FILTER = QuerySet.filter
@@ -91,6 +97,10 @@ _STOCK_REVERSE = QuerySet.reverse
 _STOCK_GETITEM = QuerySet.__getitem__
 _STOCK_ANNOTATE = QuerySet.annotate
 _STOCK_ALIAS = QuerySet.alias
+_STOCK_GET = QuerySet.get
+_FIRST_LAST_HONORS_NO_ORDERING = django.VERSION >= (6, 1)
+_STOCK_FIRST = QuerySet.first
+_STOCK_LAST = QuerySet.last
 
 
 _REALIZE = object()
@@ -101,10 +111,21 @@ _VALUES_KINDS = {
     FlatValuesListIterable: (MintFlatValuesListIterable, ValuesKind.FLAT),
 }
 
+
 # Lazy shapes proven divergent from the real query's shape (or whose lazy
-# params didn't match): never retried. Separate from _SHAPE_CACHE so lazy
+# params didn't match): never retried. Separate from SHAPE_CACHE so lazy
 # bookkeeping can't masquerade as cached SQL and the cache stays shareable.
-_LAZY_LEFT = set()
+class _BoundedSet(set):
+    """A set that forgets everything when it fills up. For _LAZY_LEFT that is safe: a forgotten
+    divergent shape is simply re-verified (and re-marked) on its next evaluation."""
+
+    def add(self, item):
+        if len(self) >= MAX_SHAPES:
+            self.clear()
+        super().add(item)
+
+
+_LAZY_LEFT = _BoundedSet()
 
 
 def _forget_lazy_shapes(**_details):
@@ -401,7 +422,7 @@ def _leaf_tail(lhs_base, rest, value, emitted, active_n, related):
             return None
         leaf = lookup_cls(lhs, True)
         return ((lookup_cls, lhs_base, tuple(transforms), *spec_tail, related), True)
-    if not leaf.rhs_is_direct_value() or (not is_aggref and _lhs_sig(leaf.lhs) is None):
+    if not leaf.rhs_is_direct_value() or (not is_aggref and column_sig(leaf.lhs) is None):
         return None
     return ((lookup_cls, lhs_base, tuple(transforms), *spec_tail, related), value)
 
@@ -445,14 +466,14 @@ def _spec_leaf(spec, col=None):
     return lookup_cls(lhs, value)
 
 
-_MISS = object()
+_MISS: Any = object()  # sentinel; Any so narrowing on assignment does not pin `ent` to `object`
 _UNRESOLVED = "unresolved"
 
 # (model, name, type(value)) -> (struct, mode, related) | _UNRESOLVED.
 # The resolved spec structure is value-independent once the value's type is
 # fixed; per-value branches (In materialization, the None -> IsNull rewrite,
 # related-model/expression item scans) are re-applied on hit.
-_LEAF_MEMO = {}
+_LEAF_MEMO = ShapeCache()
 
 
 def _resolve_spec(model, name, value):
@@ -468,9 +489,7 @@ def _resolve_spec(model, name, value):
         # spec_value differs from value for In materialization (an iterable
         # consumed into a list) and the None -> IsNull rewrite (True).
         mode = 0 if spec_value is value else (2 if spec_value is True else 1)
-        if len(_LEAF_MEMO) >= _MAX_SHAPES:
-            _LEAF_MEMO.clear()
-        _LEAF_MEMO[key] = (struct, mode, struct[6])
+        _LEAF_MEMO.put(key, (struct, mode, struct[6]))
         return spec
     if ent is _UNRESOLVED:
         return None
@@ -557,7 +576,7 @@ def _resolve_q(model, q, ann=None):
     return (q.connector, q.negated, tuple(items), len(q.children))
 
 
-_VFIELD_MEMO = {}
+_VFIELD_MEMO = ShapeCache()
 
 
 def _resolve_values_fields(model, fields):
@@ -582,9 +601,7 @@ def _resolve_values_fields(model, fields):
             if not getattr(field, "concrete", False) or getattr(field, "many_to_many", False):
                 ok = False
                 break
-        if len(_VFIELD_MEMO) >= _MAX_SHAPES:
-            _VFIELD_MEMO.clear()
-        _VFIELD_MEMO[(model, fields)] = ok
+        _VFIELD_MEMO.put((model, fields), ok)
     return fields if ok else None
 
 
@@ -746,7 +763,7 @@ def _leaf_clause(spec, cur_neg, ctx, base, connection):
         # A memoized struct hit a value the lookup ctor rejects - the
         # resolution memo keys on value type, not content.
         return None
-    sig = _leaf_sig(leaf, base, connection)
+    sig = leaf_sig(leaf, base, connection)
     if sig is None:
         return None
     # build_filter()'s require_outer: isnull=True and every lookup under a
@@ -771,12 +788,12 @@ def _leaf_clause(spec, cur_neg, ctx, base, connection):
                 and isinstance(rhs, (list, tuple, set, frozenset))
                 and any(v is None for v in rhs)
             ):
-                sib = _leaf_sig(isnull_cls(col, True), base, connection)
+                sib = leaf_sig(isnull_cls(col, True), base, connection)
                 # clause.add(sibling, OR): connector mismatch wraps the
                 # existing AND clause in a fresh OR node.
                 clause = ("OR", False, (("AND", False, (sig,)), sib))
             else:
-                sib = _leaf_sig(isnull_cls(col, False), base, connection)
+                sib = leaf_sig(isnull_cls(col, False), base, connection)
                 clause = ("AND", False, (sig, sib))
             if sib is None:
                 return None
@@ -836,7 +853,7 @@ def _walk_level(items, connector, negated, parent_negated, n_children, ctx, base
 def _lazy_build(lqs, connection):
     """(shape, leaf_specs) for the recorded ops, or _NO_SHAPE.
 
-    shape is in _query_shape()'s exact format so the miss path can verify
+    shape is in query_shape()'s exact format so the miss path can verify
     equality against the realized query's shape."""
     if any(op[0] == "annotate" for op in lqs._lazy_ops):
         return _lazy_build_ann(lqs, connection)
@@ -865,11 +882,17 @@ def _lazy_build(lqs, connection):
     # alias_map's first-seen insertion order; join_type mutates under
     # JoinPromoter. tm is table_map - table -> aliases - for the free-name
     # vs T%d alias naming rule.
-    join_info = {base: [None, None, (), None]}
+    # alias -> [parent, join_type, join_cols, join_field]; mutated in place below
+    join_info: dict[str, list] = {base: [None, None, (), None]}
     ctx = {"used": used, "jt": join_info, "tm": {base: [base]}}
     sr_names = []
     for op in lqs._lazy_ops:
         kind = op[0]
+        # Every queryset op clones through Query.chain(), which resets used_aliases (the
+        # filter_is_sticky escape hatch is excluded by _base_is_clean). Aliases marked by an
+        # earlier op are therefore invisible to the next one's join reuse, and to the final
+        # shape: filter(a).order_by()[:3] ends with an *empty* set.
+        used.clear()
         if kind == "filter" or kind == "exclude":
             items = op[3]
             # add_q() re-demotes joins that were already INNER before the
@@ -969,7 +992,7 @@ def _lazy_build(lqs, connection):
         tuple(getattr(lqs.model._meta, "ordering", None) or ()),
         default_ordering,
         standard_ordering,
-        _sr_sig(sr),  # query.select_related
+        sr_sig(sr),  # query.select_related
         alias_map,  # alias_map names
         (),  # ann_sig: annotate-bearing chains go through _lazy_build_ann
         None,  # group_sig: group_by stays unset without annotations
@@ -990,13 +1013,13 @@ def _lazy_build_ann(lqs, connection):
     check holds trivially; ann_exprs are the resolved select-clause
     expressions in as_sql() emission order for _lazy_params()."""
     qs = lqs._realize()
-    shape = _query_shape(qs.query, connection)
+    shape = query_shape(qs.query, connection)
     if shape is None:
         return _NO_SHAPE
     # Select-clause exprs in get_select() emission order: annotations plus
     # whatever values() put in query.select - _lazy_params() compiles them
     # for the params that precede the where tree's.
-    ann_exprs = tuple(_select_exprs(qs.query))
+    ann_exprs = tuple(select_exprs(qs.query))
     kind = _VALUES_KINDS.get(qs._iterable_class)
     return (
         shape,
@@ -1009,22 +1032,22 @@ def _lazy_build_ann(lqs, connection):
 # (model, db, ops_sig) -> (shape, vkind) | _NO_SHAPE. _lazy_build() output is
 # a pure function of the ops' structure; memoizing it skips the bookkeeping
 # walk on every same-structure chain.
-_BUILD_MEMO = {}
+_BUILD_MEMO = ShapeCache()
 
 # expr -> compiled select-clause params, for the ann_exprs side of
 # _lazy_params(). Keyed on the expr objects held alive by _BUILD_MEMO's
 # entries (hash is Expression.identity - structural, so equal exprs share).
-_ANN_PARAMS_MEMO = {}
+_ANN_PARAMS_MEMO = ShapeCache()
 
 
 def _spec_detail(struct, value, connection):
-    """_leaf_sig()'s detail for a spec: the same (lookup class, lhs output
+    """leaf_sig()'s detail for a spec: the same (lookup class, lhs output
     field, rhs) inputs, without constructing the leaf - plus the None-in-rhs
     flag _leaf_clause()'s negated-In sibling rule keys on (dedupe drops
     Nones, so the bare detail can't distinguish in=[1] from in=[1,None])."""
-    detail = _lookup_detail(struct[0], struct[5], value, connection)
-    if detail is _BAD_DETAIL:
-        return _BAD_DETAIL
+    detail = lookup_detail(struct[0], struct[5], value, connection, prepped=False)
+    if detail is BAD_DETAIL:
+        return BAD_DETAIL
     if detail and detail[0] == "in" and any(v is None for v in value):
         return (*detail, True)
     return detail
@@ -1038,14 +1061,14 @@ def _items_sig(items, connection):
         if isinstance(item[0], str):
             cconn, cneg, citems, cn = item
             sub = _items_sig(citems, connection)
-            if sub is _BAD_DETAIL:
-                return _BAD_DETAIL
+            if sub is BAD_DETAIL:
+                return BAD_DETAIL
             sig.append((cconn, cneg, sub, cn))
         else:
             struct, value = item
             detail = _spec_detail(struct, value, connection)
-            if detail is _BAD_DETAIL:
-                return _BAD_DETAIL
+            if detail is BAD_DETAIL:
+                return BAD_DETAIL
             sig.append((struct, detail))
     return tuple(sig)
 
@@ -1053,15 +1076,15 @@ def _items_sig(items, connection):
 def _ops_sig(lqs, connection):
     """The value-bearing signature of a lazy chain's recorded ops: every
     input _lazy_build() can observe, so equal sigs produce equal builds.
-    _BAD_DETAIL when a leaf's rhs can't be fingerprinted (the real build
+    BAD_DETAIL when a leaf's rhs can't be fingerprinted (the real build
     then decides; such chains aren't memoized)."""
     parts = [tuple(getattr(lqs.model._meta, "ordering", None) or ())]
     for op in lqs._lazy_ops:
         kind = op[0]
         if kind == "filter" or kind == "exclude":
             isig = _items_sig(op[3], connection)
-            if isig is _BAD_DETAIL:
-                return _BAD_DETAIL
+            if isig is BAD_DETAIL:
+                return BAD_DETAIL
             parts.append((kind, isig))
         elif kind == "annotate":
             sig = (
@@ -1069,12 +1092,12 @@ def _ops_sig(lqs, connection):
                 op[2],
                 tuple((a, _expr_key(raw), _expr_key(res)) for a, raw, res in op[1]),
             )
-            if any(k is _BAD_DETAIL or r is _BAD_DETAIL for _a, k, r in sig[2]):
-                return _BAD_DETAIL
+            if any(k is BAD_DETAIL or r is BAD_DETAIL for _a, k, r in sig[2]):
+                return BAD_DETAIL
             try:
                 hash(sig)
             except TypeError:
-                return _BAD_DETAIL
+                return BAD_DETAIL
             parts.append(sig)
         else:
             parts.append(op)
@@ -1176,16 +1199,14 @@ def _lazy_built(lqs, connection, db):
     if built is not None:
         return built
     osig = _ops_sig(lqs, connection)
-    if osig is _BAD_DETAIL:
+    if osig is BAD_DETAIL:
         built = lqs._lazy_built = _lazy_build(lqs, connection)
         return built
     bkey = (lqs.model, db, osig)
     built = _BUILD_MEMO.get(bkey, _MISS)
     if built is _MISS:
         built = lqs._lazy_built = _lazy_build(lqs, connection)
-        if len(_BUILD_MEMO) >= _MAX_SHAPES:
-            _BUILD_MEMO.clear()
-        _BUILD_MEMO[bkey] = built if built is _NO_SHAPE else (built[0], built[2], built[3])
+        _BUILD_MEMO.put(bkey, built if built is _NO_SHAPE else (built[0], built[2], built[3]))
         return built
     if built is _NO_SHAPE:
         return _NO_SHAPE
@@ -1207,21 +1228,75 @@ _PARAMS_EMPTY = "params:emptyresultset"
 # rhs_is_direct_value() leafs; value_key is a content snapshot (pk for model
 # instances, an itemwise tuple for sequences) so mutating a value can never
 # serve stale params.
-_PARAMS_MEMO = {}
+_PARAMS_MEMO = ShapeCache()
+
+
+# Types whose equality implies identical db params (`==` and hash are exact).
+_EQ_EXACT = frozenset({str, int, bool, bytes, type(None)})
+# Types where `==`/hash conflate values that prepare differently (1.0 == Decimal("1.0") ==
+# Decimal("1") would share one memo slot, as would 0.0 and -0.0), so key on repr() instead.
+_REPR_EXACT = frozenset(
+    {float, Decimal, UUID, datetime.date, datetime.datetime, datetime.time, datetime.timedelta}
+)
 
 
 def _param_vkey(value):
-    """Content-addressable key for a spec value, or an unhashable object the
-    memo lookup will reject (TypeError) and skip caching for."""
+    """Exact content key for a spec value: (type, representation) so values that merely
+    compare equal (1 / 1.0 / True / Decimal("1.0")) never share params. Raises TypeError for
+    values it can't key exactly; the memo lookup treats that as "don't memoize"."""
+    cls = type(value)
+    if cls in _EQ_EXACT:
+        return (cls, value)
+    if cls in _REPR_EXACT:
+        return (cls, repr(value))
     if isinstance(value, Model):
-        return (type(value), value.pk)
-    if isinstance(value, (list, tuple)):
-        return tuple((type(v), v.pk) if isinstance(v, Model) else v for v in value)
-    return value
+        return (cls, value.pk)
+    if cls in (list, tuple):
+        return (cls, tuple(_param_vkey(v) for v in value))
+    raise TypeError(f"cannot key {cls.__name__} exactly")
+
+
+def _exact_expr_key(obj):
+    """Exact structural key for an expression (or a piece of its `identity`).
+
+    `Expression.__eq__`/`__hash__` go through `identity`, a tuple of constructor args, so
+    `Value(1) == Value(1.0) == Value(True)` (and `Value(Decimal("1")) == Value(Decimal("1.0"))`):
+    keying a memo on the expression object itself serves one literal's params for another's.
+    Walk the identity and key every literal exactly instead. Raises TypeError for anything it
+    can't key exactly (the memo then just skips)."""
+    cls = type(obj)
+    # The walk is the cost, and most nodes are the strings/ints/tuples of an identity: test
+    # those first, before the isinstance/hasattr probes meant for expression objects.
+    if cls in _EQ_EXACT:
+        return (cls, obj)
+    if cls is tuple or cls is list:
+        return (cls, tuple([_exact_expr_key(o) for o in obj]))
+    if isinstance(obj, type | Field):  # classes, and model fields (hashed by field identity)
+        return obj
+    if hasattr(obj, "identity"):  # expressions, F, Q, When, ... - Django's constructor-args tuple
+        # One expression is keyed several times per evaluation (ops signature, annotation
+        # check, params memo), and the walk is the cost. Cache it on the object, stamped with
+        # the object's id: copy.copy() (resolve_expression() makes copies and then edits them)
+        # duplicates __dict__ but not the id, so a copy never inherits its source's key. Django
+        # caches `identity` itself on the instance the same way.
+        state = getattr(obj, "__dict__", None)
+        cached = state.get("_dj_mint_key") if state is not None else None
+        if cached is not None and cached[0] == id(obj):
+            return cached[1]
+        key = (cls, _exact_expr_key(obj.identity))
+        if state is not None:
+            state["_dj_mint_key"] = (id(obj), key)
+        return key
+    if isinstance(obj, tuple | list):  # namedtuple-ish subclasses
+        return (cls, tuple([_exact_expr_key(o) for o in obj]))
+    if hasattr(obj, "deconstruct") and not isinstance(obj, Model):
+        path, args, kwargs = obj.deconstruct()  # F("x"), OrderBy-free leaf helpers
+        return (path, _exact_expr_key(tuple(args)), _exact_expr_key(tuple(sorted(kwargs.items()))))
+    return _param_vkey(obj)
 
 
 def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
-    """_extract_params() over freshly re-instantiated leaf objects - a leaf
+    """extract_params() over freshly re-instantiated leaf objects - a leaf
     must not be re-processed (process_rhs() can mutate rhs, e.g. UUID
     lookups wrap it in another Replace() every call). compiler must already
     be a throwaway copy; params for (spec, db, value) triples are memoized
@@ -1233,12 +1308,13 @@ def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
     # param (datetime_extract_sql/_convert_tznames_to_sql); params computed
     # under one timezone would otherwise be served under another.
     tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
-    params = []
+    params: list = []
+    ent: Any
     for expr in ann_exprs:
         # ann_exprs are the memoized built entry's own expr objects - their
         # params are a pure function of (expr, db, tz), so compile once.
         try:
-            akey = (expr, db, tzname)
+            akey = (_exact_expr_key(expr), db, tzname)
             ent = _ANN_PARAMS_MEMO.get(akey, _MISS)
         except TypeError:
             akey = None
@@ -1247,9 +1323,7 @@ def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
             _, ps = compiler.compile(expr)
             ent = tuple(ps)
             if akey is not None:
-                if len(_ANN_PARAMS_MEMO) >= _MAX_SHAPES:
-                    _ANN_PARAMS_MEMO.clear()
-                _ANN_PARAMS_MEMO[akey] = ent
+                _ANN_PARAMS_MEMO.put(akey, ent)
         params.extend(ent)
     for spec in leaf_specs:
         struct, value = spec
@@ -1268,9 +1342,7 @@ def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
             else:
                 ent = tuple(ent)
             if vkey is not None:
-                if len(_PARAMS_MEMO) >= _MAX_SHAPES:
-                    _PARAMS_MEMO.clear()
-                _PARAMS_MEMO[vkey] = ent
+                _PARAMS_MEMO.put(vkey, ent)
         if ent is _PARAMS_EMPTY:
             raise EmptyResultSet
         params.extend(ent)
@@ -1278,31 +1350,49 @@ def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
 
 
 def _lazy_fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
+    """_fill() with the caller's already-resolved database pinned on the scratch queryset.
+
+    `qs.db` is a router call, and routers can see (and count) every call: the caller resolved
+    it once for this evaluation, so the verifying queryset must not ask again. The pin is
+    removed afterwards - the realized queryset is latched onto `lqs`, and later evaluations
+    must consult the router themselves, as stock does."""
+    qs = lqs._realize()
+    pinned = qs._db is None
+    if pinned:
+        qs._db = connection.alias
+    try:
+        return _fill(lqs, key, lazy_shape, leafs, connection, ann_exprs)
+    finally:
+        if pinned:
+            qs._db = None
+
+
+def _fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
     """Shape-miss path: replay the ops onto a real queryset, verify the lazy
-    key reproduces _query_shape() and lazy params reproduce as_sql()'s
+    key reproduces query_shape() and lazy params reproduce as_sql()'s
     params, then store Django's own (sql, spec, plan, compiler)."""
     qs = lqs._realize()
-    real_shape = _query_shape(qs.query, connection)
+    real_shape = query_shape(qs.query, connection)
     if real_shape is None or real_shape != lazy_shape:
         _LAZY_LEFT.add(key)
         return None
     if qs._iterable_class is ModelIterable:
-        planned = _model_plan(MintModelIterable(qs))
+        planned = model_plan(MintModelIterable(qs))
         vkeys = None
     else:
         kind = _VALUES_KINDS.get(qs._iterable_class)
         if kind is None:
             return None
         it_cls, vkind = kind
-        planned = _values_plan(it_cls(qs), vkind)
+        planned = values_plan(it_cls(qs), vkind)
         vkeys = (vkind,)
     if isinstance(planned, str):
         return None
     if planned is None:
         # Provably-empty shapes can cache the empty answer; value-dependent
         # empties (in=[]) cannot.
-        if _shape_matches_nothing(lazy_shape):
-            _SHAPE_CACHE[key] = (None, None, None, None)
+        if shape_matches_nothing(lazy_shape):
+            SHAPE_CACHE.put(key, (None, None, None, None))
         return None
     if vkeys is None:
         spec, plan, compiler, compiled = planned
@@ -1312,30 +1402,29 @@ def _lazy_fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
     try:
         params = _lazy_params(leafs, copy.copy(compiler), connection, connection.alias, ann_exprs)
     except EmptyResultSet:
-        params = _UNEXTRACTABLE
-    if params is _UNEXTRACTABLE or not same_values(list(compiled[1]), params):
+        params = UNEXTRACTABLE
+    if params is UNEXTRACTABLE or not same_values(list(compiled[1]), params):
         _LAZY_LEFT.add(key)
         return None
-    if len(_SHAPE_CACHE) >= _MAX_SHAPES:
-        _SHAPE_CACHE.clear()
-        _LAZY_LEFT.clear()
-    entry = (compiled[0], spec, plan, compiler)
-    _SHAPE_CACHE[key] = entry
+    # Global entries get a detached compiler (no Query values); this call keeps the real one.
+    detached = detach_compiler(compiler)
+    entry = (compiled[0], spec, plan, detached)
+    SHAPE_CACHE.put(key, entry)
     # _realize() latches onto the lqs, so later evals route through the
     # realized qs - shaped_compile() under the plain shape key for rows,
     # cached_compile()'s per-Query fingerprint for iterator(). Seed both
     # with the same compiler/sql rather than pay a second as_sql().
-    _SHAPE_CACHE.setdefault((qs.model, key[1], real_shape), (compiler, compiled[0]))
+    SHAPE_CACHE.put_if_absent((qs.model, key[1], real_shape), (detached, compiled[0]))
     # Compiling mutates the query: select_related joins materialize into
     # alias_map during as_sql(). The latched _realized queryset therefore
     # reports a different shape on later evals - seed that key too.
-    post_shape = _query_shape(qs.query, connection)
+    post_shape = query_shape(qs.query, connection)
     if post_shape is not None and post_shape != real_shape:
-        _SHAPE_CACHE.setdefault((qs.model, key[1], post_shape), (compiler, compiled[0]))
+        SHAPE_CACHE.put_if_absent((qs.model, key[1], post_shape), (detached, compiled[0]))
     qs.query._dj_mint_compile = (
         key[1],
-        _compile_fingerprint(qs.query),
-        compiler,
+        compile_fingerprint(qs.query),
+        detached,  # not `compiler`: that would make a Query <-> compiler reference cycle
         compiled,
     )
     return entry
@@ -1357,7 +1446,7 @@ def _lazy_entry(lqs, db):
     key = (lqs.model, db, "lazy", fetch_mode(lqs), vkind, shape)
     if key in _LAZY_LEFT:
         return _REALIZE
-    entry = _SHAPE_CACHE.get(key)
+    entry = SHAPE_CACHE.get(key)
     if entry is None:
         entry = _lazy_fill(lqs, key, shape, leafs, connection, ann_exprs)
         if entry is None:
@@ -1383,13 +1472,13 @@ def _lazy_rows(lqs):
         return fetch_convert(
             spec[1],
             spec[2],
-            plan.ops,
+            plan.native,
             plan.helpers,
             execute_native(compiler, (sql, tuple(params)), False, GET_ITERATOR_CHUNK_SIZE),
         )
     return fetch_hydrate(
         spec,
-        plan.ops,
+        plan.native,
         plan.helpers,
         execute_native(compiler, (sql, tuple(params)), False, GET_ITERATOR_CHUNK_SIZE),
     )
@@ -1421,14 +1510,14 @@ def _lazy_iter(lqs, db, chunk_size):
                     execute_native(compiler, compiled, True, chunk_size),
                     spec[1],
                     spec[2],
-                    plan.ops,
+                    plan.native,
                     plan.helpers,
                 )
             else:
                 it = hydrate_iter(
                     execute_native(compiler, compiled, True, chunk_size),
                     spec,
-                    plan.ops,
+                    plan.native,
                     plan.helpers,
                 )
             try:
@@ -1440,14 +1529,14 @@ def _lazy_iter(lqs, db, chunk_size):
                 yield from fetch_convert(
                     spec[1],
                     spec[2],
-                    plan.ops,
+                    plan.native,
                     plan.helpers,
                     execute_native(compiler, compiled, False, chunk_size),
                 )
             else:
                 yield from fetch_hydrate(
                     spec,
-                    plan.ops,
+                    plan.native,
                     plan.helpers,
                     execute_native(compiler, compiled, False, chunk_size),
                 )
@@ -1478,50 +1567,73 @@ def _single_params(prefix_exprs, leafs, model, db, connection):
     pkey = (db, tuple(getattr(e, "value", e) for e in prefix_exprs))
     prefix = _PREFIX_MEMO.get(pkey, _MISS)
     if prefix is _MISS:
-        prefix = _PREFIX_MEMO[pkey] = _prefix_params(prefix_exprs, connection)
-    if prefix is _UNEXTRACTABLE:
-        return _UNEXTRACTABLE
+        prefix = _PREFIX_MEMO[pkey] = prefix_params(prefix_exprs, connection)
+    if prefix is UNEXTRACTABLE:
+        return UNEXTRACTABLE
     compiler = copy.copy(_param_compiler(model, db))
     return prefix + _lazy_params(leafs, compiler, connection, db)
 
 
+def _realize_pinned(lqs, db, pins):
+    """lqs._realize() with the caller's resolved database pinned (see _lazy_fill): a stock
+    count()/exists() on the realized queryset must not ask the router a second time."""
+    qs = lqs._realize()
+    if qs._db is None:
+        qs._db = db
+        pins.append(qs)
+    return qs
+
+
 def _lazy_single(lqs, kind):
+    db = lqs.db
+    pins = []
+    try:
+        return _single(lqs, kind, db, pins)
+    finally:
+        for qs in pins:  # later evaluations consult the router themselves, as stock does
+            qs._db = None
+
+
+def _single(lqs, kind, db, pins):
     """count()/exists() on a lazy qs via the shape cache - no Query, no
     get_aggregation() clone, no as_sql() on a hit.
 
-    Miss: replay ops, verify lazy_shape[:8] == _query_shape()[:8], run the
-    stock call under _QS_CAPTURE and verify lazily-derived params match
+    Miss: replay ops, verify lazy_shape[:8] == query_shape()[:8], run the
+    stock call under QS_CAPTURE and verify lazily-derived params match
     Django's captured params. Mismatch → _LAZY_LEFT → materialize forever."""
-    db = lqs.db
     connection = connections[db]
+    if kind == "count" and _ops_sliced(lqs._lazy_ops):
+        # Sliced counts wrap in an aggregate subquery - stock machinery; no need to build a
+        # shape first just to find that out.
+        return STOCK_COUNT(_realize_pinned(lqs, db, pins))
     built = _lazy_built(lqs, connection, db)
     qs = None
     if built is _NO_SHAPE:
-        qs = lqs._realize()
+        qs = _realize_pinned(lqs, db, pins)
         return qs.count() if kind == "count" else qs.exists()
     shape, leafs, _vkind, ann_exprs = built
     if ann_exprs:
         # count()/exists() over annotated queries wraps the GROUP BY in a
         # subquery - stock machinery handles the rewrite.
-        qs = lqs._realize()
+        qs = _realize_pinned(lqs, db, pins)
         return qs.count() if kind == "count" else qs.exists()
     if kind == "count":
         if shape[-2] or shape[-1] is not None:
             # Sliced counts wrap in an aggregate subquery - stock machinery.
-            return _STOCK_COUNT(lqs._realize())
+            return STOCK_COUNT(_realize_pinned(lqs, db, pins))
         key = (lqs.model, db, "count", shape[:8])
         prefix_exprs = ()
         empty = 0
-        stock = _STOCK_COUNT
+        stock = STOCK_COUNT
     else:
         key = (lqs.model, db, "exists", shape[:8] + shape[-2:])
         prefix_exprs = (Value(1),)
         empty = False
-        stock = _STOCK_EXISTS
+        stock = STOCK_EXISTS
     if key not in _LAZY_LEFT:
-        entry = _SHAPE_CACHE.get(key)
-        if entry is _LEFT_TO_DJANGO:
-            return stock(lqs._realize())
+        entry = SHAPE_CACHE.get(key)
+        if entry is LEFT_TO_DJANGO:
+            return stock(_realize_pinned(lqs, db, pins))
         if entry is not None:
             if entry[0] is None:
                 return empty
@@ -1529,23 +1641,23 @@ def _lazy_single(lqs, kind):
                 params = _single_params(prefix_exprs, leafs, lqs.model, db, connection)
             except EmptyResultSet:
                 return empty
-            if params is _UNEXTRACTABLE:
-                return stock(lqs._realize())
-            val = _fetch_one(connection, entry[0], tuple(params))
+            if params is UNEXTRACTABLE:
+                return stock(_realize_pinned(lqs, db, pins))
+            val = fetch_one(connection, entry[0], tuple(params))
             if kind == "exists":
                 return bool(val)
             return val[0] if val else 0
         # Miss: verify the lazy shape against the realized query, then
-        # capture stock's SQL the same way _single_capture() does.
-        qs = lqs._realize()
-        real_shape = _query_shape(qs.query, connection)
+        # capture stock's SQL the same way single_capture() does.
+        qs = _realize_pinned(lqs, db, pins)
+        real_shape = query_shape(qs.query, connection)
         if real_shape is not None and real_shape[:8] == shape[:8]:
             cap = {}
-            _QS_CAPTURE.current = cap
+            QS_CAPTURE.current = cap
             try:
                 result = stock(qs)
             finally:
-                _QS_CAPTURE.current = None
+                QS_CAPTURE.current = None
             if cap:
                 try:
                     extracted = _single_params(prefix_exprs, leafs, lqs.model, db, connection)
@@ -1553,20 +1665,14 @@ def _lazy_single(lqs, kind):
                     extracted = None
                 if (
                     extracted is not None
-                    and extracted is not _UNEXTRACTABLE
+                    and extracted is not UNEXTRACTABLE
                     and same_values(list(cap["params"]), extracted)
                 ):
-                    if len(_SHAPE_CACHE) >= _MAX_SHAPES:
-                        _SHAPE_CACHE.clear()
-                        _LAZY_LEFT.clear()
-                    _SHAPE_CACHE[key] = (cap["sql"],)
+                    SHAPE_CACHE.put(key, (cap["sql"],))
                 else:
                     _LAZY_LEFT.add(key)
-            elif _shape_matches_nothing(shape):
-                if len(_SHAPE_CACHE) >= _MAX_SHAPES:
-                    _SHAPE_CACHE.clear()
-                    _LAZY_LEFT.clear()
-                _SHAPE_CACHE[key] = (None,)
+            elif shape_matches_nothing(shape):
+                SHAPE_CACHE.put(key, (None,))
             else:
                 # mint_execute_sql never captured - it's unpatched or the
                 # inner query isn't SINGLE-shapeable; either way this key
@@ -1574,7 +1680,7 @@ def _lazy_single(lqs, kind):
                 _LAZY_LEFT.add(key)
             return result
         _LAZY_LEFT.add(key)
-    qs = qs if qs is not None else lqs._realize()
+    qs = qs if qs is not None else _realize_pinned(lqs, db, pins)
     return qs.count() if kind == "count" else qs.exists()
 
 
@@ -1586,6 +1692,8 @@ class LazyQuerySet(QuerySet):
     materializes immediately. Every method not overridden here works because
     .query and _chain()/_clone() materialize transparently.
     """
+
+    _iterable_class: Any  # ModelIterable / ValuesIterable / (Flat)ValuesListIterable
 
     def __init__(self, base=None, ops=(), model=None, query=None, using=None, hints=None):
         if base is None:
@@ -1602,11 +1710,11 @@ class LazyQuerySet(QuerySet):
             self.model = model
             self._db = using
             self._hints = hints or {}
-            self._result_cache = None
+            self._result_cache: list | None = None
             self._sticky_filter = False
             self._for_write = False
             self._cloning_enabled = True
-            self._prefetch_related_lookups = ()
+            self._prefetch_related_lookups: tuple = ()
             self._prefetch_done = False
             self._known_related_objects = {}
             self._iterable_class = ModelIterable
@@ -1614,34 +1722,40 @@ class LazyQuerySet(QuerySet):
             self._fetch_mode = None
             self._defer_next_filter = False
             return
-        self._lazy_base = base
-        self._lazy_ops = ops
-        self._lazy_built = None
-        self._lazy_query = None
-        self._realized = None
-        self.model = base.model
-        self._db = base._db
-        self._hints = base._hints
-        self._result_cache = None
-        self._sticky_filter = getattr(base, "_sticky_filter", False)
-        self._for_write = base._for_write
-        self._cloning_enabled = getattr(base, "_cloning_enabled", True)
-        self._defer_next_filter = getattr(base, "_defer_next_filter", False)
-        self._prefetch_related_lookups = ()
-        self._prefetch_done = False
-        self._known_related_objects = getattr(base, "_known_related_objects", {})
-        self._iterable_class = base._iterable_class
-        self._fields = getattr(base, "_fields", None)
-        self._fetch_mode = getattr(base, "_fetch_mode", None)
+        # One __dict__ write instead of ~20 setattr calls: this class overrides __setattr__
+        # (to forward writes to a realized qs), and nothing is realized yet at construction.
+        fields = getattr(base, "_fields", None)
+        iterable_class = base._iterable_class
         # values()/values_list() ops determine the iterable class; the chain
         # always builds on _lazy_base (the pristine qs), so derive from ops.
         for op in ops:
             if op[0] == "values":
-                self._fields = op[1]
-                self._iterable_class = ValuesIterable
+                fields = op[1]
+                iterable_class = ValuesIterable
             elif op[0] == "values_list":
-                self._fields = op[1]
-                self._iterable_class = FlatValuesListIterable if op[2] else ValuesListIterable
+                fields = op[1]
+                iterable_class = FlatValuesListIterable if op[2] else ValuesListIterable
+        self.__dict__.update(
+            _lazy_base=base,
+            _lazy_ops=ops,
+            _lazy_built=None,
+            _lazy_query=None,
+            _realized=None,
+            model=base.model,
+            _db=base._db,
+            _hints=base._hints,
+            _result_cache=None,
+            _sticky_filter=getattr(base, "_sticky_filter", False),
+            _for_write=base._for_write,
+            _cloning_enabled=getattr(base, "_cloning_enabled", True),
+            _defer_next_filter=getattr(base, "_defer_next_filter", False),
+            _prefetch_related_lookups=(),
+            _prefetch_done=False,
+            _known_related_objects=getattr(base, "_known_related_objects", {}),
+            _iterable_class=iterable_class,
+            _fields=fields,
+            _fetch_mode=getattr(base, "_fetch_mode", None),
+        )
 
     # Query-set state _realize() copies onto the realized qs. If the realize
     # already happened (stock internals chain through clone.query.set_values,
@@ -1784,16 +1898,15 @@ class LazyQuerySet(QuerySet):
                     default_ordering = False
             elif op[0] == "annotate" and not has_group_by:
                 has_group_by = any(getattr(e, "contains_aggregate", False) for _a, _r, e in op[1])
-        return bool(
-            order_by
-            or (default_ordering and not has_group_by and (self.model._meta.ordering or ()))
-        )
+        model = self.model
+        assert model is not None  # a lazily built queryset always has its model
+        return bool(order_by or (default_ordering and not has_group_by and model._meta.ordering))
 
     def _fetch_all(self):
         if self._result_cache is None:
             # Once materialized (or externally mutated through .query), the
             # realized queryset is authoritative.
-            rows = _REALIZE if self._realized is not None else _lazy_rows(self)
+            rows: Any = _REALIZE if self._realized is not None else _lazy_rows(self)
             if rows is _REALIZE:
                 qs = self._realize()
                 qs._fetch_all()
@@ -1845,7 +1958,7 @@ class LazyQuerySet(QuerySet):
             return _STOCK_VALUES(target, *fields, **expressions)
         if expressions:
             # values(**expr) annotates - out of lazy scope.
-            return _STOCK_VALUES(self._realize(), *fields, **expressions)
+            return _stock_values_expressions(self._realize(), fields, expressions)
         if _resolve_values_fields(self.model, fields) is None:
             return _STOCK_VALUES(self._realize(), *fields)
         lqs = LazyQuerySet(self._lazy_base, self._lazy_ops + (("values", fields),))
@@ -1905,6 +2018,50 @@ class LazyQuerySet(QuerySet):
         if self._realized is None:
             return LazyQuerySet(self._lazy_base, self._lazy_ops)
         return self._realized.all()
+
+    def _first_last_target(self):
+        """The queryset first()/last() slice, or None to leave the call to stock.
+
+        Mirrors QuerySet.first(): `self` when it is ordered (or default ordering was switched
+        off), else self ordered by pk - decided from the recorded ops, without realizing a
+        Query. Anything that needs the real query (realized, sliced, cloning disabled, an
+        annotation that may add GROUP BY and so needs Django's aggregation check) is stock's."""
+        if (
+            self._realized is not None
+            or not self._cloning_enabled
+            or self._defer_next_filter
+            or _ops_sliced(self._lazy_ops)
+        ):
+            return None
+        if self.ordered:
+            return self, True
+        # Django 6.1 added `or not self.query.default_ordering` to first()/last(): an explicit
+        # order_by() (no ordering at all) is honoured instead of forcing pk ordering.
+        if _FIRST_LAST_HONORS_NO_ORDERING and any(
+            op[0] == "order_by" and not op[1] for op in self._lazy_ops
+        ):
+            return self, True
+        if any(op[0] == "annotate" for op in self._lazy_ops):
+            return None
+        return self, False
+
+    def first(self):
+        """Return the first object of a query or None if no match is found."""
+        target = self._first_last_target()
+        if target is None:
+            return _STOCK_FIRST(self)
+        queryset = self if target[1] else self.order_by("pk")
+        for obj in queryset[:1]:
+            return obj
+
+    def last(self):
+        """Return the last object of a query or None if no match is found."""
+        target = self._first_last_target()
+        if target is None:
+            return _STOCK_LAST(self)
+        queryset = self.reverse() if target[1] else self.order_by("-pk")
+        for obj in queryset[:1]:
+            return obj
 
     def __getitem__(self, k):
         if not isinstance(k, (int, slice)):
@@ -1985,7 +2142,7 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
         target._defer_next_filter = True
         return stock(target, *args, **kwargs)
     if isinstance(qs, LazyQuerySet):
-        if not qs._cloning_enabled:
+        if not getattr(qs, "_cloning_enabled", True):
             # Cloning-disabled filter mutates self's query and returns self.
             q = Q(*args, **kwargs)
             qs.query.add_q(~q if kind == "exclude" else q)
@@ -1996,7 +2153,7 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
         clean = True
         ann = _ann_exprs(qs._lazy_ops)
     else:
-        if not qs._cloning_enabled:
+        if not getattr(qs, "_cloning_enabled", True):
             return stock(qs, *args, **kwargs)
         sliced = qs.query.is_sliced
         clean = _base_is_clean(qs)
@@ -2033,7 +2190,25 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
     return LazyQuerySet(qs, (op,))
 
 
+# Stock values(**expressions) calls self.annotate(**expressions) internally. Left alone, that
+# lands in our patched annotate: it records a lazy annotate op, keys the expressions, and then
+# stock's `.query` access realizes it straight away - all wasted, and the result is the same
+# stock queryset. This flag makes that one nested annotate go straight to stock.
+_NESTED = threading.local()
+
+
+def _stock_values_expressions(target, fields, expressions):
+    _NESTED.stock_annotate = True
+    try:
+        return _STOCK_VALUES(target, *fields, **expressions)
+    finally:
+        _NESTED.stock_annotate = False
+
+
 def mint_annotate(self, *args, **kwargs):
+    if getattr(_NESTED, "stock_annotate", False):
+        _NESTED.stock_annotate = False  # only the immediate call; expressions may nest others
+        return _STOCK_ANNOTATE(self, *args, **kwargs)
     return _lazy_annotate(self, args, kwargs, True)
 
 
@@ -2061,19 +2236,19 @@ def _field_names(model):
 def _expr_key(expr):
     """(type, identity) - Expression.identity is Django's constructor-args
     signature, so Trunc(kind)/Extract(tzinfo) variants don't collide.
-    _BAD_DETAIL when identity is missing or unhashable - such ops_sig keys
+    BAD_DETAIL when identity is missing or unhashable - such ops_sig keys
     simply aren't memoized."""
     try:
-        return (type(expr), expr.identity)
+        return _exact_expr_key(expr)
     except (AttributeError, TypeError):
-        return _BAD_DETAIL
+        return BAD_DETAIL
 
 
 # (model, prior aliases+expr keys, new aliases+expr keys, select) ->
 # exception | None: add_annotation()'s resolve_expression() raises at
 # .annotate() call time (bad F refs, aggregate-in-aggregate, unresolvable
 # names), so replaying it on a scratch Query reproduces the exact raises.
-_ANN_CHECK = {}
+_ANN_CHECK = ShapeCache()
 
 
 def _check_annotations(model, prior, items, select):
@@ -2119,12 +2294,10 @@ def _check_annotations(model, prior, items, select):
         else:
             ent = q.annotations
         if key is not None:
-            if len(_ANN_CHECK) >= _MAX_SHAPES:
-                _ANN_CHECK.clear()
-            _ANN_CHECK[key] = ent
-    if isinstance(ent, dict):
-        return ent
-    raise ent
+            _ANN_CHECK.put(key, ent)
+    if isinstance(ent, BaseException):
+        raise ent
+    return ent
 
 
 def _lazy_annotate(qs, args, kwargs, select):
@@ -2134,7 +2307,11 @@ def _lazy_annotate(qs, args, kwargs, select):
         target._defer_next_filter = True
         return stock(target, *args, **kwargs)
     if isinstance(qs, LazyQuerySet):
-        if not qs._cloning_enabled or qs._realized is not None or qs._lazy_base is None:
+        if (
+            not getattr(qs, "_cloning_enabled", True)
+            or qs._realized is not None
+            or qs._lazy_base is None
+        ):
             return stock(qs._realize(), *args, **kwargs)
         ops = qs._lazy_ops
         # annotate() after a slice wraps the limited query - realize.
@@ -2142,7 +2319,11 @@ def _lazy_annotate(qs, args, kwargs, select):
             return stock(qs._realize(), *args, **kwargs)
         prior = tuple((a, e, op[2]) for op in ops if op[0] == "annotate" for a, _raw, e in op[1])
     else:
-        if not qs._cloning_enabled or qs.query.is_sliced or not _base_is_clean(qs):
+        if (
+            not getattr(qs, "_cloning_enabled", True)
+            or qs.query.is_sliced
+            or not _base_is_clean(qs)
+        ):
             return stock(qs, *args, **kwargs)
         ops = ()
         prior = ()
@@ -2193,7 +2374,7 @@ def _lazy_annotate(qs, args, kwargs, select):
 
 def mint_order_by(self, *field_names):
     if isinstance(self, LazyQuerySet):
-        if not self._cloning_enabled:
+        if not getattr(self, "_cloning_enabled", True):
             # Mutate self like stock's no-clone _chain().
             if _ops_sliced(self._lazy_ops):
                 raise TypeError("Cannot reorder a query once a slice has been taken.")
@@ -2239,7 +2420,7 @@ def _order_fields_lazy_ok(qs, field_names):
 def mint_select_related(self, *fields):
     if isinstance(self, LazyQuerySet):
         return LazyQuerySet.select_related(self, *fields)
-    if not self._cloning_enabled:
+    if not getattr(self, "_cloning_enabled", True):
         return _STOCK_SELECT_RELATED(self, *fields)
     if not fields:
         # Deprecated spelling: stock emits the warning at call time.
@@ -2252,7 +2433,7 @@ def mint_select_related(self, *fields):
 
 def mint_reverse(self):
     if isinstance(self, LazyQuerySet):
-        if not self._cloning_enabled:
+        if not getattr(self, "_cloning_enabled", True):
             if _ops_sliced(self._lazy_ops):
                 raise TypeError("Cannot reverse a query once a slice has been taken.")
             self.query.standard_ordering = not self.query.standard_ordering
@@ -2285,6 +2466,45 @@ def mint_getitem(self, k):
     return _STOCK_GETITEM(self, k)
 
 
+def _lazy_get_clone(qs, args, kwargs):
+    """filter(...).order_by()[:MAX_GET_RESULTS] as lazy ops, or None for stock's get().
+
+    That is what QuerySet.get() builds (clear ordering, LIMIT 21), except that stock reaches
+    for `clone.query` along the way and so realizes a full Query for every get(). Only chains
+    the lazy layer already accepts qualify, and those can never have distinct fields, a
+    combinator or select_for_update - the other branches of stock's get()."""
+    if getattr(qs, "_defer_next_filter", False) or not getattr(qs, "_cloning_enabled", True):
+        return None
+    if isinstance(qs, LazyQuerySet):
+        if qs._realized is not None or _ops_sliced(qs._lazy_ops):
+            return None
+    elif not _base_is_clean(qs):
+        return None
+    clone = qs.filter(*args, **kwargs)
+    if not isinstance(clone, LazyQuerySet) or clone._realized is not None:
+        return None
+    clone = clone.order_by()
+    if not isinstance(clone, LazyQuerySet) or clone._realized is not None:
+        return None
+    return clone[:MAX_GET_RESULTS]
+
+
+def mint_get(self, *args, **kwargs):
+    clone = _lazy_get_clone(self, args, kwargs)
+    if clone is None:
+        return _STOCK_GET(self, *args, **kwargs)
+    num = len(clone)
+    if num == 1:
+        return clone._result_cache[0]
+    name = self.model._meta.object_name
+    if not num:
+        raise self.model.DoesNotExist(f"{name} matching query does not exist.")
+    shown = num if num < MAX_GET_RESULTS else f"more than {MAX_GET_RESULTS - 1}"
+    raise self.model.MultipleObjectsReturned(
+        f"get() returned more than one {name} -- it returned {shown}!"
+    )
+
+
 def _name_like(fn, stock, name):
     # Manager methods are created via @wraps() on the QuerySet method;
     # introspection (and tests asserting __name__ parity) must see stock's.
@@ -2297,8 +2517,10 @@ def _name_like(fn, stock, name):
 def mint_values(self, *fields, **expressions):
     if isinstance(self, LazyQuerySet):
         return self.values(*fields, **expressions)
-    if expressions or not _base_is_clean(self):
-        return _STOCK_VALUES(self, *fields, **expressions)
+    if expressions:
+        return _stock_values_expressions(self, fields, expressions)
+    if not _base_is_clean(self):
+        return _STOCK_VALUES(self, *fields)
     if _resolve_values_fields(self.model, fields) is None:
         return _STOCK_VALUES(self, *fields)
     lqs = LazyQuerySet(self, (("values", fields),))
@@ -2346,6 +2568,7 @@ def install_lazy():
     QuerySet.values_list = _name_like(mint_values_list, _STOCK_VALUES_LIST, "values_list")
     QuerySet.annotate = _name_like(mint_annotate, _STOCK_ANNOTATE, "annotate")
     QuerySet.alias = _name_like(mint_alias, _STOCK_ALIAS, "alias")
+    QuerySet.get = _name_like(mint_get, _STOCK_GET, "get")
 
 
 def uninstall_lazy():
@@ -2359,3 +2582,4 @@ def uninstall_lazy():
     QuerySet.values_list = _STOCK_VALUES_LIST
     QuerySet.annotate = _STOCK_ANNOTATE
     QuerySet.alias = _STOCK_ALIAS
+    QuerySet.get = _STOCK_GET

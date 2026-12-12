@@ -1,0 +1,34 @@
+name: fuzz
+
+# Long differential-fuzzing run: random queryset chains must give identical rows and SQL under
+# dj_mint and stock Django (tests/unit/test_fuzz.py). The PR suite runs a fast profile; this
+# one explores far more examples and is where new cache-key bugs tend to surface.
+on:
+  schedule:
+    - cron: "17 4 * * 1"  # Mondays
+  workflow_dispatch:
+    inputs:
+      examples_profile:
+        description: "hypothesis profile"
+        default: thorough
+        type: string
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install
+        run: |
+          pip install maturin pytest pytest-django hypothesis "django>=6.1,<7.0"
+          pip install -e .
+      - name: Fuzz
+        env:
+          HYPOTHESIS_PROFILE: ${{ inputs.examples_profile || 'thorough' }}
+        run: pytest tests/unit/test_fuzz.py -q --hypothesis-show-statistics

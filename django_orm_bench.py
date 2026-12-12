@@ -371,7 +371,7 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None, annotat
                 # stock variants above stay genuinely stock.
                 from django.db.models.sql.compiler import SQLCompiler
 
-                from dj_mint.compiler import _STOCK_EXECUTE_SQL, mint_execute_sql
+                from dj_mint.single import STOCK_EXECUTE_SQL, mint_execute_sql
 
                 def run():
                     if SQLCompiler.execute_sql is mint_execute_sql:
@@ -380,7 +380,7 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None, annotat
                     try:
                         return fn()
                     finally:
-                        SQLCompiler.execute_sql = _STOCK_EXECUTE_SQL
+                        SQLCompiler.execute_sql = STOCK_EXECUTE_SQL
 
                 return run
 
@@ -403,7 +403,7 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None, annotat
                     "mint_iterator": mint_iterator,
                     "mint_count": mint_count,
                     "mint_exists": mint_exists,
-                    "fast_iter_rust": end_to_end(dj_mint.HydrateOnlyModelIterable),
+                    "fast_iter_rust": end_to_end(dj_mint.iterables.HydrateOnlyModelIterable),
                     "rust_fetch_loop": end_to_end(dj_mint.MintModelIterable),
                 }
             else:
@@ -425,8 +425,8 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None, annotat
                     "values_list_fast": values_list_fast,
                     "values_fast": values_fast,
                     "rust_hydrate_loop": rust_hydrate_loop,
-                    "fast_iter_py": end_to_end(dj_mint.HydrateOnlyPyModelIterable),
-                    "fast_iter_rust": end_to_end(dj_mint.HydrateOnlyModelIterable),
+                    "fast_iter_py": end_to_end(dj_mint.iterables.HydrateOnlyPyModelIterable),
+                    "fast_iter_rust": end_to_end(dj_mint.iterables.HydrateOnlyModelIterable),
                     "rust_fetch_loop": end_to_end(dj_mint.MintModelIterable),
                 }
 

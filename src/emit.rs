@@ -6,7 +6,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 
-use crate::convert::Op;
+use crate::convert::{Op, Plan, PlanArg};
 use crate::ffi::{cell, dict_new, dict_set, intern_all, new_instance, row_tuple};
 use crate::spec::{spec_node, ModelNode, RawSerNode, Related, SerNode, Setter};
 
@@ -14,32 +14,25 @@ use crate::spec::{spec_node, ModelNode, RawSerNode, Related, SerNode, Setter};
 // Builders. Ctx holds the per-call constants every row needs.
 // ---------------------------------------------------------------------------
 
-pub(crate) struct Ctx<'py> {
+pub(crate) struct Ctx<'a, 'py> {
     py: Python<'py>,
-    ops: Vec<Op<'py>>,
+    ops: &'a [Op],
     all_pass: bool,
     empty: Bound<'py, PyTuple>,
     state_key: Bound<'py, PyString>,
     fields_cache_key: Bound<'py, PyString>,
 }
 
-impl<'py> Ctx<'py> {
-    pub(crate) fn new(
-        py: Python<'py>,
-        ops: &[i64],
-        helpers: &Bound<'py, PyList>,
-    ) -> PyResult<Self> {
-        Ok(Ctx {
+impl<'a, 'py> Ctx<'a, 'py> {
+    pub(crate) fn new(py: Python<'py>, plan: &'a Plan) -> Self {
+        Ctx {
             py,
-            ops: ops
-                .iter()
-                .map(|&op| Op::parse(op, helpers))
-                .collect::<PyResult<_>>()?,
-            all_pass: ops.iter().all(|&op| op == 0), // 0 = pass through
+            ops: &plan.ops,
+            all_pass: plan.all_pass,
             empty: PyTuple::empty(py),
             state_key: pyo3::intern!(py, "_state").clone(),
             fields_cache_key: pyo3::intern!(py, "fields_cache").clone(),
-        })
+        }
     }
 
     /// `d[k] = convert(row[col])`, skipping the extra reference for pass-through columns.
@@ -191,7 +184,8 @@ pub(crate) fn hydrate<'py>(
     state_proto: Bound<'py, PyDict>,
 ) -> PyResult<Bound<'py, PyList>> {
     let ncols = attnames.len();
-    let ctx = Ctx::new(py, &vec![0; ncols], &PyList::empty(py))?;
+    let plan = Plan::parse(&vec![0; ncols], &PyList::empty(py))?;
+    let ctx = Ctx::new(py, &plan);
     let node = ModelNode {
         model: model.unbind(),
         keys: intern_all(&attnames),
@@ -222,14 +216,16 @@ pub(crate) fn hydrate_tree<'py>(
     py: Python<'py>,
     root_spec: Bound<'py, PyAny>,
     rows: &Bound<'py, PyList>,
-    ops: Vec<i64>,
+    ops: &Bound<'py, PyAny>,
     helpers: &Bound<'py, PyList>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let ctx = Ctx::new(py, &ops, helpers)?;
-    let root = spec_node(&root_spec, ops.len())?;
+    let plan = PlanArg::from_py(ops, helpers)?;
+    let ncols = plan.plan().ops.len();
+    let ctx = Ctx::new(py, plan.plan());
+    let root = spec_node(&root_spec, ncols)?;
     let objs = rows
         .iter()
-        .map(|row| ctx.build_obj(root.node(), &row_tuple(row, ops.len())?))
+        .map(|row| ctx.build_obj(root.node(), &row_tuple(row, ncols)?))
         .collect::<PyResult<Vec<_>>>()?;
     PyList::new(py, objs)
 }
@@ -239,6 +235,22 @@ pub(crate) enum RowKind {
     Dict,
     Tuple,
     Scalar,
+}
+
+/// The plan must cover every column the output shape reads (shared by convert_rows and the
+/// fetch/iter variants).
+pub(crate) fn check_kind_width(kind: &RowKind, nkeys: usize, ncols: usize) -> PyResult<()> {
+    let needed = match kind {
+        RowKind::Dict => nkeys,
+        RowKind::Tuple => ncols,
+        RowKind::Scalar => 1,
+    };
+    if ncols < needed {
+        return Err(PyValueError::new_err(format!(
+            "ops has {ncols} entries, need at least {needed}"
+        )));
+    }
+    Ok(())
 }
 
 impl TryFrom<u8> for RowKind {
@@ -261,29 +273,21 @@ pub(crate) fn convert_rows<'py>(
     kind: u8,
     keys: Vec<Bound<'py, PyString>>,
     rows: &Bound<'py, PyList>,
-    ops: Vec<i64>,
+    ops: &Bound<'py, PyAny>,
     helpers: &Bound<'py, PyList>,
 ) -> PyResult<Bound<'py, PyList>> {
     let kind = RowKind::try_from(kind)?;
-    let needed = match kind {
-        RowKind::Dict => keys.len(),
-        RowKind::Tuple => ops.len(),
-        RowKind::Scalar => 1,
-    };
-    if ops.len() < needed {
-        return Err(PyValueError::new_err(format!(
-            "ops has {} entries, need at least {needed}",
-            ops.len()
-        )));
-    }
-    let ctx = Ctx::new(py, &ops, helpers)?;
+    let plan = PlanArg::from_py(ops, helpers)?;
+    let ncols = plan.plan().ops.len();
+    check_kind_width(&kind, keys.len(), ncols)?;
+    let ctx = Ctx::new(py, plan.plan());
     let keys = match kind {
         RowKind::Dict => intern_all(&keys),
         _ => Vec::new(),
     };
     let out = rows
         .iter()
-        .map(|row| ctx.emit_row(&kind, &keys, &row_tuple(row, ops.len())?))
+        .map(|row| ctx.emit_row(&kind, &keys, &row_tuple(row, ncols)?))
         .collect::<PyResult<Vec<_>>>()?;
     PyList::new(py, out)
 }
@@ -350,14 +354,16 @@ pub(crate) fn serialize_tree<'py>(
     py: Python<'py>,
     root_spec: RawSerNode<'py>,
     rows: &Bound<'py, PyList>,
-    ops: Vec<i64>,
+    ops: &Bound<'py, PyAny>,
     helpers: &Bound<'py, PyList>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let ctx = Ctx::new(py, &ops, helpers)?;
-    let root = SerNode::parse(root_spec, ops.len())?;
+    let plan = PlanArg::from_py(ops, helpers)?;
+    let ncols = plan.plan().ops.len();
+    let ctx = Ctx::new(py, plan.plan());
+    let root = SerNode::parse(root_spec, ncols)?;
     let out = rows
         .iter()
-        .map(|row| ctx.emit_dict(&root, &row_tuple(row, ops.len())?))
+        .map(|row| ctx.emit_dict(&root, &row_tuple(row, ncols)?))
         .collect::<PyResult<Vec<_>>>()?;
     PyList::new(py, out)
 }

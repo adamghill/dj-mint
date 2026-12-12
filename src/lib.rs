@@ -25,6 +25,7 @@ mod spec;
 
 use pyo3::prelude::*;
 
+use crate::convert::{parse_plan, ParsedPlan};
 use crate::emit::{convert_rows, flat_key, hydrate, hydrate_tree, serialize_tree};
 use crate::fetch::{fetch_convert, fetch_hydrate, fetch_serialize};
 use crate::iter::{convert_iter, hydrate_iter, serialize_iter, RowIter};
@@ -33,6 +34,8 @@ use crate::spec::{parse_spec, ParsedModelSpec};
 #[pymodule]
 fn _djmint(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ParsedModelSpec>()?;
+    m.add_class::<ParsedPlan>()?;
+    m.add_function(wrap_pyfunction!(parse_plan, m)?)?;
     m.add_function(wrap_pyfunction!(hydrate, m)?)?;
     m.add_function(wrap_pyfunction!(hydrate_tree, m)?)?;
     m.add_function(wrap_pyfunction!(convert_rows, m)?)?;

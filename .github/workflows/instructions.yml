@@ -1,0 +1,37 @@
+name: instructions
+
+# CPU instruction counts per query under callgrind (tests/bench/instructions.py). Counts are
+# almost noise-free, so unlike wall-clock timings on shared runners they can gate small
+# regressions - but only as the mint/stock *ratio* measured in the same job.
+#
+# Not a required check yet: this workflow has no committed baseline. To turn it into a gate,
+# download the `instructions` artifact of a good run, commit it as tests/bench/instructions.base.json
+# and add `--compare tests/bench/instructions.base.json` to the run step below.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * 1"
+
+jobs:
+  instructions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install valgrind
+        run: sudo apt-get update && sudo apt-get install -y valgrind
+      - name: Install
+        run: |
+          pip install maturin "django>=6.1,<7.0"
+          pip install -e .
+      - name: Count instructions
+        run: python tests/bench/instructions.py --json instructions.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: instructions
+          path: instructions.json

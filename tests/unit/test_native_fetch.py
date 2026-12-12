@@ -10,8 +10,8 @@ from dj_mint._djmint import (
     hydrate_iter,
     parse_spec,
 )
-from dj_mint.compiler import compile_query, execute_native
 from dj_mint.conversion import conversion_plan
+from dj_mint.execute import compile_query, execute_native
 from dj_mint.specs import flat_spec, root_spec, serialize_root_spec
 from helpers import state, stock, tree
 from testapp.models import Author, Book
@@ -217,3 +217,49 @@ def test_hydrate_iter_row_error_closes():
         next(iter(it))
     with pytest.raises(Exception, match="closed"):
         cursor.fetchall()
+
+
+class _FakeCursor:
+    """fetchmany() yields the given chunks in order, then the sentinel."""
+
+    def __init__(self, *chunks):
+        self.chunks = list(chunks)
+        self.closed = False
+
+    def fetchmany(self, n):
+        return self.chunks.pop(0) if self.chunks else []
+
+    def close(self):
+        self.closed = True
+
+
+def test_row_iter_stops_after_error():
+    """A generator that raised is finished. RowIter must not serve the rows it had already
+    emitted from the failing chunk on the *next* __next__ call."""
+    good = (1, "alice", "nyc")
+    bad = (2, "bob")  # too short for Author's 3 columns
+    cursor = _FakeCursor([good, good, bad, good])
+    qs = Author.objects.all()
+    compiler, _ = _compiled(qs)
+    spec = flat_spec(compiler, qs, "default")
+    plan = conversion_plan(compiler)
+    it = hydrate_iter((cursor, 100, [], None), spec, plan.native, plan.helpers)
+    with pytest.raises(ValueError, match="row has 2 values"):
+        next(it)
+    assert cursor.closed
+    with pytest.raises(StopIteration):
+        next(it)
+
+
+def test_parsed_plan_is_interchangeable_with_raw_ops():
+    qs = Book.objects.order_by("pk")
+    compiler, compiled = _compiled(qs)
+    spec = flat_spec(compiler, qs, "default")
+    plan = conversion_plan(compiler)
+    assert len(plan.native) == len(plan.ops)
+    assert plan.native is plan.native  # parsed once, then reused
+    with stock():
+        expected = [state(b) for b in qs]
+    for ops in (plan.ops, plan.native):
+        fetch = execute_native(compiler, compiled, False, 100)
+        assert [state(b) for b in fetch_hydrate(spec, ops, plan.helpers, fetch)] == expected

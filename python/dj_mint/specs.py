@@ -6,16 +6,18 @@ NamedTuple field order is part of the contract with src/lib.rs.
 """
 
 from enum import IntEnum
-from functools import partial
+from functools import cache, partial
+from types import CodeType
 from typing import Any, NamedTuple
 
 from django.db.models.base import ModelState
 from django.db.models.expressions import Col
 from django.db.models.fields.mixins import FieldCacheMixin
+from django.db.models.sql.compiler import SQLCompiler
 
 from ._djmint import flat_key as _native_flat_key
 from ._djmint import parse_spec
-from .conversion import _plans_generation, cached_plan, merged_plan
+from .conversion import cached_plan, merged_plan, plans_generation
 from .eligibility import concrete_attnames, fetch_mode, model_reason
 from .exceptions import IneligibleError
 from .hydration import state_proto
@@ -61,11 +63,37 @@ class SerializeSpec(NamedTuple):
     children: tuple[tuple[str, "SerializeSpec"], ...]
 
 
-_DJANGO_SETTER = "SQLCompiler.get_related_selections.<locals>."
-# local_setter_noop, and the non-unique remote_setter `lambda x, y: None`.
-_NOOP_SETTERS = frozenset({_DJANGO_SETTER + "local_setter_noop", _DJANGO_SETTER + "<lambda>"})
-_LOCAL_SETTER = _DJANGO_SETTER + "local_setter"
-_REMOTE_SETTER = _DJANGO_SETTER + "remote_setter"
+def _is_noop_code(code):
+    """`lambda x, y: None` / `def f(x, y): pass`: two args, touches no names, returns None."""
+    return (
+        code.co_argcount == 2
+        and not code.co_names
+        and not code.co_freevars
+        and code.co_consts in ((None,), ())
+    )
+
+
+@cache
+def _setter_codes():
+    """(noop, local_setter, remote_setter) code objects of the closures defined inside
+    SQLCompiler.get_related_selections().
+
+    Setters are recognised by code-object identity, not by __qualname__ strings: a renamed or
+    added closure in a future Django makes this return empty sets (every setter is then
+    called as-is: slower but exact) instead of silently misclassifying something.
+    """
+    noop, local, remote = set(), set(), set()
+    outer = SQLCompiler.get_related_selections.__code__
+    for const in outer.co_consts:
+        if not isinstance(const, CodeType):
+            continue
+        if const.co_name in ("local_setter_noop", "<lambda>") and _is_noop_code(const):
+            noop.add(const)
+        elif const.co_name == "local_setter":
+            local.add(const)
+        elif const.co_name == "remote_setter":
+            remote.add(const)
+    return frozenset(noop), frozenset(local), frozenset(remote)
 
 
 def setter_spec(setter):
@@ -77,13 +105,14 @@ def setter_spec(setter):
     """
     if getattr(setter, "__func__", None) is FieldCacheMixin.set_cached_value:
         return Setter(SetterKind.CACHE, setter.__self__.cache_name)
-    if getattr(setter, "__qualname__", "") in _NOOP_SETTERS:
+    noop, local, remote = _setter_codes()
+    if getattr(setter, "__code__", None) in noop:
         return NOOP_SETTER
     if isinstance(setter, partial) and len(setter.args) == 1 and not setter.keywords:
-        qualname = getattr(setter.func, "__qualname__", "")
-        if qualname == _LOCAL_SETTER:
+        code = getattr(setter.func, "__code__", None)
+        if code in local:
             return Setter(SetterKind.REMOTE_CACHE, setter.args[0].remote_field.cache_name)
-        if qualname == _REMOTE_SETTER:
+        if code in remote:
             return Setter(SetterKind.SETATTR, setter.args[0])
     return Setter(SetterKind.CALL, setter)
 
@@ -233,7 +262,7 @@ _MAX_FLAT = 256
 
 def _flat_key(compiler, qs):
     """Cache key covering everything flat_spec() and the Col-column plan depend on."""
-    return _native_flat_key(compiler, qs, Col, _plans_generation)
+    return _native_flat_key(compiler, qs, Col, plans_generation())
 
 
 def _related_sig(select_related):

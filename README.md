@@ -61,7 +61,7 @@ class Book(models.Model):
 - **Deferred queryset construction** — `filter()` / `exclude()` / `order_by()` / `reverse()` / `[a:b]` / `select_related()` on a fresh queryset record the operation instead of building a `Query` (a `LazyQuerySet` — a real `QuerySet` subclass, so `isinstance` checks and unlisted methods still work; `.query` materializes on demand). The first evaluation of each op-shape verifies the recorded ops produce the same SQL/params the real `Query` would before the cache entry is trusted.
 - **`count()` / `exists()` / `aggregate()`** — single-result queries go through the same shape cache, skipping `get_aggregation()`'s clone and `as_sql()` on hits. On a lazy chain, `count()`/`exists()` capture Django's own aggregate SQL the first time, so a cached shape never builds a `Query` at all.
 - **Serialization** — `dj_mint.serialize(qs)` emits dicts straight from raw rows, no model objects ever built; `select_related()` becomes nested dicts. 
-- **JSON output** — `dj_mint.to_json(qs)` outputs a ready-to-serve response body via `json.dumps(DjangoJSONEncoder)`. Or use `to_json(qs, encoder=lambda r: orjson.dumps(r, default=str).decode())` to swap in a faster codec with the same behavior as `DjangoJSONEncoder`.
+- **JSON output** — `dj_mint.to_json(qs)` outputs a ready-to-serve response body via `json.dumps(DjangoJSONEncoder)`. Or pass `to_json(qs, encoder=lambda r: orjson.dumps(r, default=str).decode())` to swap in a faster codec — note it is *not* byte-identical to `DjangoJSONEncoder` for datetimes (microseconds vs milliseconds) or timedeltas (`1 day, 0:00:00` vs ISO 8601); UUIDs and Decimals match.
 
 ## 🛡️ The safety rule
 
@@ -210,6 +210,8 @@ DJ_MINT_TEST_HOST=localhost                        # if not /tmp socket
 `tests/unit` and `tests/bench` configure Django differently, so run them in
 separate `pytest` invocations.
 
+`HYPOTHESIS_PROFILE=thorough pytest tests/unit/test_fuzz.py` runs the differential fuzzer much longer (CI does this weekly).
+
 `nox` covers the supported matrix (needs `cargo` to build the wheel):
 
 ```bash
@@ -262,7 +264,8 @@ Whole-suite status (19,749 tests, Django 6.1; same failures as stock):
 ## 🛠️ Development
 
 ```bash
-maturin develop --release     # build the extension into the venv
+maturin develop --release     # build the extension into the venv (re-run after any src/*.rs change)
+maturin build --release --features abi3   # one wheel for every Python >= 3.11 (what release.yml ships)
 ruff check python tests       # lint (config in pyproject.toml)
 ty check python               # typecheck
 cargo fmt --check && cargo clippy -- -D warnings
@@ -271,8 +274,8 @@ cargo fmt --check && cargo clippy -- -D warnings
 Layout:
 
 - `src/lib.rs` — `hydrate`, `hydrate_tree`, `convert_rows`, `serialize_tree` plus `fetch_*` variants that also run the `cursor_iter` fetch loop in Rust (PyO3, unsafe CPython API; spec column indexes are bounds-checked at parse time)
-- `python/dj_mint/` — `__init__.py` re-exports the public API from: `iterables` (the QuerySet iterables + `mint_count`/`mint_exists`), `patching` (`install`/`uninstall`), `queryset` (`MintQuerySet`), `serialization` (`serialize`/`to_json`), `eligibility`, `conversion` (per-column op plan, cached per connection by column layout), `specs` (column layouts for the native module, cached per connection for non-select_related queries), `compiler` (shape-keyed compile cache + `mint_execute_sql`), `lazy` (`LazyQuerySet` op recording + lazy shape keys), `hydration` and `exceptions` (`IneligibleError`); `_djmint.pyi` is the stub for the native module
-- `tests/unit/` — pytest suite: queryset-level parity with stock Django (`test_install`, `test_hydrate`, `test_serialize`) and direct tests of the native module (`test_native_*`)
+- `python/dj_mint/` — `__init__.py` re-exports the public API from: `iterables` (the QuerySet iterables), `patching` (`install`/`uninstall`), `queryset` (`MintQuerySet`), `serialization` (`serialize`/`to_json`), `eligibility`, `conversion` (per-column op plan, cached per connection by column layout; `ConversionPlan.native` is the same plan parsed once by Rust), `specs` (column layouts for the native module), `execute` (compile-then-execute, per-`Query` compile cache), `shape` (structural query fingerprints + param re-derivation), `cache` (the bounded process-wide `SHAPE_CACHE`), `single` (`count()`/`exists()`/`aggregate()` via `mint_execute_sql`), `lazy` (`LazyQuerySet` op recording + lazy shape keys), `hydration` and `exceptions` (`IneligibleError`); `_djmint.pyi` is the stub for the native module. See `AGENTS.md` for the invariants contributors must keep
+- `tests/unit/` — pytest suite: queryset-level parity with stock Django (`test_install`, `test_hydrate`, `test_serialize`), direct tests of the native module (`test_native_*`), and differential fuzzing against stock (`test_fuzz`: seeded random chains + hypothesis)
 - `tests/bench/` — pytest-benchmark suite
 - `tests/testapp/` — the models and shared Django settings both suites use
 - `django_orm_bench.py` — the benchmark (raw cursor → values → list →

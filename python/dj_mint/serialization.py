@@ -5,9 +5,10 @@ import json
 from django.core.serializers.json import DjangoJSONEncoder
 
 from ._djmint import fetch_serialize
-from .compiler import compile_query, execute_native, shaped_compile
 from .conversion import conversion_plan
 from .exceptions import IneligibleError
+from .execute import compile_query, execute_native
+from .shape import shaped_compile
 from .specs import serialize_root_spec
 
 
@@ -33,7 +34,7 @@ def serialize(qs, chunk_size=2000):
         raise IneligibleError("conversion plan cannot reproduce apply_converters()")
     yield from fetch_serialize(
         spec,
-        plan.ops,
+        plan.native,
         plan.helpers,
         execute_native(compiler, compiled, False, chunk_size),
     )
@@ -42,12 +43,17 @@ def serialize(qs, chunk_size=2000):
 def to_json(qs, chunk_size=2000, *, encoder=None, **json_kw):
     """Queryset -> JSON string. serialize() + json.dumps(DjangoJSONEncoder).
 
-    encoder: optional callable(list[dict]) -> str|bytes, for a faster codec
-    without adding a dependency, e.g.
-        dj_mint.to_json(qs, encoder=lambda r: orjson.dumps(r, default=str))
-    orjson handles datetime/UUID natively and `default=str` covers Decimal
-    the same way DjangoJSONEncoder does (~7x faster than json.dumps here).
+    encoder: optional callable(list[dict]) -> str|bytes, for a faster codec,
+    e.g. `encoder=lambda r: orjson.dumps(r, default=str)`. It replaces
+    DjangoJSONEncoder entirely (and `json_kw` is ignored), so the *output is not
+    identical* for every type: DjangoJSONEncoder writes datetimes with millisecond
+    precision (`...05.123Z`) and timedeltas as ISO 8601 durations (`P1DT00H00M00S`),
+    whereas orjson writes microseconds (`+00:00` or `Z` per its options) and
+    `default=str` renders timedeltas as `1 day, 0:00:00`. UUID and Decimal-as-str
+    match. If byte-for-byte parity with DjangoJSONEncoder matters, don't pass `encoder`.
     """
+    if encoder is not None and json_kw:
+        raise TypeError("json.dumps() options are ignored when `encoder` is given")
     rows = list(serialize(qs, chunk_size=chunk_size))
     if encoder is not None:
         return encoder(rows)

@@ -11,10 +11,23 @@ import django
 from django.conf import settings
 
 
+def is_postgres():
+    return os.environ.get("DJ_MINT_TEST_DB", "").startswith("postgres:")
+
+
+def _sqlite(name):
+    # Shared-cache in-memory: every thread's connection sees the same database (a plain
+    # ":memory:" gives each connection - and so each worker thread - its own empty one).
+    return {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": f"file:djmint_{name}?mode=memory&cache=shared",
+    }
+
+
 def _database():
     db = os.environ.get("DJ_MINT_TEST_DB", "")
     if not db.startswith("postgres:"):
-        return {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}
+        return _sqlite("default")
     database = {
         "ENGINE": "django.db.backends.postgresql",
         "NAME": db.split(":", 1)[1],
@@ -33,15 +46,19 @@ def configure(installed_apps):
     patches it per test, so the two suites can't share a process.
     """
     if settings.configured:
-        if list(settings.INSTALLED_APPS) != list(installed_apps):
+        if [a for a in settings.INSTALLED_APPS if a != "django.contrib.postgres"] != list(
+            installed_apps
+        ):
             raise RuntimeError(
                 "tests/unit and tests/bench need different Django settings; "
                 "run them in separate pytest invocations"
             )
         return
     settings.configure(
-        DATABASES={"default": _database()},
-        INSTALLED_APPS=list(installed_apps),
+        # "other" is always in-memory SQLite: a second alias (same vendor as default on SQLite
+        # runs, a *different* vendor on Postgres runs) for multi-db / router tests.
+        DATABASES={"default": _database(), "other": _sqlite("other")},
+        INSTALLED_APPS=[*installed_apps, *(["django.contrib.postgres"] if is_postgres() else [])],
         USE_TZ=True,
         SECRET_KEY="x",
         DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",

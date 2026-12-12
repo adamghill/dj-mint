@@ -23,15 +23,20 @@ configure(["testapp"])  # NOT dj_mint: patch explicitly per test
 from django.db import connection  # noqa: E402
 
 import dj_mint  # noqa: E402
-from testapp.models import Author, Book  # noqa: E402
+from testapp.models import Author, Book, Tag  # noqa: E402
 
 N_BOOKS = 2000
 
 
 @pytest.fixture(scope="session", autouse=True)
-def data():  # no pytest-django; create the schema manually
+def data(django_db_blocker):  # we create the schema ourselves; pytest-django must not block it
+    with django_db_blocker.unblock():
+        yield from _populate()
+
+
+def _populate():
     with connection.schema_editor() as ed:
-        for m in (Author, Book):
+        for m in (Tag, Author, Book):  # Author's M2M through table needs Tag (enforced on Postgres)
             ed.create_model(m)
     authors = [Author.objects.create(name=f"a{i}", city="nyc") for i in range(10)]
     Book.objects.bulk_create(
@@ -46,7 +51,7 @@ def data():  # no pytest-django; create the schema manually
     )
     yield
     with connection.schema_editor() as ed:
-        for m in (Book, Author):
+        for m in (Book, Author, Tag):
             ed.delete_model(m)
 
 

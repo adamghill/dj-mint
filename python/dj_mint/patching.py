@@ -9,21 +9,24 @@ from django.db.models.query import (
 )
 from django.db.models.sql.compiler import SQLCompiler
 
-from .compiler import _STOCK_EXECUTE_SQL, mint_execute_sql
 from .iterables import (
-    _STOCK_COUNT,
-    _STOCK_EXISTS,
-    _STOCK_FETCH_ALL,
+    STOCK_FETCH_ALL,
     STOCK_ITER,
     MintFlatValuesListIterable,
     MintModelIterable,
     MintValuesIterable,
     MintValuesListIterable,
     _fetch_all,
-    mint_count,
-    mint_exists,
 )
 from .lazy import install_lazy, uninstall_lazy
+from .single import (
+    STOCK_COUNT,
+    STOCK_EXECUTE_SQL,
+    STOCK_EXISTS,
+    mint_count,
+    mint_execute_sql,
+    mint_exists,
+)
 
 
 def install():
@@ -53,10 +56,10 @@ def install():
     SQLCompiler.execute_sql.__name__ = "execute_sql"
     QuerySet.count = mint_count
     QuerySet.count.__name__ = "count"
-    QuerySet.count.__doc__ = _STOCK_COUNT.__doc__
+    QuerySet.count.__doc__ = STOCK_COUNT.__doc__
     QuerySet.exists = mint_exists
     QuerySet.exists.__name__ = "exists"
-    QuerySet.exists.__doc__ = _STOCK_EXISTS.__doc__
+    QuerySet.exists.__doc__ = STOCK_EXISTS.__doc__
     # Whitelisted queryset builders (filter/exclude/order_by/reverse/[a:b])
     # record ops on a LazyQuerySet instead of building a Query; evals map
     # the ops onto the shape cache without materializing anything.
@@ -67,8 +70,8 @@ def uninstall():
     """Restore Django's stock iterables."""
     for cls, stock_iter in STOCK_ITER.items():
         cls.__iter__ = stock_iter
-    QuerySet._fetch_all = _STOCK_FETCH_ALL
-    SQLCompiler.execute_sql = _STOCK_EXECUTE_SQL
-    QuerySet.count = _STOCK_COUNT
-    QuerySet.exists = _STOCK_EXISTS
+    QuerySet._fetch_all = STOCK_FETCH_ALL
+    SQLCompiler.execute_sql = STOCK_EXECUTE_SQL
+    QuerySet.count = STOCK_COUNT
+    QuerySet.exists = STOCK_EXISTS
     uninstall_lazy()

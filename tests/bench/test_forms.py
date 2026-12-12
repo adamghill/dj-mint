@@ -1,0 +1,169 @@
+"""Per-form regression gate: mint must never do more Python work than stock for *any* common
+query form - including the ones that fall back to stock.
+
+`test_calls.py` pins the forms the fast path was built for. This file pins the rest, because a
+fallback is where an innocent-looking change hurts: the lazy layer records ops, then has to
+replay them onto a real Query, and a form that cannot be served lazily pays for both. Every form
+below is measured steady-state (after the shape cache and memos are warm) as mint frames / stock
+frames; the ceiling is the measured ratio plus headroom.
+
+Ratios above 1.0 are real, known costs, each with a reason; they must not grow. Anything that
+silently starts falling back shows up as its ratio jumping towards 1.
+"""
+
+import pytest
+from django.db import transaction
+from django.db.models import Count, F, Max, Prefetch, Q
+from test_calls import steady_state_counts, under
+
+from testapp.models import Author, Book
+
+B, A = Book.objects, Author.objects
+
+
+def _for_update():
+    with transaction.atomic():  # required on Postgres
+        return list(B.select_for_update().filter(pages=1))
+
+
+# name -> (callable, ceiling on mint_frames / stock_frames)
+FORMS = {
+    "all": (lambda: list(B.filter(pk__lte=2)), 0.47),  # 0.30 sqlite / 0.40 pg
+    "filter": (lambda: list(B.filter(pages=3)), 0.48),  # 0.31 sqlite / 0.41 pg
+    "filter+exclude": (
+        lambda: list(B.filter(pages__lt=3).exclude(title="x")),
+        0.42,
+    ),  # 0.28 sqlite / 0.36 pg
+    "Q or": (lambda: list(B.filter(Q(pages=1) | Q(pages=2))), 0.45),  # 0.31 sqlite / 0.38 pg
+    "order_by": (
+        lambda: list(B.filter(pages__lt=3).order_by("-pages")),
+        0.38,
+    ),  # 0.23 sqlite / 0.31 pg
+    "order_by reverse": (
+        lambda: list(B.filter(pages__lt=3).order_by("pages").reverse()),
+        0.38,
+    ),  # 0.24 sqlite / 0.31 pg
+    "slice": (lambda: list(B.filter(pages__gt=1)[:3]), 0.45),  # 0.29 sqlite / 0.39 pg
+    "slice offset": (lambda: list(B.order_by("pk")[2:5]), 0.39),  # 0.22 sqlite / 0.32 pg
+    "distinct": (lambda: list(B.filter(pages__lt=3).distinct()), 0.99),  # 0.88 sqlite / 0.92 pg
+    "only": (lambda: list(B.filter(pages__lt=3).only("title")), 0.95),  # 0.86 sqlite / 0.89 pg
+    "defer": (lambda: list(B.filter(pages__lt=3).defer("doc")), 0.82),  # 0.69 sqlite / 0.76 pg
+    "select_related": (
+        lambda: list(B.filter(pages__lt=3).select_related("author")),
+        0.37,
+    ),  # 0.23 sqlite / 0.30 pg
+    "prefetch_related": (
+        lambda: list(B.filter(pages__lt=3).prefetch_related("author")),
+        0.93,
+    ),  # 0.83 sqlite / 0.87 pg
+    "Prefetch object": (
+        lambda: list(A.filter(pk__lte=2).prefetch_related(Prefetch("books"))),
+        0.80,
+    ),
+    "values": (lambda: list(B.filter(pages__lt=3).values("title")), 0.58),  # 0.42 sqlite / 0.51 pg
+    "values_list": (
+        lambda: list(B.filter(pages__lt=3).values_list("title", "pages")),
+        0.56,
+    ),  # 0.40 sqlite / 0.49 pg
+    "values_list flat": (
+        lambda: list(B.filter(pages__lt=3).values_list("pk", flat=True)),
+        0.59,
+    ),  # 0.43 sqlite / 0.52 pg
+    "annotate F": (
+        lambda: list(B.filter(pages__lt=3).annotate(x=F("pages") + 1)),
+        0.62,
+    ),  # 0.49 sqlite / 0.55 pg
+    "annotate Count": (
+        lambda: list(A.filter(pk__lte=2).annotate(n=Count("books"))),
+        0.53,
+    ),  # 0.41 sqlite / 0.46 pg
+    "annotate + filter": (
+        lambda: list(A.annotate(n=Count("books")).filter(n__gt=0, pk__lte=2)),
+        0.70,
+    ),
+    "values + annotate": (
+        lambda: list(B.filter(pages__lt=3).values("author").annotate(c=Count("pk"))),
+        0.60,
+    ),
+    "alias + filter": (
+        lambda: list(B.alias(x=F("pages")).filter(x=1)),
+        0.57,
+    ),  # 0.43 sqlite / 0.51 pg
+    "get(pk)": (lambda: B.get(pk=1), 0.48),  # 0.31 sqlite / 0.41 pg
+    "get(title)": (lambda: B.get(title="t3"), 0.48),  # 0.32 sqlite / 0.41 pg
+    "first": (lambda: B.filter(pages=3).first(), 0.39),  # 0.24 sqlite / 0.32 pg
+    "last": (lambda: B.filter(pages=3).last(), 0.39),  # 0.24 sqlite / 0.32 pg
+    "count": (lambda: B.filter(pages__gt=1).count(), 0.42),  # 0.27 sqlite / 0.36 pg
+    "count all": (lambda: B.count(), 0.49),  # 0.32 sqlite / 0.42 pg
+    "exists": (lambda: B.filter(pages=3).exists(), 0.54),  # 0.39 sqlite / 0.48 pg
+    "iterator": (lambda: list(B.filter(pages__lt=3).iterator()), 0.66),  # 0.30 sqlite / 0.59 pg
+    "in_bulk": (lambda: B.in_bulk([1, 2]), 0.53),  # 0.39 sqlite / 0.47 pg
+    "aggregate": (lambda: B.aggregate(m=Max("pages")), 1.05),  # 0.99 sqlite / 0.99 pg
+    "join filter": (
+        lambda: list(B.filter(author__name="a1", pages__lt=3)),
+        0.41,
+    ),  # 0.27 sqlite / 0.34 pg
+    "reverse fk filter": (
+        lambda: list(A.filter(books__pages__lt=3)),
+        0.47,
+    ),  # 0.33 sqlite / 0.40 pg
+    "json key": (lambda: list(B.filter(doc__z=1)), 0.47),  # 0.30 sqlite / 0.41 pg
+    "isnull": (lambda: list(B.filter(author__isnull=True)), 0.45),  # 0.29 sqlite / 0.39 pg
+    "in list": (lambda: list(B.filter(pk__in=[1, 2, 3])), 0.52),  # 0.36 sqlite / 0.45 pg
+    "using": (lambda: list(B.using("default").filter(pages=1)), 0.49),  # 0.32 sqlite / 0.42 pg
+    "chained": (
+        lambda: list(B.filter(pages__gt=1).select_related("author").order_by("-pk")[:5]),
+        0.35,
+    ),
+    # --- known fallbacks: correct, served by stock, and not allowed to get costlier ---
+    "values(alias=F)": (
+        lambda: list(B.filter(pages__lt=3).values(t=F("title"))),
+        1.12,
+    ),  # 1.05 sqlite / 1.05 pg
+    "count of a slice": (
+        lambda: B.filter(pages__gt=1)[:3].count(),
+        1.15,
+    ),  # 1.08 sqlite / 1.07 pg; wraps a subquery
+    "in queryset": (
+        lambda: list(B.filter(pages__lt=3, author__in=A.filter(name="a1"))),
+        1.07,
+    ),  # 0.99 sqlite / 1.01 pg
+    "select_for_update": (_for_update, 1.03),  # 0.93 sqlite / 0.97 pg
+}
+
+
+@pytest.fixture(scope="module")
+def counts(data):
+    return {
+        name: {
+            which: under(which, lambda fn=fn: steady_state_counts(fn))
+            for which in ("stock", "mint")
+        }
+        for name, (fn, _ceiling) in FORMS.items()
+    }
+
+
+@pytest.mark.parametrize("name", FORMS)
+def test_form_never_costs_more_than_its_ceiling(counts, name):
+    (mint, _), (stock, _) = counts[name]["mint"], counts[name]["stock"]
+    ceiling = FORMS[name][1]
+    assert mint / stock <= ceiling, (
+        f"{name}: mint {mint} frames / stock {stock} = {mint / stock:.2f} > {ceiling}"
+    )
+
+
+def test_fallbacks_are_the_only_forms_above_stock(counts):
+    """Everything outside the explicit fallback block must beat stock outright."""
+    fallbacks = {
+        "values(alias=F)",
+        "count of a slice",
+        "in queryset",
+        "select_for_update",
+        "aggregate",
+    }
+    worse = {
+        name: f"{c['mint'][0]}/{c['stock'][0]}"
+        for name, c in counts.items()
+        if name not in fallbacks and c["mint"][0] > c["stock"][0]
+    }
+    assert not worse, worse

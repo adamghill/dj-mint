@@ -26,9 +26,10 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Install package + Django
         run: |
-          pip install maturin pytest
+          pip install maturin pytest pytest-django hypothesis tzdata
           pip install "${{ matrix.django }}"
           pip install -e .
       - name: Run tests (sqlite)
@@ -65,9 +66,10 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Install package + Django
         run: |
-          pip install maturin pytest "psycopg[binary]"
+          pip install maturin pytest pytest-django hypothesis tzdata "psycopg[binary]"
           pip install "${{ matrix.django }}"
           pip install -e .
       - name: Run tests (postgres)
@@ -81,16 +83,23 @@ jobs:
         with:
           python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Install
         run: |
-          pip install maturin "django>=6.1,<7.0" pytest pytest-benchmark
+          pip install maturin "django>=6.1,<7.0" pytest pytest-django pytest-benchmark
           pip install -e .
+      - name: Deterministic gates (Python call counts; exact, no noise tolerance)
+        run: pytest tests/bench/test_calls.py tests/bench/test_scaling_tools.py -v --benchmark-disable
       - name: Benchmark
         run: pytest tests/bench -v --benchmark-json=bench.json
+      - name: Fixed vs per-row cost (fit of t = a + b*n, stock vs mint)
+        run: python tests/bench/scaling.py --json scaling.json
       - uses: actions/upload-artifact@v4
         with:
           name: bench-results
-          path: bench.json
+          path: |
+            bench.json
+            scaling.json
 
   lint:
     runs-on: ubuntu-latest
@@ -102,6 +111,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
       - name: Lint Python
         run: |
