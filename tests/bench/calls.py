@@ -11,10 +11,26 @@ exists to remove. Counting them gives exact, hardware-independent gates:
 made from Python bytecode (C functions included), at a cost that does not matter here.
 """
 
+import gc
 import sys
+from contextlib import contextmanager
 
 TOOL = sys.monitoring.OPTIMIZER_ID  # coverage/debuggers/profilers use other ids
 EV = sys.monitoring.events
+
+
+@contextmanager
+def _no_gc():
+    """A collection that lands inside a measurement runs other people's finalizers (Django 6.1's
+    ModelState.__del__ is a Python frame per dead instance) and they get counted as fn()'s."""
+    gc.collect()
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def count_calls(fn):
@@ -34,7 +50,8 @@ def count_calls(fn):
         mon.register_callback(TOOL, EV.PY_RESUME, py_start)
         mon.register_callback(TOOL, EV.CALL, call)
         mon.set_events(TOOL, EV.PY_START | EV.PY_RESUME | EV.CALL)
-        fn()
+        with _no_gc():
+            fn()
     finally:
         mon.set_events(TOOL, 0)
         for event in (EV.PY_START, EV.PY_RESUME, EV.CALL):
@@ -80,7 +97,8 @@ def top_frames(fn, k=8):
         mon.register_callback(TOOL, EV.PY_START, py_start)
         mon.register_callback(TOOL, EV.PY_RESUME, py_start)
         mon.set_events(TOOL, EV.PY_START | EV.PY_RESUME)
-        fn()
+        with _no_gc():
+            fn()
     finally:
         mon.set_events(TOOL, 0)
         for event in (EV.PY_START, EV.PY_RESUME):
@@ -110,7 +128,8 @@ def frames_by_module(fn):
         mon.register_callback(TOOL, EV.PY_START, py_start)
         mon.register_callback(TOOL, EV.PY_RESUME, py_start)
         mon.set_events(TOOL, EV.PY_START | EV.PY_RESUME)
-        fn()
+        with _no_gc():
+            fn()
     finally:
         mon.set_events(TOOL, 0)
         for event in (EV.PY_START, EV.PY_RESUME):
