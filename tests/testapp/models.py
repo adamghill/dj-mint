@@ -13,7 +13,7 @@ class Author(models.Model):
 
 class Book(models.Model):
     title = models.CharField(max_length=50)
-    pages = models.IntegerField()
+    pages = models.IntegerField(db_index=True)
     doc = models.JSONField(null=True)
     flag = models.BooleanField(default=True)
     author = models.ForeignKey(Author, models.CASCADE, null=True, related_name="books")
