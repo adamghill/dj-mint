@@ -73,6 +73,7 @@ from .shape import (
     column_sig,
     leaf_sig,
     lookup_detail,
+    plain_join_field,
     query_shape,
     same_values,
     select_exprs,
@@ -179,7 +180,7 @@ def _resolve_chain(model, parts):
             field = f
             targets = (f,)
         else:
-            if any(p.filtered_relation for p in pathinfos):
+            if any(p.filtered_relation or not plain_join_field(p.join_field) for p in pathinfos):
                 return None
             path.extend(pathinfos)
             opts = path[-1].to_opts

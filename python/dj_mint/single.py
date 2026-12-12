@@ -16,7 +16,6 @@ from django.db import DatabaseError, connections
 from django.db.models import QuerySet
 from django.db.models.expressions import Value
 from django.db.models.sql.compiler import GET_ITERATOR_CHUNK_SIZE, MULTI, SINGLE, SQLCompiler
-from django.db.models.sql.datastructures import BaseTable, Join
 
 from .cache import LEFT_TO_DJANGO, SHAPE_CACHE
 from .mode import MODE
@@ -24,6 +23,7 @@ from .shape import (
     expr_sig,
     extract_params,
     join_spec,
+    plain_joins,
     query_shape,
     same_values,
     shape_matches_nothing,
@@ -70,9 +70,8 @@ def _single_shape(query, connection):
     base_table = query.model._meta.db_table
     # Same allowance as query_shape: every alias must be a plain keyed
     # Join/BaseTable; an empty alias_map means no joins were ever resolved.
-    for join in query.alias_map.values():
-        if not isinstance(join, (BaseTable, Join)) or getattr(join, "filtered_relation", None):
-            return None
+    if not plain_joins(query):
+        return None
     where = where_sig(query.where, base_table, connection, query.alias_map)
     if where is None:
         return None

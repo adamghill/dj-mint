@@ -5,7 +5,8 @@ A chain is plain data - `(steps, slice, terminal)` - so failures print readably 
 can shrink them. `steps[0]` may be `("target", name)` to pick a model from TARGETS (default:
 "book"). Step kinds: filter / exclude (kwargs dict), q (a Q tree), order_by, reverse,
 select_related, prefetch_related, only, defer, distinct, annotate (named expression from the
-target's table), tz (run the chain under another current timezone).
+target's table), tz (run the chain under another current timezone), related (start from a related
+manager in RELATED_ROOTS instead of `model.objects`; first step only).
 
 Candidate values deliberately include things that compare/hash equal but prepare differently
 (1, 1.0, True, Decimal("1"), Decimal("1.0"), equal datetimes in different zones, str vs UUID):
@@ -278,6 +279,21 @@ GADGET = Target(
 
 TARGETS = {"book": BOOK, "gadget": GADGET}
 
+# Related-manager roots per target (`author.books.all()`): their querysets carry
+# `_known_related_objects`, so every row gets the owner attached. The owner is fetched per run.
+RELATED_ROOTS = {
+    "book": {
+        "author1.books": lambda: Author.objects.get(name="1").books.all(),
+        "author2.books": lambda: Author.objects.get(name="2.0").books.all(),
+    },
+    "gadget": {
+        "maker.gadgets": lambda: Author.objects.get(name="1").gadgets.all(),
+        "g1.children": lambda: Gadget.objects.get(slug="g1").children.all(),
+        "g2.refs": lambda: Gadget.objects.get(slug="g2").refs.all(),
+        "restaurant.gadgets": lambda: Restaurant.objects.get(name="p2").gadgets.all(),
+    },
+}
+
 if is_postgres():
     from testapp.models import PgThing
 
@@ -469,6 +485,10 @@ def _split_target(steps):
     return BOOK, steps
 
 
+def _target_name(target):
+    return next(name for name, t in TARGETS.items() if t is target)
+
+
 def build_q(spec):
     """("q", connector, negate, [(key, value) | nested spec, ...]) -> Q."""
     _, connector, negate, items = spec
@@ -485,7 +505,9 @@ def build_queryset(chain):
     qs = target.model.objects.all()
     tz = None
     for kind, arg in steps:
-        if kind == "tz":
+        if kind == "related":
+            qs = RELATED_ROOTS[_target_name(target)][arg]()
+        elif kind == "tz":
             tz = arg
         elif kind in ("filter", "exclude"):
             qs = getattr(qs, kind)(**arg)
@@ -749,6 +771,8 @@ def random_q(rnd, target, depth=0):
 def random_chain(rnd, target_name="book"):
     target = TARGETS[target_name]
     steps = [("target", target_name)] if target_name != "book" else []
+    if (roots := RELATED_ROOTS.get(target_name)) and rnd.random() < 0.2:
+        steps.append(("related", rnd.choice(sorted(roots))))
     annotated = []
     for _ in range(rnd.randint(0, 4)):
         kind = rnd.choice(STEP_KINDS)

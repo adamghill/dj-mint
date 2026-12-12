@@ -6,8 +6,10 @@ instance has; shared logic lives in module-level helpers, not methods.
 """
 
 import inspect
+import operator
 from enum import IntEnum
 
+import django
 from django.db.models.base import ModelState
 from django.db.models.query import (
     FlatValuesListIterable,
@@ -116,13 +118,69 @@ class HydrateOnlyPyModelIterable(HydrateOnlyModelIterable):
     hydrate = staticmethod(hydrate_py)
 
 
+# Django 6.1 skips a known related object whose from-field column is deferred; earlier versions
+# read it (a query per row). Mirror whichever this version's ModelIterable does.
+try:
+    _SKIP_DEFERRED_KNOWN = "attname not in obj.__dict__" in inspect.getsource(
+        STOCK_ITER[ModelIterable]
+    )
+except (OSError, TypeError):
+    _SKIP_DEFERRED_KNOWN = django.VERSION >= (6, 1)
+
+
+def known_related(qs):
+    """ModelIterable's known_related_objects list (a related manager's instance), or None.
+
+    Built exactly as stock builds it, once per evaluation."""
+    if not qs._known_related_objects:
+        return None
+    get_field = qs.model._meta.get_field
+    known = []
+    for field, related_objs in qs._known_related_objects.items():
+        attnames = [
+            field.attname if from_field == "self" else get_field(from_field).attname
+            for from_field in field.from_fields
+        ]
+        known.append((field, related_objs, attnames, operator.attrgetter(*attnames)))
+    return known
+
+
+def set_known_related(obj, known):
+    """ModelIterable's per-row "Add the known related objects to the model" step, verbatim
+    (for this Django version: see _SKIP_DEFERRED_KNOWN)."""
+    for field, rel_objs, rel_attnames, rel_getter in known:
+        # Avoid overwriting objects loaded by, e.g., select_related().
+        if field.is_cached(obj):
+            continue
+        # Avoid fetching potentially deferred attributes that would
+        # result in unexpected queries.
+        if _SKIP_DEFERRED_KNOWN and any(attname not in obj.__dict__ for attname in rel_attnames):
+            continue
+        rel_obj_id = rel_getter(obj)
+        try:
+            rel_obj = rel_objs[rel_obj_id]
+        except KeyError:
+            pass  # May happen in qs1 | qs2 scenarios.
+        else:
+            setattr(obj, field.name, rel_obj)
+
+
+def _with_known_related(objs, known):
+    """Yield objs, setting each one's known related objects just before it is yielded (as stock does)."""
+    for obj in objs:
+        set_known_related(obj, known)
+        yield obj
+
+
 def model_plan(iterable):
     """(spec, plan, compiler, compiled) for a model read, a fallback reason
     string, or None when the query can't match any rows."""
     if MODE.depth:
         return "stock mode"
     qs = iterable.queryset
-    if reason := ineligible_reason(qs, allow_select_related=True, allow_annotations=True):
+    if reason := ineligible_reason(
+        qs, allow_select_related=True, allow_annotations=True, allow_known_related=True
+    ):
         return reason
     db, query = qs.db, qs.query
     # The shape cache covers cross-queryset reuse (the common case: a fresh
@@ -164,12 +222,16 @@ def _model_list(iterable):
     if planned is None:
         return []
     spec, plan, compiler, compiled = planned
-    return fetch_hydrate(
+    objs = fetch_hydrate(
         spec,
         plan.native,
         plan.helpers,
         execute_native(compiler, compiled, iterable.chunked_fetch, iterable.chunk_size),
     )
+    if (known := known_related(iterable.queryset)) is not None:
+        for obj in objs:
+            set_known_related(obj, known)
+    return objs
 
 
 class MintModelIterable(HydrateOnlyModelIterable):
@@ -190,6 +252,7 @@ class MintModelIterable(HydrateOnlyModelIterable):
         if planned is None:
             return
         spec, plan, compiler, compiled = planned
+        known = known_related(self.queryset)
         if self.chunked_fetch and compiler.connection.features.can_use_chunked_reads:
             # Server-side chunked reads: RowIter keeps stock's laziness - the
             # cursor is created+executed on the first next() (inside this
@@ -201,19 +264,20 @@ class MintModelIterable(HydrateOnlyModelIterable):
                 plan.helpers,
             )
             try:
-                yield from it
+                yield from it if known is None else _with_known_related(it, known)
             finally:
                 # cursor_iter's finally: close on abandonment too (a suspended
                 # generator is closed by the GC - RowIter.drop() can't touch
                 # Python, so the finally has to).
                 it.close()
         else:
-            yield from fetch_hydrate(
+            objs = fetch_hydrate(
                 spec,
                 plan.native,
                 plan.helpers,
                 execute_native(compiler, compiled, self.chunked_fetch, self.chunk_size),
             )
+            yield from objs if known is None else _with_known_related(objs, known)
 
 
 class ValuesKind(IntEnum):

@@ -27,10 +27,22 @@ from testapp.models import (
     Place,
     Profile,
     Restaurant,
+    SlugPage,
     Tag,
 )
 
-MODELS = (Tag, Author, Book, Profile, Attachment, CustomInit, Place, Restaurant, Gadget)
+MODELS = (
+    Tag,
+    Author,
+    Book,
+    Profile,
+    Attachment,
+    CustomInit,
+    Place,
+    Restaurant,
+    Gadget,
+    SlugPage,
+)
 if is_postgres():
     from testapp.models import PgThing
 
