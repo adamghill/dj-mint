@@ -19,6 +19,7 @@ from django.db.models.sql.compiler import GET_ITERATOR_CHUNK_SIZE, MULTI, SINGLE
 from django.db.models.sql.datastructures import BaseTable, Join
 
 from .cache import LEFT_TO_DJANGO, SHAPE_CACHE
+from .mode import MODE
 from .shape import (
     expr_sig,
     extract_params,
@@ -147,7 +148,7 @@ def mint_execute_sql(
     Everything else - MULTI row reads, chunked iterators, ROW_COUNT writes,
     cursor passthroughs - is handed to the stock method untouched.
     """
-    if result_type != SINGLE or chunked_fetch or getattr(QS_CAPTURE, "bypass", False):
+    if result_type != SINGLE or chunked_fetch or MODE.depth or getattr(QS_CAPTURE, "bypass", False):
         return STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
     query = self.query
     shape = _single_shape(query, self.connection)
@@ -359,6 +360,8 @@ def stock_execute():
 def mint_count(self):
     """QuerySet.count() that skips get_aggregation() + as_sql() on cached
     shapes (see the note above)."""
+    if MODE.depth:
+        return STOCK_COUNT(self)
     if self._result_cache is not None:
         return len(self._result_cache)
     query = self.query
@@ -392,6 +395,8 @@ def mint_count(self):
 def mint_exists(self):
     """QuerySet.exists() that skips the exists() clone + as_sql() on cached
     shapes."""
+    if MODE.depth:
+        return STOCK_EXISTS(self)
     if self._result_cache is not None:
         return bool(self._result_cache)
     query = self.query
