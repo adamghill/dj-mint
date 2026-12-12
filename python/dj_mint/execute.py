@@ -170,6 +170,18 @@ def _rel_sig(select_related):
     )
 
 
+class CompileCache(tuple):
+    """`query._dj_mint_compile`: (db, fingerprint, detached compiler, compiled).
+
+    It belongs to this process (the compiler holds a live connection), so a pickled or
+    deep-copied Query carries None in its place - without needing dj_mint to unpickle."""
+
+    __slots__ = ()
+
+    def __reduce__(self):
+        return type(None), ()
+
+
 def cached_compile(query, db):
     """compile_query() cached on the Query object, for the iterator() path.
 
@@ -195,11 +207,8 @@ def cached_compile(query, db):
         # Detached: the real compiler points back at `query`, so storing it here would make a
         # Query <-> compiler reference cycle that only the cyclic GC could free (Django's own
         # test_select_related_memory_leak asserts a query leaves no cyclic garbage).
-        query._dj_mint_compile = (
-            db,
-            compile_fingerprint(query),
-            detach_compiler(compiler),
-            compiled,
+        query._dj_mint_compile = CompileCache(
+            (db, compile_fingerprint(query), detach_compiler(compiler), compiled)
         )
     return compiler, compiled
 

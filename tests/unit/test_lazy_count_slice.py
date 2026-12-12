@@ -1,7 +1,9 @@
 """count() of a sliced queryset is served from the shape cache, keyed by the whole shape."""
 
+import django
 import pytest
 from django.db import connection
+from django.db.models import Count
 from django.test.utils import CaptureQueriesContext
 
 from dj_mint import lazy
@@ -60,3 +62,18 @@ def test_limits_do_not_share_an_entry(limit, data):
     with stock():
         expected = [B.order_by("pk")[:n].count() for n in (1, 2, 3, limit)]
     assert got == expected
+
+
+def grouped_counts():
+    qs = B.values("flag").annotate(n=Count("id"))
+    # Ordering by a column outside the grouping changes the GROUP BY, so these differ.
+    return [qs.order_by("id").count(), qs.order_by("-n").count(), qs.count()]
+
+
+def test_grouped_counts_do_not_share_an_entry_across_orderings(data):
+    got = [grouped_counts() for _ in range(3)]
+    with stock():
+        expected = grouped_counts()
+    if django.VERSION >= (6, 1):  # older versions drop the ordering before counting
+        assert expected[0] != expected[1]  # otherwise this test proves nothing
+    assert got == [expected] * 3

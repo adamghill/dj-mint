@@ -152,7 +152,7 @@ def mint_execute_sql(
     shape = _single_shape(query, self.connection)
     if shape is None:
         cap = getattr(QS_CAPTURE, "current", None)
-        if cap is None or getattr(query, "inner_query", None) is None:
+        if not (cap and cap.get("wrapped")) or getattr(query, "inner_query", None) is None:
             return STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
         # A count() of a sliced queryset: its SQL wraps the sliced query in a subquery. Not
         # cached here (there is no shape for the wrapper); run it as stock does, and hand the

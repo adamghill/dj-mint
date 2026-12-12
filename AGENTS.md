@@ -58,6 +58,11 @@ run after the fetch). `count()` of a sliced chain is cached under the whole shap
 `exists()` on a distinct chain go to stock because their cache keys omit DISTINCT. Anything else
 realizes a real Query.
 
+Run `just test-django-suite` before merging a change to the lazy layer or the shape cache: it has
+caught bugs (pickling, grouped `count()`) that the unit tests, the fuzzer and CI all passed.
+Anything dj_mint hangs on a `Query` must reduce to `None` when pickled or deep-copied
+(`execute.CompileCache`).
+
 Never probe an unknown value with `hasattr()` before ruling out querysets: a missing attribute on a
 `LazyQuerySet` goes through `__getattr__` and realizes it (`lazy._is_iterator`).
 
