@@ -41,6 +41,7 @@ from .iterables import (
 from .patching import install, uninstall
 from .queryset import MintQuerySet
 from .serialization import serialize, to_json
+from .stats import stats
 
 __all__ = [
     "IneligibleError",
@@ -54,6 +55,7 @@ __all__ = [
     "ineligible_reason",
     "install",
     "serialize",
+    "stats",
     "to_json",
     "uninstall",
 ]
