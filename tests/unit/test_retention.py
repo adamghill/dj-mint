@@ -51,6 +51,8 @@ CASES = {
         Author.objects.annotate(n=Count("books", filter=Q(books__title=s))).filter(n__gte=0)
     ),
     "annotate-f": lambda s: list(Book.objects.annotate(x=F("pages") + 1).filter(title=s)),
+    "annotated-count": lambda s: Book.objects.annotate(x=F("pages") + 1).filter(title=s).count(),
+    "annotated-exists": lambda s: Author.objects.annotate(n=Count("books")).filter(name=s).exists(),
     "stock-path-extra": lambda s: list(Book.objects.extra(where=["title = %s"], params=[s])),
     "serialize": lambda s: list(__import__("dj_mint").serialize(Book.objects.filter(title=s))),
 }

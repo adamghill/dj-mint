@@ -233,12 +233,13 @@ def values_plan(iterable, kind):
     the conversion plan can't reproduce apply_converters(), or None when the
     query can't match any rows."""
     qs = iterable.queryset
-    if (hit := shaped_compile(qs.query, qs.db)) is not None:
+    db = qs.db  # once: qs.db asks the router, and stock asks it once per evaluation
+    if (hit := shaped_compile(qs.query, db)) is not None:
         compiler, compiled = hit
     elif iterable.chunked_fetch:
-        compiler, compiled = cached_compile(qs.query, qs.db)
+        compiler, compiled = cached_compile(qs.query, db)
     else:
-        compiler = qs.query.get_compiler(qs.db)
+        compiler = qs.query.get_compiler(db)
         compiled = compile_query(compiler)
     if compiled is None:
         return None

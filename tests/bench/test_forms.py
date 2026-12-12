@@ -71,20 +71,20 @@ FORMS = {
     ),  # 0.43 sqlite / 0.52 pg
     "annotate F": (
         lambda: list(B.filter(pages__lt=3).annotate(x=F("pages") + 1)),
-        0.62,
-    ),  # 0.49 sqlite / 0.55 pg
+        0.48,
+    ),  # 0.34 sqlite / 0.41 pg
     "annotate Count": (
         lambda: list(A.filter(pk__lte=2).annotate(n=Count("books"))),
-        0.53,
-    ),  # 0.41 sqlite / 0.46 pg
+        0.47,
+    ),  # 0.33 sqlite / 0.40 pg
     "annotate + filter": (
         lambda: list(A.annotate(n=Count("books")).filter(n__gt=0, pk__lte=2)),
-        0.70,
-    ),
+        0.45,
+    ),  # 0.32 sqlite / 0.38 pg
     "values + annotate": (
         lambda: list(B.filter(pages__lt=3).values("author").annotate(c=Count("pk"))),
-        0.60,
-    ),
+        0.49,
+    ),  # 0.35 sqlite / 0.42 pg
     "alias + filter": (
         lambda: list(B.alias(x=F("pages")).filter(x=1)),
         0.57,
@@ -182,16 +182,16 @@ REGRESSIONS = {
     # annotated count()/exists(): step 3
     "annotate Sum exists": (
         lambda: B.order_by("pk").annotate(s=Sum("pages")).filter(pages__lt=3).exists(),
-        1.45,
-    ),  # 1.41 sqlite / 1.40 pg
+        1.18,
+    ),  # 1.14 sqlite / 1.14 pg
     "annotate Sum count": (
         lambda: B.order_by("pk").annotate(s=Sum("pages")).filter(pages__lt=3).count(),
-        1.45,
-    ),  # 1.41 sqlite / 1.38 pg
+        1.18,
+    ),  # 1.14 sqlite / 1.13 pg
     "annotate Count exists": (
         lambda: A.annotate(n=Count("books")).exists(),
-        1.46,
-    ),  # 1.42 sqlite / 1.36 pg
+        1.19,
+    ),  # 1.15 sqlite / 1.13 pg
     # related managers: step 5. Fewer frames than stock but 0.96x wall-clock: the fallback costs
     # time in C-level work frames don't see. scaling.py's related_manager workload gates the time.
     "related manager all": (

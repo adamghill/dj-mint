@@ -201,6 +201,16 @@ ROUTER_CASES = {
     "exists": lambda: Book.objects.filter(pages__gt=2).exists(),
     "iterator": lambda: list(Book.objects.filter(pages__gt=2).iterator()),
     "refresh": lambda: Book.objects.filter(pk=3).first().refresh_from_db(),
+    # values() whose query the shape cache does not take (a subquery): values_plan() then
+    # compiles it directly, and used to ask the router a second time for that.
+    "values-subquery": lambda: list(
+        Book.objects.filter(author__in=Author.objects.filter(name="a1")).values("id")
+    ),
+    "values-list-subquery-iterator": lambda: list(
+        Book.objects.filter(author__in=Author.objects.filter(name="a1"))
+        .values_list("id", flat=True)
+        .iterator()
+    ),
 }
 
 

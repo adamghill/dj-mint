@@ -8,6 +8,7 @@ Value literals and parameter-free Aggregates over whitelisted aliases
 aliases).
 """
 
+import contextlib
 import threading
 
 from django.core.exceptions import EmptyResultSet
@@ -146,13 +147,17 @@ def mint_execute_sql(
     Everything else - MULTI row reads, chunked iterators, ROW_COUNT writes,
     cursor passthroughs - is handed to the stock method untouched.
     """
-    if result_type != SINGLE or chunked_fetch:
+    if result_type != SINGLE or chunked_fetch or getattr(QS_CAPTURE, "bypass", False):
         return STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
     query = self.query
     shape = _single_shape(query, self.connection)
     if shape is None:
         cap = getattr(QS_CAPTURE, "current", None)
         if not (cap and cap.get("wrapped")) or getattr(query, "inner_query", None) is None:
+            if cap is not None:
+                # The caller's shape ran a SINGLE query this function has no shape for (GROUP
+                # BY, a wrapped aggregate): it will never capture, so the caller can stop trying.
+                cap["uncached"] = True
             return STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
         # A count() of a sliced queryset: its SQL wraps the sliced query in a subquery. Not
         # cached here (there is no shape for the wrapper); run it as stock does, and hand the
@@ -277,7 +282,7 @@ def single_capture(self, stock, key, shape, prefix_exprs):
         result = stock(self)
     finally:
         QS_CAPTURE.current = None
-    if cap:
+    if "sql" in cap:
         try:
             compiler = self.query.get_compiler(using=db)
             prefix = prefix_params(prefix_exprs, connection)
@@ -297,6 +302,12 @@ def single_capture(self, stock, key, shape, prefix_exprs):
             SHAPE_CACHE.put(key, (cap["sql"],))
         else:
             SHAPE_CACHE.put(key, LEFT_TO_DJANGO)
+    elif cap.get("uncached"):
+        # Stock ran SQL mint_execute_sql() cannot cache, so every later call would repeat this
+        # capture attempt (query_shape(), the stock call, the capture bookkeeping) for nothing.
+        # An empty capture without it (an EmptyResultSet that may depend on the values) still
+        # records nothing.
+        SHAPE_CACHE.put(key, LEFT_TO_DJANGO)
     elif shape_matches_nothing(shape):
         SHAPE_CACHE.put(key, (None,))
     return result
@@ -319,6 +330,32 @@ def _single_hit(self, connection, sql, prefix_exprs):
     return fetch_one(connection, sql, params)
 
 
+def single_key(model, db, kind, shape):
+    """The SHAPE_CACHE key mint_count()/mint_exists() serve `shape` under."""
+    if kind == "count":
+        # get_aggregation() clears ordering and limits on the outer query, so
+        # only positions 0..7 (select/deferred/aliases/where) shape the SQL;
+        # annotations/group_by (14:16) still do - annotate(Count).count() wraps
+        # a GROUP BY subquery where a plain count() does not.
+        return (model, db, "count", shape[:8] + shape[14:16])
+    # exists() clears ordering but keeps low_mark and clamps high_mark to 1
+    # (min), so the source limits stay in the key; annotations/group_by
+    # (14:16) shape the emitted SQL too.
+    return (model, db, "exists", shape[:8] + shape[14:16] + shape[-2:])
+
+
+@contextlib.contextmanager
+def stock_execute():
+    """mint_execute_sql() hands every SINGLE query straight to stock in this block: for callers
+    that already know the shape can't be served, so it isn't walked again."""
+    previous = getattr(QS_CAPTURE, "bypass", False)
+    QS_CAPTURE.bypass = True
+    try:
+        yield
+    finally:
+        QS_CAPTURE.bypass = previous
+
+
 def mint_count(self):
     """QuerySet.count() that skips get_aggregation() + as_sql() on cached
     shapes (see the note above)."""
@@ -335,11 +372,7 @@ def mint_count(self):
     # shape[-3] is DISTINCT: it changes count()'s and exists()'s SQL and their keys omit it.
     if shape is None or shape[-3]:
         return STOCK_COUNT(self)
-    # get_aggregation() clears ordering and limits on the outer query, so
-    # only positions 0..7 (select/deferred/aliases/where) shape the SQL;
-    # annotations/group_by (14:16) still do - annotate(Count).count() wraps
-    # a GROUP BY subquery where a plain count() does not.
-    key = (query.model, db, "count", shape[:8] + shape[14:16])
+    key = single_key(query.model, db, "count", shape)
     entry = SHAPE_CACHE.get(key)
     if entry is not None:
         if entry is LEFT_TO_DJANGO:
@@ -368,10 +401,7 @@ def mint_exists(self):
     # shape[-3] is DISTINCT: it changes count()'s and exists()'s SQL and their keys omit it.
     if shape is None or shape[-3]:
         return STOCK_EXISTS(self)
-    # exists() clears ordering but keeps low_mark and clamps high_mark to 1
-    # (min), so the source limits stay in the key; annotations/group_by
-    # (14:16) shape the emitted SQL too.
-    key = (query.model, db, "exists", shape[:8] + shape[14:16] + shape[-2:])
+    key = single_key(query.model, db, "exists", shape)
     entry = SHAPE_CACHE.get(key)
     if entry is not None:
         if entry is LEFT_TO_DJANGO:
