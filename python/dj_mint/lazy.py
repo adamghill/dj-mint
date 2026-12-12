@@ -33,7 +33,7 @@ import django
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet, FieldDoesNotExist
 from django.db import connections
-from django.db.models import Field, FilteredRelation, Model, Q
+from django.db.models import Field, FilteredRelation, Model, Prefetch, Q
 from django.db.models.constants import LOOKUP_SEP
 from django.db.models.expressions import Col, Expression, Value
 from django.db.models.fields.json import JSONField
@@ -96,6 +96,7 @@ _STOCK_VALUES_LIST = QuerySet.values_list
 _STOCK_REVERSE = QuerySet.reverse
 _STOCK_DISTINCT = QuerySet.distinct
 _STOCK_ONLY = QuerySet.only
+_STOCK_PREFETCH = QuerySet.prefetch_related
 _STOCK_DEFER = QuerySet.defer
 _STOCK_GETITEM = QuerySet.__getitem__
 _STOCK_ANNOTATE = QuerySet.annotate
@@ -1617,10 +1618,6 @@ def _single(lqs, kind, db, pins):
     stock call under QS_CAPTURE and verify lazily-derived params match
     Django's captured params. Mismatch → _LAZY_LEFT → materialize forever."""
     connection = connections[db]
-    if kind == "count" and _ops_sliced(lqs._lazy_ops):
-        # Sliced counts wrap in an aggregate subquery - stock machinery; no need to build a
-        # shape first just to find that out.
-        return STOCK_COUNT(_realize_pinned(lqs, db, pins))
     built = _lazy_built(lqs, connection, db)
     qs = None
     if built is _NO_SHAPE:
@@ -1638,14 +1635,19 @@ def _single(lqs, kind, db, pins):
         return qs.count() if kind == "count" else qs.exists()
     if kind == "count":
         if shape[-2] or shape[-1] is not None:
-            # Sliced counts wrap in an aggregate subquery - stock machinery.
-            return STOCK_COUNT(_realize_pinned(lqs, db, pins))
-        key = (lqs.model, db, "count", shape[:8])
+            # A sliced count wraps the sliced query in a subquery, ordering included: its SQL
+            # depends on the whole shape (the limits are literals in the text, not params).
+            key = (lqs.model, db, "count_sliced", shape)
+            verified = len(shape)
+        else:
+            key = (lqs.model, db, "count", shape[:8])
+            verified = 8
         prefix_exprs = ()
         empty = 0
         stock = STOCK_COUNT
     else:
         key = (lqs.model, db, "exists", shape[:8] + shape[-2:])
+        verified = 8
         prefix_exprs = (Value(1),)
         empty = False
         stock = STOCK_EXISTS
@@ -1670,7 +1672,7 @@ def _single(lqs, kind, db, pins):
         # capture stock's SQL the same way single_capture() does.
         qs = _realize_pinned(lqs, db, pins)
         real_shape = query_shape(qs.query, connection)
-        if real_shape is not None and real_shape[:8] == shape[:8]:
+        if real_shape is not None and real_shape[:verified] == shape[:verified]:
             cap = {}
             QS_CAPTURE.current = cap
             try:
@@ -1747,8 +1749,11 @@ class LazyQuerySet(QuerySet):
         iterable_class = base._iterable_class
         # values()/values_list() ops determine the iterable class; the chain
         # always builds on _lazy_base (the pristine qs), so derive from ops.
+        prefetch: tuple = ()
         for op in ops:
-            if op[0] == "values":
+            if op[0] == "prefetch":
+                prefetch = () if op[1] == (None,) else prefetch + op[1]
+            elif op[0] == "values":
                 fields = op[1]
                 iterable_class = ValuesIterable
             elif op[0] == "values_list":
@@ -1768,7 +1773,7 @@ class LazyQuerySet(QuerySet):
             _for_write=base._for_write,
             _cloning_enabled=getattr(base, "_cloning_enabled", True),
             _defer_next_filter=getattr(base, "_defer_next_filter", False),
-            _prefetch_related_lookups=(),
+            _prefetch_related_lookups=prefetch,
             _prefetch_done=False,
             _known_related_objects=getattr(base, "_known_related_objects", {}),
             _iterable_class=iterable_class,
@@ -1843,6 +1848,8 @@ class LazyQuerySet(QuerySet):
                     qs = _STOCK_REVERSE(qs)
                 elif kind == "distinct":
                     qs = _STOCK_DISTINCT(qs)
+                elif kind == "prefetch":
+                    qs = _STOCK_PREFETCH(qs, *op[1])
                 elif kind == "only":
                     qs = _STOCK_ONLY(qs, *op[1])
                 elif kind == "defer":
@@ -1955,7 +1962,7 @@ class LazyQuerySet(QuerySet):
         use_chunked_fetch = not connections[db].settings_dict.get("DISABLE_SERVER_SIDE_CURSORS")
         if chunk_size is None:
             chunk_size = GET_ITERATOR_CHUNK_SIZE
-        if self._realized is None and use_chunked_fetch:
+        if self._realized is None and use_chunked_fetch and not self._prefetch_related_lookups:
             it = _lazy_iter(self, db, chunk_size)
             if it is not None:
                 return it
@@ -1986,6 +1993,8 @@ class LazyQuerySet(QuerySet):
             return _stock_values_expressions(self._realize(), fields, expressions)
         if _resolve_values_fields(self.model, fields) is None:
             return _STOCK_VALUES(self._realize(), *fields)
+        if self._prefetch_related_lookups:
+            return _STOCK_VALUES(self._realize(), *fields)
         lqs = LazyQuerySet(self._lazy_base, self._lazy_ops + (("values", fields),))
         lqs._fields = fields
         lqs._iterable_class = ValuesIterable
@@ -2012,6 +2021,8 @@ class LazyQuerySet(QuerySet):
             return _STOCK_VALUES_LIST(self._realize(), *fields, flat=flat, named=named)
         if _resolve_values_fields(self.model, fields) is None:
             return _STOCK_VALUES_LIST(self._realize(), *fields, flat=flat)
+        if self._prefetch_related_lookups:
+            return _STOCK_VALUES_LIST(self._realize(), *fields, flat=flat, named=named)
         lqs = LazyQuerySet(
             self._lazy_base, self._lazy_ops + (("values_list", fields, flat, named),)
         )
@@ -2133,6 +2144,9 @@ def _is_iterator(v):
     Leaf resolution probes instantiate lookups whose prep iterates the rhs;
     if resolution then bails - or the op records - stock must still see the
     values, so iterators are materialized before resolution."""
+    if isinstance(v, QuerySet):
+        # Not an iterator, and asking a LazyQuerySet for an attribute it lacks realizes it.
+        return False
     return hasattr(v, "__next__") and hasattr(v, "__iter__")
 
 
@@ -2532,6 +2546,28 @@ def mint_defer(self, *fields):
     return _deferral(self, "defer", fields, _STOCK_DEFER)
 
 
+def mint_prefetch_related(self, *lookups):
+    """prefetch_related() never touches the Query - it only appends to the queryset's lookups,
+    which run after the rows are fetched - so it is a lazy op the shape build ignores."""
+    if lookups != (None,) and not (
+        lookups and all(isinstance(n, (str, Prefetch)) for n in lookups)
+    ):
+        return _STOCK_PREFETCH(self, *lookups)
+    if isinstance(self, LazyQuerySet):
+        if (
+            self._realized is not None
+            or not getattr(self, "_cloning_enabled", True)
+            or self._fields is not None
+        ):
+            return _STOCK_PREFETCH(
+                self._realize() if self._realized is not None else self, *lookups
+            )
+        return LazyQuerySet(self._lazy_base, self._lazy_ops + (("prefetch", lookups),))
+    if _base_is_clean(self):
+        return LazyQuerySet(self, (("prefetch", lookups),))
+    return _STOCK_PREFETCH(self, *lookups)
+
+
 def mint_getitem(self, k):
     if isinstance(self, LazyQuerySet):
         return LazyQuerySet.__getitem__(self, k)
@@ -2644,6 +2680,9 @@ def install_lazy():
     QuerySet.reverse = _name_like(mint_reverse, _STOCK_REVERSE, "reverse")
     QuerySet.distinct = _name_like(mint_distinct, _STOCK_DISTINCT, "distinct")
     QuerySet.only = _name_like(mint_only, _STOCK_ONLY, "only")
+    QuerySet.prefetch_related = _name_like(
+        mint_prefetch_related, _STOCK_PREFETCH, "prefetch_related"
+    )
     QuerySet.defer = _name_like(mint_defer, _STOCK_DEFER, "defer")
     QuerySet.__getitem__ = _name_like(mint_getitem, _STOCK_GETITEM, "__getitem__")
     QuerySet.select_related = _name_like(
@@ -2663,6 +2702,7 @@ def uninstall_lazy():
     QuerySet.reverse = _STOCK_REVERSE
     QuerySet.distinct = _STOCK_DISTINCT
     QuerySet.only = _STOCK_ONLY
+    QuerySet.prefetch_related = _STOCK_PREFETCH
     QuerySet.defer = _STOCK_DEFER
     QuerySet.__getitem__ = _STOCK_GETITEM
     QuerySet.select_related = _STOCK_SELECT_RELATED
