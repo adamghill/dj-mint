@@ -66,11 +66,14 @@ from .cache import LEFT_TO_DJANGO, MAX_SHAPES, SHAPE_CACHE, ShapeCache
 from .eligibility import fetch_mode
 from .execute import CompileCache, compile_fingerprint, detach_compiler, execute_native
 from .iterables import (
+    DEFAULT_FETCH_MODE,
     MintFlatValuesListIterable,
     MintModelIterable,
     MintValuesIterable,
     MintValuesListIterable,
     ValuesKind,
+    finish_rows,
+    finished_rows,
     model_plan,
     values_plan,
 )
@@ -1529,6 +1532,14 @@ def _lazy_entry(lqs, db):
     to materialize. entry = (sql, spec, plan, compiler); sql is None when the
     shape can provably match nothing. `db` is resolved once by the caller -
     qs.db is a property that calls the router."""
+    if (
+        lqs._fetch_mode is not DEFAULT_FETCH_MODE
+        and _tracks_peers(lqs)
+        and any(op[0] in ("select_related", "sr_clear") for op in lqs._lazy_ops)
+    ):
+        # FETCH_PEERS keeps one peer list per select_related() relation: stock does that
+        # (eligibility.ineligible_reason). Decide before building a shape the read can't use.
+        return _REALIZE
     connection = connections[db]
     built = _lazy_built(lqs, connection, db)
     if built is _NO_SHAPE:
@@ -1546,6 +1557,18 @@ def _lazy_entry(lqs, db):
         if entry is None:
             return _REALIZE
     return shape, leafs, ann_exprs, entry, connection
+
+
+def _tracks_peers(lqs):
+    """A model read under FETCH_PEERS (values() ignores the mode). Identity with the default
+    mode first, so the usual queryset makes no call."""
+    mode = lqs._fetch_mode
+    return (
+        mode is not None
+        and mode is not DEFAULT_FETCH_MODE
+        and lqs._fields is None
+        and getattr(mode, "track_peers", False)
+    )
 
 
 def _lazy_rows(lqs):
@@ -1570,12 +1593,15 @@ def _lazy_rows(lqs):
             plan.helpers,
             execute_native(compiler, (sql, tuple(params)), False, GET_ITERATOR_CHUNK_SIZE),
         )
-    return fetch_hydrate(
+    objs = fetch_hydrate(
         spec,
         plan.native,
         plan.helpers,
         execute_native(compiler, (sql, tuple(params)), False, GET_ITERATOR_CHUNK_SIZE),
     )
+    if lqs._fetch_mode is not DEFAULT_FETCH_MODE and _tracks_peers(lqs):
+        finish_rows(objs, [], None)
+    return objs
 
 
 def _lazy_iter(lqs, db, chunk_size):
@@ -1593,6 +1619,7 @@ def _lazy_iter(lqs, db, chunk_size):
     except EmptyResultSet:
         return iter(())
     compiled = (sql, tuple(params))
+    peers = [] if lqs._fetch_mode is not DEFAULT_FETCH_MODE and _tracks_peers(lqs) else None
 
     def gen():
         if connection.features.can_use_chunked_reads:
@@ -1615,25 +1642,28 @@ def _lazy_iter(lqs, db, chunk_size):
                     plan.helpers,
                 )
             try:
-                yield from it
+                yield from it if peers is None else finished_rows(it, peers, None)
             finally:
                 it.close()
         else:
+            # No chunked reads: stock still asks for the chunked cursor (a server-side cursor on
+            # Postgres) and then fetches everything - so does execute_native(chunked=True).
             if isinstance(spec, tuple) and spec[0] == "values":
                 yield from fetch_convert(
                     spec[1],
                     spec[2],
                     plan.native,
                     plan.helpers,
-                    execute_native(compiler, compiled, False, chunk_size),
+                    execute_native(compiler, compiled, True, chunk_size),
                 )
             else:
-                yield from fetch_hydrate(
+                objs = fetch_hydrate(
                     spec,
                     plan.native,
                     plan.helpers,
-                    execute_native(compiler, compiled, False, chunk_size),
+                    execute_native(compiler, compiled, True, chunk_size),
                 )
+                yield from objs if peers is None else finished_rows(objs, peers, None)
 
     return gen()
 
@@ -2197,8 +2227,11 @@ class LazyQuerySet(QuerySet):
             # select_related() with no args is deprecated and must warn at
             # call time - realize and let stock emit it.
             return self._realize().select_related(*fields)
-        if self._realized is not None:
-            return self._realized.select_related(*fields)
+        if self._realized is not None or (
+            self._fetch_mode is not DEFAULT_FETCH_MODE and _tracks_peers(self)
+        ):
+            # FETCH_PEERS + select_related() reads go stock: no point recording them.
+            return self._realize().select_related(*fields)
         op = ("sr_clear",) if fields == (None,) else ("select_related", tuple(fields))
         return LazyQuerySet(self._lazy_base, self._lazy_ops + (op,))
 
@@ -2388,8 +2421,12 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
     else:
         if not getattr(qs, "_cloning_enabled", True) or subquery:
             return stock(qs, *args, **kwargs)
+        if not _base_is_clean(qs):
+            # Nothing can record on this base: stock does its own validation (same raises,
+            # slice check included), so skip resolving the kwargs.
+            return stock(qs, *args, **kwargs)
         sliced = qs.query.is_sliced
-        clean = _base_is_clean(qs)
+        clean = True
         ann = None
     if (args or kwargs) and sliced:
         raise TypeError("Cannot filter a query once a slice has been taken.")
@@ -2661,7 +2698,7 @@ def mint_order_by(self, *field_names):
         return _STOCK_ORDER_BY(self._realize(), *field_names)
     if self.query.is_sliced:
         raise TypeError("Cannot reorder a query once a slice has been taken.")
-    if _order_fields_lazy_ok(self, field_names) and _base_is_clean(self):
+    if _base_is_clean(self) and _order_fields_lazy_ok(self, field_names):
         return LazyQuerySet(self, (("order_by", tuple(field_names)),))
     return _STOCK_ORDER_BY(self, *field_names)
 
@@ -2697,7 +2734,11 @@ def mint_select_related(self, *fields):
         # Deprecated spelling: stock emits the warning at call time.
         return _STOCK_SELECT_RELATED(self, *fields)
     op = ("sr_clear",) if fields == (None,) else ("select_related", tuple(fields))
-    if _base_is_clean(self):
+    if _base_is_clean(self) and not (
+        getattr(self, "_fetch_mode", None) is not DEFAULT_FETCH_MODE
+        and getattr(self._fetch_mode, "track_peers", False)
+    ):
+        # (FETCH_PEERS + select_related() reads go stock: recording them would be replayed.)
         return LazyQuerySet(self, (op,))
     return _STOCK_SELECT_RELATED(self, *fields)
 

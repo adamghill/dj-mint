@@ -76,6 +76,8 @@ class Target:
     ann_filters: dict = field(default_factory=dict)
     # FilteredRelation name -> (relation, condition factory, filter path, candidate values)
     frs: dict = field(default_factory=dict)
+    # forward relation the "touch" terminal loads on every row after the read (None: no load)
+    touch: str | None = None
 
     def options(self):
         """[(kwarg key, kind)] with kind in scalar/in/isnull/text."""
@@ -127,6 +129,7 @@ BOOK = Target(
         "doc__has_any_keys": [["q", "bb"], ["q"]],
     },
     selects=[("author",), ("author__profile",)],
+    touch="author",
     prefetches=[("author",)],
     orderings=[("pk",), ("-pages",), ("title", "pk"), ()],
     only=[("title",), ("pages", "title")],
@@ -207,6 +210,7 @@ GADGET = Target(
         "ref": ["", "__in", "__isnull"],
         "maker__name": TEXT_LOOKUPS,
     },
+    touch="parent",
     selects=[
         ("parent",),
         ("maker",),
@@ -348,6 +352,17 @@ if is_postgres():
     )
     TARGETS["pgthing"] = PGTHING
 
+try:  # Django 6.1+
+    from django.db.models import fetch_modes as _fetch_modes
+
+    FETCH_MODES = {
+        "one": _fetch_modes.FETCH_ONE,
+        "peers": _fetch_modes.FETCH_PEERS,
+        "raise": _fetch_modes.FETCH_RAISE,
+    }
+except ImportError:
+    FETCH_MODES = {}
+
 STEP_KINDS = [
     "filter",
     "filter",
@@ -368,6 +383,8 @@ STEP_KINDS = [
     "reverse",
     "tz",
 ]
+if FETCH_MODES:
+    STEP_KINDS.append("fetch_mode")
 SLICES = [None, None, (0, 3), (2, 5), (1, None)]
 TERMINALS = [
     "list",
@@ -385,6 +402,7 @@ TERMINALS = [
     "aggregate",
     "values_annotate",
     "in_bulk",
+    "touch",
 ]
 ZONES = ["UTC", "Asia/Tokyo", "America/New_York"]
 
@@ -509,6 +527,8 @@ def build_queryset(chain):
             qs = RELATED_ROOTS[_target_name(target)][arg]()
         elif kind == "tz":
             tz = arg
+        elif kind == "fetch_mode":
+            qs = qs.fetch_mode(FETCH_MODES[arg])
         elif kind in ("filter", "exclude"):
             qs = getattr(qs, kind)(**arg)
         elif kind == "filter_mutated":
@@ -556,7 +576,12 @@ def instance_state(obj, depth=3):
         k: [instance_state(o, depth - 1) for o in v]
         for k, v in getattr(obj, "_prefetched_objects_cache", {}).items()
     }
-    return (type(obj).__name__, d, st.adding, st.db, cache, pre)
+    # Django 6.1 fetch modes: the mode object and the peer group (by pk, in row order).
+    mode = type(st.__dict__["fetch_mode"]).__name__ if "fetch_mode" in st.__dict__ else None
+    peers = st.__dict__.get("peers")
+    if peers is not None:
+        peers = [None if (p := ref()) is None else p.pk for ref in peers]
+    return (type(obj).__name__, d, st.adding, st.db, cache, pre, mode, peers)
 
 
 def typed(x):
@@ -667,6 +692,20 @@ def _terminal(target, qs, term):
             return list(qs.order_by().values(first).annotate(c=Count("pk")).order_by(first))
         case "in_bulk":
             return qs.in_bulk([1, 2, 3, 5])
+        case "touch":
+            # Load each row's first relation after the read: FETCH_PEERS batches it over the
+            # row's peers, FETCH_RAISE refuses, FETCH_ONE queries per row.
+            objs = list(qs)
+            if target.touch is None:
+                return objs
+            loaded = []
+            for obj in objs:
+                try:
+                    rel = getattr(obj, target.touch)
+                    loaded.append(None if rel is None else rel.pk)
+                except Exception as e:
+                    loaded.append(type(e).__name__)
+            return objs, loaded
     raise AssertionError(term)
 
 
@@ -814,6 +853,8 @@ def random_chain(rnd, target_name="book"):
             steps.append((kind, (name, rnd.choice(target.frs[name][3]))))
         elif kind == "tz":
             steps.append((kind, rnd.choice(ZONES)))
+        elif kind == "fetch_mode":
+            steps.append((kind, rnd.choice(sorted(FETCH_MODES))))
         elif kind in ("reverse", "distinct"):
             steps.append((kind, ()))
     return steps, rnd.choice(SLICES), rnd.choice(TERMINALS)

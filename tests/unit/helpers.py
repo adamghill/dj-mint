@@ -23,7 +23,17 @@ def state(obj):
         k: (state(v) if v is not None and hasattr(v, "_state") else v)
         for k, v in st.__dict__.get("fields_cache", {}).items()
     }
-    return (type(obj), d, st.adding, st.db, cache)
+    # fields_cache: absent and empty compare equal (an accepted difference, AGENTS.md).
+    return (type(obj), d, st.adding, st.db, cache, *fetch_state(st))
+
+
+def fetch_state(st):
+    """Django 6.1 fetch modes: the mode's type and the peer group (pks in row order)."""
+    mode = type(st.__dict__["fetch_mode"]).__name__ if "fetch_mode" in st.__dict__ else None
+    peers = st.__dict__.get("peers")
+    if peers is not None:
+        peers = [None if (p := ref()) is None else p.pk for ref in peers]
+    return mode, peers
 
 
 def tree(obj, depth=2):
