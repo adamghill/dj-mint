@@ -520,6 +520,46 @@ def _resolve_spec(model, name, value):
     return (struct, value)
 
 
+# Element types a shallow copy freezes completely: immutable scalars (subclasses included, e.g.
+# TextChoices members). Anything else - model instances, nested containers - can change after
+# filter() in ways a copy of the outer container would not capture.
+_SNAPSHOT_ELEMENTS = (
+    str,
+    int,
+    float,
+    Decimal,
+    UUID,
+    bytes,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+    type(None),
+)
+_CONTAINERS = (list, tuple, set, frozenset, dict)
+_NOT_EXACT: Any = object()
+
+
+def _snapshot(spec, value):
+    """The value stock captured inside filter(), for a spec whose rhs is the caller's own
+    container - or _NOT_EXACT when a copy can't reproduce it (fall back to stock).
+
+    Lookup.__init__ runs get_prep_lookup(): In/Range build a new list of prepared values and
+    RelatedIn normalizes instances to key values, so stock never sees the caller mutate the
+    container afterwards. A lookup that keeps the caller's object (JSONField serializes it at
+    compile time) does see later mutations, and so must the recorded spec."""
+    struct, spec_value = spec
+    if spec_value is not value or not isinstance(value, _CONTAINERS):
+        return spec
+    if _spec_leaf(spec).rhs is value:
+        return spec
+    items = value.values() if isinstance(value, dict) else value
+    if not all(isinstance(v, _SNAPSHOT_ELEMENTS) for v in items):
+        return _NOT_EXACT
+    if type(value) in (tuple, frozenset):
+        return spec
+    return (struct, copy.copy(value))
+
+
 def _resolve_specs(model, kwargs, ann=None):
     """(specs, kwargs) - [(struct, value), ...] in Q's sorted-kwargs
     order, plus kwargs with any single-use iterables materialized for the
@@ -535,13 +575,17 @@ def _resolve_specs(model, kwargs, ann=None):
             spec = _resolve_spec(model, name, value)
         if spec is None:
             return None
-        specs.append(spec)
-        if spec[1] is not value and issubclass(spec[0][0], In):
-            # __in replay needs the materialized list, not the exhausted
-            # generator. Other transforms (None -> IsNull(col, True)) are
-            # leaf-internal; stock redoes them on replay.
+        snap = _snapshot(spec, value)
+        if snap is _NOT_EXACT:
+            return None
+        specs.append(snap)
+        if (snap is not spec) or (spec[1] is not value and issubclass(spec[0][0], In)):
+            # Replay needs what stock captured at filter() time: the snapshot of a container
+            # the caller may mutate later, or the materialized list of a consumed iterator.
+            # Other transforms (None -> IsNull(col, True)) are leaf-internal; stock redoes
+            # them on replay.
             norm = norm or dict(kwargs)
-            norm[name] = spec[1]
+            norm[name] = snap[1]
     return specs, (norm if norm is not None else dict(kwargs))
 
 
@@ -573,6 +617,10 @@ def _resolve_q(model, q, ann=None):
             # iterator consumed for __in) - replaying the original Q would
             # then see an exhausted generator: let stock resolve it.
             if spec is None or spec[1] is not child[1]:
+                return None
+            if _snapshot(spec, child[1]) is not spec:
+                # Stock snapshots this container inside filter(); a replay of the caller's Q
+                # would read it later. Let stock resolve it.
                 return None
             items.append(spec)
         else:

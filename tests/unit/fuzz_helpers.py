@@ -489,6 +489,14 @@ def build_queryset(chain):
             tz = arg
         elif kind in ("filter", "exclude"):
             qs = getattr(qs, kind)(**arg)
+        elif kind == "filter_mutated":
+            # The caller changes the list after filter(): stock captured it inside filter(),
+            # and the lazy chain must not read the change. A fresh list per run, since a chain
+            # runs under both mint and stock.
+            key, before, after = arg
+            values = list(before)
+            qs = qs.filter(**{key: values})
+            values[:] = after
         elif kind == "q":
             qs = qs.filter(build_q(arg))
         elif kind == "annotate":
@@ -718,6 +726,15 @@ def random_filter(rnd, target=BOOK):
     return key, value
 
 
+def random_filter_like(rnd, target, key):
+    """Another random value for `key` (an __in list), by redrawing until the key comes up."""
+    for _ in range(200):
+        k, v = random_filter(rnd, target)
+        if k == key:
+            return k, v
+    return key, []
+
+
 def random_q(rnd, target, depth=0):
     n = rnd.randint(2, 3)
     items = [
@@ -736,7 +753,12 @@ def random_chain(rnd, target_name="book"):
     for _ in range(rnd.randint(0, 4)):
         kind = rnd.choice(STEP_KINDS)
         if kind in ("filter", "exclude"):
-            steps.append((kind, dict([random_filter(rnd, target)])))
+            key, value = random_filter(rnd, target)
+            if kind == "filter" and key.endswith("__in") and rnd.random() < 0.3:
+                _, after = random_filter_like(rnd, target, key)
+                steps.append(("filter_mutated", (key, value, after)))
+            else:
+                steps.append((kind, {key: value}))
         elif kind == "q":
             steps.append((kind, random_q(rnd, target)))
         elif kind == "order_by":
