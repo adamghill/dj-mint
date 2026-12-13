@@ -199,6 +199,11 @@ fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
   joins by columns, so `shape.plain_joins()` refuses any join whose relation overrides it; without that,
   `filter(ascendants=x)` then `filter(descendants=x)` (no join columns, opposite ON clauses) shared SQL.
   Django's suite found it (`foreign_object.test_empty_join`); `tests/unit/test_join_restrictions.py` pins it.
+  The join conditions must also be *in every key* that serves SQL: the `count()`/`exists()` keys sliced
+  `join_spec()` out, and a self-relation (`parent` = `parent_id = T2.id`, `children` = `id = T2.parent_id`)
+  has the same where tree and alias names either way, so one served the other's SQL
+  (`tests/unit/test_self_join_keys.py`). Don't slice a shape for a key without asking what the dropped
+  positions decide.
 - **Related managers mirror stock's known-related step per Django version.** 6.1 skips a row whose FK
   column is deferred; 5.2/6.0 load it (a query per row). `iterables._SKIP_DEFERRED_KNOWN` reads which from
   stock's source. The fuzzer starts 20% of chains from a related manager (`fuzz_helpers.RELATED_ROOTS`).

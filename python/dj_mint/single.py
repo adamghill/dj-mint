@@ -335,13 +335,15 @@ def single_key(model, db, kind, shape):
     if kind == "count":
         # get_aggregation() clears ordering and limits on the outer query, so
         # only positions 0..7 (select/deferred/aliases/where) shape the SQL;
-        # annotations/group_by (14:16) still do - annotate(Count).count() wraps
-        # a GROUP BY subquery where a plain count() does not.
-        return (model, db, "count", shape[:8] + shape[14:16])
+        # the join conditions (13) do - the where and the alias names alone don't tell
+        # parent (parent_id = T2.id) from children (id = T2.parent_id) on a self-relation -
+        # and so do annotations/group_by (14:16): annotate(Count).count() wraps a GROUP BY
+        # subquery where a plain count() does not.
+        return (model, db, "count", shape[:8] + shape[13:16])
     # exists() clears ordering but keeps low_mark and clamps high_mark to 1
-    # (min), so the source limits stay in the key; annotations/group_by
-    # (14:16) shape the emitted SQL too.
-    return (model, db, "exists", shape[:8] + shape[14:16] + shape[-2:])
+    # (min), so the source limits stay in the key; joins and annotations/group_by
+    # (13:16) shape the emitted SQL too.
+    return (model, db, "exists", shape[:8] + shape[13:16] + shape[-2:])
 
 
 @contextlib.contextmanager
