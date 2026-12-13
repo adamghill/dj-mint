@@ -26,6 +26,7 @@ import threading
 import warnings
 from decimal import Decimal
 from itertools import chain
+from operator import attrgetter
 from typing import Any
 from uuid import UUID
 
@@ -105,6 +106,7 @@ from .single import (
     stock_execute,
 )
 
+_SET_DICT = object.__setattr__
 _STOCK_FILTER = QuerySet.filter
 _STOCK_EXCLUDE = QuerySet.exclude
 _STOCK_ORDER_BY = QuerySet.order_by
@@ -802,6 +804,70 @@ def _ops_sliced(ops):
     return low != 0 or high is not None
 
 
+# _base_is_clean()'s checks as one C-level attrgetter + tuple compare: the pristine values a
+# fresh QuerySet/Query carries. `==` against these is as strict as the truthiness tests it
+# replaces or stricter ({} for select_related, [] for select): a stricter miss only means stock.
+_QS_STATE = attrgetter(
+    "_iterable_class",
+    "_fields",
+    "_result_cache",
+    "_sticky_filter",
+    "_defer_next_filter",
+    "_prefetch_related_lookups",
+)
+_QS_PRISTINE = (ModelIterable, None, None, False, False, ())
+_QUERY_STATE = attrgetter(
+    "default_cols",
+    "select",
+    "group_by",
+    "order_by",
+    "low_mark",
+    "high_mark",
+    "distinct",
+    "distinct_fields",
+    "select_for_update",
+    "select_related",
+    "values_select",
+    "selected",
+    "annotations",
+    "annotation_select_mask",
+    "combinator",
+    "extra",
+    "extra_tables",
+    "extra_order_by",
+    "deferred_loading",
+    "explain_info",
+    "default_ordering",
+    "standard_ordering",
+    "_filtered_relations",
+)
+_QUERY_PRISTINE = (
+    True,
+    (),
+    None,
+    (),
+    0,
+    None,
+    False,
+    (),
+    False,
+    False,
+    (),
+    None,
+    {},
+    None,
+    None,
+    {},
+    (),
+    (),
+    (frozenset(), True),
+    None,
+    True,
+    True,
+    {},
+)
+
+
 def _base_is_clean(qs):
     """Whether a plain queryset is a valid lazy-chain base.
 
@@ -812,43 +878,17 @@ def _base_is_clean(qs):
     stock."""
     if (
         type(qs) is not QuerySet
-        or qs._iterable_class is not ModelIterable
-        or qs._fields is not None
-        or qs._result_cache is not None
-        or qs._sticky_filter
-        or qs._defer_next_filter
-        or qs._prefetch_related_lookups
+        or _QS_STATE(qs) != _QS_PRISTINE
         or not getattr(qs, "_cloning_enabled", True)
     ):
         return False
     q = qs.query
+    where = q.where
     return (
-        type(q.where) is WhereNode
-        and not q.where.children
-        and not q.where.negated
-        and q.default_cols
-        and not q.select
-        and q.group_by is None
-        and not q.order_by
-        and q.low_mark == 0
-        and q.high_mark is None
-        and not q.distinct
-        and not q.distinct_fields
-        and not q.select_for_update
-        and not q.select_related
-        and not q.values_select
-        and q.selected is None
-        and not q.annotations
-        and q.annotation_select_mask is None
-        and q.combinator is None
-        and not q.extra
-        and not q.extra_tables
-        and not q.extra_order_by
-        and q.deferred_loading == (frozenset(), True)
-        and q.explain_info is None
-        and q.default_ordering
-        and q.standard_ordering
-        and not q._filtered_relations
+        type(where) is WhereNode
+        and not where.children
+        and not where.negated
+        and _QUERY_STATE(q) == _QUERY_PRISTINE
     )
 
 
@@ -2031,26 +2071,32 @@ class LazyQuerySet(QuerySet):
             elif op[0] == "values_list":
                 fields = op[1]
                 iterable_class = FlatValuesListIterable if op[2] else ValuesListIterable
-        self.__dict__.update(
-            _lazy_base=base,
-            _lazy_ops=ops,
-            _lazy_built=None,
-            _lazy_query=None,
-            _realized=None,
-            model=base.model,
-            _db=base._db,
-            _hints=base._hints,
-            _result_cache=None,
-            _sticky_filter=getattr(base, "_sticky_filter", False),
-            _for_write=base._for_write,
-            _cloning_enabled=getattr(base, "_cloning_enabled", True),
-            _defer_next_filter=getattr(base, "_defer_next_filter", False),
-            _prefetch_related_lookups=prefetch,
-            _prefetch_done=False,
-            _known_related_objects=getattr(base, "_known_related_objects", {}),
-            _iterable_class=iterable_class,
-            _fields=fields,
-            _fetch_mode=getattr(base, "_fetch_mode", None),
+        # A fresh instance's __dict__ is empty: replace it outright (object.__setattr__ skips
+        # the override).
+        _SET_DICT(
+            self,
+            "__dict__",
+            {
+                "_lazy_base": base,
+                "_lazy_ops": ops,
+                "_lazy_built": None,
+                "_lazy_query": None,
+                "_realized": None,
+                "model": base.model,
+                "_db": base._db,
+                "_hints": base._hints,
+                "_result_cache": None,
+                "_sticky_filter": getattr(base, "_sticky_filter", False),
+                "_for_write": base._for_write,
+                "_cloning_enabled": getattr(base, "_cloning_enabled", True),
+                "_defer_next_filter": getattr(base, "_defer_next_filter", False),
+                "_prefetch_related_lookups": prefetch,
+                "_prefetch_done": False,
+                "_known_related_objects": getattr(base, "_known_related_objects", {}),
+                "_iterable_class": iterable_class,
+                "_fields": fields,
+                "_fetch_mode": getattr(base, "_fetch_mode", None),
+            },
         )
 
     # Query-set state _realize() copies onto the realized qs. If the realize
@@ -2490,15 +2536,38 @@ def _norm_q(q):
     return clone
 
 
+# Exact types that are neither subqueries nor iterators: the per-value checks below skip them.
+_PLAIN_RHS = frozenset(
+    (
+        int,
+        str,
+        bool,
+        float,
+        type(None),
+        list,
+        tuple,
+        Decimal,
+        UUID,
+        datetime.date,
+        datetime.datetime,
+    )
+)
+
+
 def _lazy_or_stock(qs, kind, stock, args, kwargs):
     # A subquery value (OuterRef, a queryset for __in, Exists/Subquery) never records: skip the
     # resolution attempt. isinstance only - probing a LazyQuerySet would realize it. Inline loops:
     # this runs on every filter().
     subquery = False
+    iterators = False
     for v in kwargs.values():
+        if type(v) in _PLAIN_RHS:
+            continue
         if isinstance(v, _SUBQUERY_TYPES):
             subquery = True
             break
+        if not iterators and _is_iterator(v):
+            iterators = True
     else:
         for a in args:
             if isinstance(a, _SUBQUERY_TYPES):
@@ -2537,7 +2606,7 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
     # Materialize iterator rhs before resolution: spec probes (In, Range and
     # friends iterate the rhs in their ctor) would otherwise leave exhausted
     # iterators for the stock fallback or the recorded op's replay.
-    if kwargs and any(_is_iterator(v) for v in kwargs.values()):
+    if iterators:
         kwargs = {name: list(v) if _is_iterator(v) else v for name, v in kwargs.items()}
     if args:
         args = tuple(_norm_q(a) if isinstance(a, Q) else a for a in args)
