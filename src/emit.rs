@@ -56,6 +56,16 @@ impl<'a, 'py> Ctx<'a, 'py> {
         node: &ModelNode,
         row: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        Ok(self.build(node, row)?.0)
+    }
+
+    /// build_obj(), plus the new instance's state `__dict__` when its `fields_cache` may be
+    /// created there directly (see `ModelNode::plain_fields_cache`).
+    fn build(
+        &self,
+        node: &ModelNode,
+        row: &Bound<'py, PyTuple>,
+    ) -> PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyDict>>)> {
         let (obj, d) = new_instance(node.model.bind(self.py), &self.empty)?;
         for (k, &col) in node.keys.iter().zip(&node.cols) {
             self.set_converted(&d, k.bind(self.py), row, col)?;
@@ -70,49 +80,77 @@ impl<'a, 'py> Ctx<'a, 'py> {
         for (name, col) in &node.extras {
             obj.setattr(name.bind(self.py), self.ops[*col].apply(cell(row, *col))?)?;
         }
+        let sd = node.plain_fields_cache.then_some(sd);
         for rel in &node.children {
-            self.populate(rel, row, &obj)?;
+            self.populate(rel, row, &obj, sd.as_ref())?;
         }
-        Ok(obj)
+        Ok((obj, sd))
     }
 
-    pub(crate) fn populate(
+    fn populate(
         &self,
         rel: &Related,
         row: &Bound<'py, PyTuple>,
         from_obj: &Bound<'py, PyAny>,
+        from_sd: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<()> {
-        let obj = if cell(row, rel.pk_col).is_none() {
-            None
+        let (obj, sd) = if cell(row, rel.pk_col).is_none() {
+            (None, None)
         } else {
-            Some(self.build_obj(&rel.node, row)?)
+            let (o, sd) = self.build(&rel.node, row)?;
+            (Some(o), sd)
         };
         let none = self.py.None().into_bound(self.py);
-        self.apply_setter(&rel.local, from_obj, obj.as_ref().unwrap_or(&none))?;
+        let value = obj.as_ref().unwrap_or(&none);
+        self.apply_setter(&rel.local, (from_obj, from_sd), (value, sd.as_ref()))?;
         if let Some(o) = &obj {
-            self.apply_setter(&rel.remote, o, from_obj)?;
+            self.apply_setter(&rel.remote, (o, sd.as_ref()), (from_obj, from_sd))?;
         }
         Ok(())
     }
 
-    pub(crate) fn apply_setter(
+    /// `o._state.fields_cache`. With the state's `__dict__` at hand (a builder-made instance whose
+    /// state class uses Django's descriptor) it is read or created there, exactly as
+    /// `ModelStateFieldsCacheDescriptor.__get__` would (`instance.fields_cache = {}`), without
+    /// the Python frame.
+    fn cache_of(
+        &self,
+        (o, sd): (&Bound<'py, PyAny>, Option<&Bound<'py, PyDict>>),
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if let Some(sd) = sd {
+            match sd.get_item(&self.fields_cache_key)? {
+                Some(fc) => {
+                    if let Ok(fc) = fc.cast_into_exact::<PyDict>() {
+                        return Ok(fc);
+                    }
+                }
+                None => {
+                    let fc = PyDict::new(self.py);
+                    sd.set_item(&self.fields_cache_key, &fc)?;
+                    return Ok(fc);
+                }
+            }
+        }
+        Ok(o.getattr(&self.state_key)?
+            .getattr(&self.fields_cache_key)?
+            .cast_into::<PyDict>()?)
+    }
+
+    fn apply_setter(
         &self,
         s: &Setter,
-        target: &Bound<'py, PyAny>,
-        value: &Bound<'py, PyAny>,
+        target: (&Bound<'py, PyAny>, Option<&Bound<'py, PyDict>>),
+        value: (&Bound<'py, PyAny>, Option<&Bound<'py, PyDict>>),
     ) -> PyResult<()> {
-        let cache_of = |o: &Bound<'py, PyAny>| -> PyResult<Bound<'py, PyDict>> {
-            Ok(o.getattr(&self.state_key)?
-                .getattr(&self.fields_cache_key)?
-                .cast_into::<PyDict>()?)
-        };
         match s {
             Setter::Noop => Ok(()),
-            Setter::Cache(name) => cache_of(target)?.set_item(name.bind(self.py), value),
-            Setter::Call(f) => f.bind(self.py).call1((target, value)).map(drop),
-            Setter::RemoteCache(_) if !value.is_truthy()? => Ok(()),
-            Setter::RemoteCache(name) => cache_of(value)?.set_item(name.bind(self.py), target),
-            Setter::SetAttr(name) => value.setattr(name.bind(self.py), target),
+            Setter::Cache(name) => self.cache_of(target)?.set_item(name.bind(self.py), value.0),
+            Setter::Call(f) => f.bind(self.py).call1((target.0, value.0)).map(drop),
+            Setter::RemoteCache(_) if !value.0.is_truthy()? => Ok(()),
+            Setter::RemoteCache(name) => {
+                self.cache_of(value)?.set_item(name.bind(self.py), target.0)
+            }
+            Setter::SetAttr(name) => value.0.setattr(name.bind(self.py), target.0),
         }
     }
 
@@ -191,6 +229,7 @@ pub(crate) fn hydrate<'py>(
         keys: intern_all(&attnames),
         cols: (0..ncols).collect(),
         state_cls: state_cls.unbind(),
+        plain_fields_cache: false, // no children: no setter reads fields_cache
         state_proto: state_proto.unbind(),
         extras: Vec::new(),
         children: Vec::new(),

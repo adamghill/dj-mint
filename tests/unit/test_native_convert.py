@@ -47,6 +47,49 @@ JSON_CASES = [
     '"\\u00e9"',
     "[" * 200 + "]" * 200,
     '{"nested": {"k": [1, {"z": true, "a": false}]}}',
+    # serde_json's arbitrary_precision reads a one-entry object with this key as a number: an
+    # object that really has it must stay an object (native parsing bails, Django's converter runs).
+    '{"$serde_json::private::Number": "12"}',
+    '{"$serde_json::private::Number": "1.5"}',
+    '[{"$serde_json::private::Number": "7"}]',
+    '{"a": {"$serde_json::private::Number": "1"}}',
+    '{"\\u0024serde_json::private::Number": "12"}',
+    '{"\\u0024serde_json::\\u0070rivate::Number": "12"}',
+    '{"\\u0041": 1}',  # printable-ASCII escapes: json.dumps never writes them
+    '"\\u007e"',
+    '"\\u001f"',  # control characters: json.dumps does escape these
+    # trailing data, whitespace
+    "1 2",
+    "{} x",
+    ' {"a": 1} ',
+    "\n[1]\n",
+    # floats at the edges (correctly rounded, like float())
+    "0.30000000000000004",
+    "1.7976931348623157e308",
+    "1.7976931348623159e308",
+    "4.9e-324",
+    "2.4703282292062327e-324",
+    "1e-400",
+    "-1e-400",
+    "123.456e-7",
+    "1E5",
+    "-1e-0",
+    "1.0",
+    "100000000000000000000.0",
+    "-9223372036854775808",
+    "-9223372036854775809",
+    "9223372036854775807",
+    "18446744073709551616",
+    # strings, containers
+    '"\u00e9\u4e2d\U0001f600"',
+    '"tab\\tnew\\nline\\"q\\""',
+    "{}",
+    "[]",
+    '{"": [], "k": {}}',
+    '[1, 2.5, "x", null, true, false, [], {}]',
+    '{"x": 1, "y": 2, "x": 3}',
+    "[" * 128 + "]" * 128,
+    "[" * 127 + "]" * 127,
 ]
 
 
@@ -121,6 +164,29 @@ def test_helper_exception_propagates():
 
 def test_json_op_native_paths_skip_fallback():
     assert convert1([-1], [fail], b'{"a": [1, 2.5]}', '"x"', None) == [{"a": [1, 2.5]}, "x", None]
+    # What json.dumps writes stays native: non-ASCII and control escapes, big ints, nesting.
+    native = ['"\\u00e9\\u0001"', "123456789012345678901234567890", '{"a": {"b": [1e400]}}']
+    assert convert1([-1], [fail], *native) == [
+        "\u00e9\u0001",
+        123456789012345678901234567890,
+        {"a": {"b": [float("inf")]}},
+    ]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"$serde_json::private::Number": "12"}',
+        '{"\\u0024serde_json::private::Number": "12"}',
+        '{"\\u0041": 1}',
+    ],
+)
+def test_json_number_token_goes_to_django(raw):
+    """An object that has serde's private number key, or could spell it with escapes, is parsed by
+    Django's converter: natively it would come back as a number."""
+    seen = []
+    assert convert1([-1], [lambda v: seen.append(v) or "django"], raw) == ["django"]
+    assert seen == [raw]
 
 
 def test_json_op_fallback():
