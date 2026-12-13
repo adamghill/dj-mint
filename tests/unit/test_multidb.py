@@ -203,6 +203,11 @@ ROUTER_CASES = {
     "refresh": lambda: Book.objects.filter(pk=3).first().refresh_from_db(),
     # values() whose query the shape cache does not take (a subquery): values_plan() then
     # compiles it directly, and used to ask the router a second time for that.
+    # Chains the lazy layer records but then gives back to stock (a multi-valued exclude it does
+    # not build, an empty `in` it cannot cache): list() asked the router again for the stock fetch.
+    "lazy-fallback-exclude-multi": lambda: list(Author.objects.exclude(books__pages__gt=1)),
+    "lazy-fallback-in-empty": lambda: list(Book.objects.filter(pk__in=[])),
+    "lazy-fallback-iterator": lambda: list(Author.objects.exclude(books__pages__gt=1).iterator()),
     "values-subquery": lambda: list(
         Book.objects.filter(author__in=Author.objects.filter(name="a1")).values("id")
     ),
