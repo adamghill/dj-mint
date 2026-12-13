@@ -6,6 +6,8 @@ more distinct shapes than the cache holds) ran ~1.6x slower than stock and pushe
 The first sight now records only the key and compiles as stock does.
 """
 
+import re
+
 import pytest
 from django.db import connection
 from django.db.models.sql.compiler import SQLCompiler
@@ -52,7 +54,10 @@ def as_sql_calls(monkeypatch):
 def _captured(fn):
     with CaptureQueriesContext(connection) as ctx:
         out = fn()
-    return out, [q["sql"] for q in ctx.captured_queries]
+    # Server-side cursor names carry a per-connection counter (Postgres iterator()).
+    return out, [
+        re.sub(r"_django_curs_\d+_sync_\d+", "CURS", q["sql"]) for q in ctx.captured_queries
+    ]
 
 
 @pytest.mark.parametrize("name", list(FORMS))
