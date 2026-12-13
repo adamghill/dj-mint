@@ -94,6 +94,10 @@ def _single_shape(query, connection):
         where,  # index 7: shape_matches_nothing() reads it there
         query.standard_ordering,
         join_spec(query),
+        # Which aliases reach the FROM clause (refcount > 0): get_aggregation() drops an unused
+        # annotation but keeps the join it referenced, so annotate(F("fk__x")).count() and a
+        # plain count() whose fk filter left the same join trimmed (refcount 0) differ only here.
+        tuple(bool(query.alias_refcount[alias]) for alias in query.alias_map),
         query.low_mark,
         query.high_mark,
     )

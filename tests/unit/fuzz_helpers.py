@@ -133,9 +133,12 @@ BOOK = Target(
     prefetches=[("author",)],
     orderings=[("pk",), ("-pages",), ("title", "pk"), ()],
     only=[("title",), ("pages", "title")],
-    value_fields=("id", "title"),
+    # author_id: an FK column leaves a trimmed, unreferenced join in alias_map, which a masked
+    # (values()-subset) annotation over the same relation references (test_masked_annotation_keys).
+    value_fields=("id", "title", "author_id"),
     annotations={
         "n": lambda: Count("author__books"),
+        "author_name": lambda: F("author__name"),
         "plus": lambda: F("pages") + 1,
         "lit_int": lambda: Value(1),
         "lit_float": lambda: Value(1.0),
@@ -222,9 +225,10 @@ GADGET = Target(
     prefetches=[("tags",), ("children",), ("maker",)],
     orderings=[("pk",), ("-price",), ("day", "pk"), ("-made", "slug"), ()],
     only=[("slug",), ("price", "made"), ("parent__slug",)],
-    value_fields=("id", "slug", "price", "made", "span"),
+    value_fields=("id", "slug", "price", "made", "span", "maker_id"),
     annotations={
         "n_tags": lambda: Count("tags"),
+        "maker_name": lambda: F("maker__name"),
         "n_kids": lambda: Count("children"),
         "total": lambda: Sum("price"),
         "double": lambda: F("price") * 2,
@@ -737,10 +741,13 @@ def run(chain):
         _normalise_sql(_CURSOR_NAME.sub("_django_curs_N", q["sql"])) for q in ctx.captured_queries
     ]
     if _ROW_ORDER_UNSPECIFIED == "window" and sqls:
-        sqls = [
-            sqls[0],
-            f"+{len(sqls) - 1} row-dependent queries",
-        ]  # main query exact, rest by count
+        # Main query exact; the rest not even by count. Which rows an unordered window holds is
+        # the database's choice (see _canonical()), and the follow-ups depend on the rows: a
+        # `touch` loads one author per row that has one, so a window that picked one more such
+        # row runs one more query. Postgres re-planning between the mint and the stock pass did
+        # exactly that once (filter(author__profile__bio__isnull=True)[1:], 4 loads vs 3) with
+        # byte-identical SQL. SQLite, and any ordered read, still compare every query.
+        sqls = [sqls[0], "+row-dependent queries (not compared: unordered window)"]
     return out, sqls
 
 
