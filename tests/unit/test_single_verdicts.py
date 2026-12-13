@@ -10,6 +10,7 @@ from unittest import mock
 import pytest
 from django.db import connection
 from django.db.models import Count, F, Sum
+from django.db.models.sql.compiler import SQLCompiler
 from django.test.utils import CaptureQueriesContext
 
 from dj_mint import lazy, single
@@ -56,11 +57,24 @@ def test_grouped_count_on_a_stock_queryset_captures_once(data):
 
 
 @pytest.mark.parametrize("name", ["sum exists", "sum count", "count exists", "count count"])
-def test_aggregate_annotated_chains_skip_the_lazy_build(data, name):
-    FORMS[name]()
-    with mock.patch.object(lazy, "_lazy_built", wraps=lazy._lazy_built) as built:
-        FORMS[name]()
-    assert built.call_count == 0
+def test_aggregate_annotated_chains_are_served_from_the_cache(data, name):
+    """An annotated chain whose annotations put no params in the SQL is keyed by its whole lazy
+    shape: warm, its count()/exists() compiles nothing - no realized Query, no as_sql()."""
+    with stock():
+        expected = outcome(FORMS[name])
+    for _ in range(3):
+        assert outcome(FORMS[name]) == expected
+    with (
+        mock.patch.object(
+            SQLCompiler, "as_sql", autospec=True, side_effect=SQLCompiler.as_sql
+        ) as as_sql,
+        mock.patch.object(
+            lazy.LazyQuerySet, "_realize", autospec=True, side_effect=lazy.LazyQuerySet._realize
+        ) as realize,
+    ):
+        assert outcome(FORMS[name]) == expected
+    assert as_sql.call_count == 0
+    assert realize.call_count == 0
 
 
 @pytest.mark.parametrize("name", ["F exists", "F count", "alias count"])

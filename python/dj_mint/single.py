@@ -157,7 +157,13 @@ def mint_execute_sql(
     shape = _single_shape(query, self.connection)
     if shape is None:
         cap = getattr(QS_CAPTURE, "current", None)
-        if not (cap and cap.get("wrapped")) or getattr(query, "inner_query", None) is None:
+        if not (
+            cap
+            and (
+                cap.get("whole")
+                or (cap.get("wrapped") and getattr(query, "inner_query", None) is not None)
+            )
+        ):
             if cap is not None:
                 # The caller's shape ran a SINGLE query this function has no shape for (GROUP
                 # BY, a wrapped aggregate): it will never capture, so the caller can stop trying.
@@ -165,7 +171,9 @@ def mint_execute_sql(
             return STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
         # A count() of a sliced queryset: its SQL wraps the sliced query in a subquery. Not
         # cached here (there is no shape for the wrapper); run it as stock does, and hand the
-        # compiled SQL to the caller, which keys it by the source query's shape.
+        # compiled SQL to the caller, which keys it by the source query's shape. "whole": the
+        # caller keys by the source query's whole shape (an annotated chain's count()/exists(),
+        # GROUP BY included), so any SINGLE query it runs may be handed back the same way.
         try:
             sql, params = self.as_sql()
             if not sql:

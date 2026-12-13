@@ -1954,6 +1954,24 @@ def _lazy_single(lqs, kind):
 _ANN_SINGLE = ShapeCache(kind="shapes")
 
 
+def _annotation_params(model, db, connection, ann_exprs):
+    """The params the annotations alone put in the select (memoized per expr), or None (truthy:
+    "has params") when they don't compile on their own."""
+    try:
+        return _lazy_params((), _param_compiler(model, db), connection, db, ann_exprs)
+    except Exception:
+        return [None]
+
+
+def _has_aggregate_annotation(lqs):
+    return any(
+        res.contains_aggregate
+        for op in lqs._lazy_ops
+        if op[0] == "annotate"
+        for _alias, _raw, res in op[1]
+    )
+
+
 def _single(lqs, kind, db, pins):
     """count()/exists() on a lazy qs via the shape cache - no Query, no
     get_aggregation() clone, no as_sql() on a hit.
@@ -1961,17 +1979,6 @@ def _single(lqs, kind, db, pins):
     Miss: replay ops, verify lazy_shape[:8] and the joins [13] against query_shape(), run the
     stock call under QS_CAPTURE and verify lazily-derived params match
     Django's captured params. Mismatch → _LAZY_LEFT → materialize forever."""
-    if any(
-        res.contains_aggregate
-        for op in lqs._lazy_ops
-        if op[0] == "annotate"
-        for _alias, _raw, res in op[1]
-    ):
-        # count()/exists() over an aggregate annotation is a GROUP BY query (wrapped, for
-        # count()), which mint_execute_sql() has no shape for: stock, without building one.
-        qs = _realize_pinned(lqs, db, pins)
-        with stock_execute():
-            return STOCK_COUNT(qs) if kind == "count" else STOCK_EXISTS(qs)
     connection = connections[db]
     built = _lazy_built(lqs, connection, db)
     qs = None
@@ -1982,9 +1989,21 @@ def _single(lqs, kind, db, pins):
             return STOCK_COUNT(qs) if kind == "count" else STOCK_EXISTS(qs)
     if built is _NO_SHAPE:
         qs = _realize_pinned(lqs, db, pins)
+        if _has_aggregate_annotation(lqs):
+            with stock_execute():
+                return STOCK_COUNT(qs) if kind == "count" else STOCK_EXISTS(qs)
         return qs.count() if kind == "count" else qs.exists()
     shape, leafs, _vkind, ann_exprs = built
-    if ann_exprs:
+    whole = False
+    if ann_exprs and not shape[-3] and not _annotation_params(lqs.model, db, connection, ann_exprs):
+        # An annotated chain whose annotations put no params in the SQL (F, Sum("x"), Count, Lower...):
+        # its count()/exists() SQL - GROUP BY, the wrapping subquery and all - is a function of the
+        # whole lazy shape, and its params are the filters' alone, in where/having order
+        # (_ops_leafs_ann). Keyed by the whole shape and verified against Django's captured params
+        # like a sliced count. Annotations with params stay below: where those land (the select,
+        # GROUP BY, both) is not something the leaf order describes.
+        whole = True
+    if ann_exprs and not whole:
         # count()/exists() over annotated queries wraps the GROUP BY in a
         # subquery - stock machinery handles the rewrite. mint_count()/mint_exists() can still
         # cache some of them (non-aggregate annotations); the rest are left to Django for good,
@@ -1997,6 +2016,11 @@ def _single(lqs, kind, db, pins):
             # Not under stock_execute(): the query stock compiles may still be one
             # mint_execute_sql() serves from its own cache (an exists() whose annotation it drops).
             return STOCK_COUNT(qs) if kind == "count" else STOCK_EXISTS(qs)
+        if _has_aggregate_annotation(lqs):
+            # A GROUP BY query (wrapped, for count()), which mint_execute_sql() has no shape for:
+            # stock, without building one.
+            with stock_execute():
+                return STOCK_COUNT(qs) if kind == "count" else STOCK_EXISTS(qs)
         result = qs.count() if kind == "count" else qs.exists()
         if verdict is None:
             # Decided once per shape, and only once mint_count()/mint_exists() have decided
@@ -2017,7 +2041,13 @@ def _single(lqs, kind, db, pins):
         qs = _realize_pinned(lqs, db, pins)
         return qs.count() if kind == "count" else qs.exists()
     sliced_count = False
-    if kind == "count":
+    if whole:
+        key = (lqs.model, db, kind + "_annotated", shape)
+        verified = len(shape)
+        prefix_exprs = () if kind == "count" else (Value(1),)
+        empty = 0 if kind == "count" else False
+        stock = STOCK_COUNT if kind == "count" else STOCK_EXISTS
+    elif kind == "count":
         if shape[-2] or shape[-1] is not None:
             sliced_count = True
             # A sliced count wraps the sliced query in a subquery, ordering included: its SQL
@@ -2066,7 +2096,7 @@ def _single(lqs, kind, db, pins):
         ):
             # Only a sliced count may capture a count() that wraps a subquery: a grouped one
             # looks the same, and its SQL depends on ordering, which the plain count key omits.
-            cap: dict = {"wrapped": True} if sliced_count else {}
+            cap: dict = {"whole": True} if whole else {"wrapped": True} if sliced_count else {}
             QS_CAPTURE.current = cap
             try:
                 result = stock(qs)
@@ -2095,6 +2125,9 @@ def _single(lqs, kind, db, pins):
             return result
         _LAZY_LEFT.add(key)
     qs = qs if qs is not None else _realize_pinned(lqs, db, pins)
+    if whole and _has_aggregate_annotation(lqs):
+        with stock_execute():
+            return STOCK_COUNT(qs) if kind == "count" else STOCK_EXISTS(qs)
     return qs.count() if kind == "count" else qs.exists()
 
 
