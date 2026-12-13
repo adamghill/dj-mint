@@ -17,7 +17,9 @@ Hydration-only (rows pre-fetched once, so the DB and converters are out of the p
                 pre_init/post_init signals and from_db overrides. This is an UPPER BOUND on what a
                 "fast path" can win, not a safe drop-in (see the caveats printed with results).
 
-If dj_mint is installed:
+If dj_mint is importable, the dj-mint columns run the same calls with dj_mint.install() active -
+what an app with "dj_mint" in INSTALLED_APPS runs (the lazy layer, the shape cache, Rust rows).
+Stock columns run with it uninstalled. The diagnostic loops below show only with --verbose:
   rust_hydrate_loop hydration only, in Rust (pre-fetched rows, post-converter).
   fast_iter_py    end to end, Python hydration loop (converters kept, hydration replaced).
   fast_iter_rust  end to end, Rust hydration loop (converters kept, hydration replaced).
@@ -45,6 +47,7 @@ Postgres for the built-in models:
 Profile one variant:
   python django_orm_bench.py --profile wide/list_qs
 """
+
 import argparse
 import cProfile
 import gc
@@ -70,8 +73,11 @@ VARIANT_ORDER = [
     "values_list_fast",
     "values_fast",
     "list_qs",
+    "mint_list",
     "iterator",
     "mint_iterator",
+    "mint_values_list",
+    "mint_values",
     "qs_count",
     "mint_count",
     "qs_exists",
@@ -92,9 +98,9 @@ LABELS = {
     "iterator": "qs.iterator()",
     "values_list": "values_list()",
     "values": "values()",
-    "values_list_fast": "dj-mint values_list()",
-    "values_fast": "dj-mint values()",
-    "rust_fetch_loop": "dj-mint list(qs)",
+    "values_list_fast": "MintValuesListIterable only",
+    "values_fast": "MintValuesIterable only",
+    "rust_fetch_loop": "MintModelIterable only",
     "fast_iter_py": "hydrate only (python)",
     "fast_iter_rust": "hydrate only (rust)",
     "rust_hydrate_loop": "rust hydrate only",
@@ -102,7 +108,69 @@ LABELS = {
     "fast_new_loop": "__new__+dict.update",
     "raw_cursor": "raw cursor",
     "djox_list": "djox list(qs)",
+    "mint_list": "dj-mint list(qs) [install()]",
+    "mint_iterator": "dj-mint qs.iterator() [install()]",
+    "mint_values_list": "dj-mint values_list() [install()]",
+    "mint_values": "dj-mint values() [install()]",
+    "qs_count": "qs.count()",
+    "mint_count": "dj-mint qs.count() [install()]",
+    "qs_exists": "qs.exists()",
+    "mint_exists": "dj-mint qs.exists() [install()]",
 }
+
+# count()/exists() don't return rows: they run unsliced, so --rows only reaches them through a
+# workload's filter. They are timed once per workload (at the first --rows) in their own table.
+WHOLE_QUERY = ("qs_count", "mint_count", "qs_exists", "mint_exists")
+
+# (row label, django variant, dj-mint variant, djox variant) for the main tables and the summary.
+ROW_TABLE = [
+    ("list(qs)", "list_qs", "mint_list", "djox_list"),
+    ("qs.iterator()", "iterator", "mint_iterator", None),
+    ("values_list()", "values_list", "mint_values_list", None),
+    ("values()", "values", "mint_values", None),
+]
+WHOLE_TABLE = [
+    ("qs.count()", "qs_count", "mint_count"),
+    ("qs.exists()", "qs_exists", "mint_exists"),
+]
+
+
+def installed(fn):
+    """Mark a variant to run with dj_mint.install() active (and stock variants without it)."""
+    fn.installed = True
+    return fn
+
+
+def run_batch(fn, number):
+    """Call fn `number` times; install dj_mint around the calls for an installed() variant.
+    Returns elapsed seconds for the calls alone (install/uninstall is outside the timing)."""
+    mint = getattr(fn, "installed", False)
+    if mint:
+        import dj_mint
+
+        dj_mint.install()
+    try:
+        t0 = time.perf_counter()
+        for _ in range(number):
+            fn()
+        return time.perf_counter() - t0
+    finally:
+        if mint:
+            dj_mint.uninstall()
+
+
+def call(fn):
+    """One call of a variant, installed or not, returning its result."""
+    if not getattr(fn, "installed", False):
+        return fn()
+    import dj_mint
+
+    dj_mint.install()
+    try:
+        return fn()
+    finally:
+        dj_mint.uninstall()
+
 
 # What users actually get from the library vs stock equivalents. Everything else
 # is a diagnostic ceiling - useful while developing, noise otherwise.
@@ -330,65 +398,26 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None, annotat
     except ImportError:
         dj_mint = None
     if dj_mint is not None:
+        # What an app with dj_mint installed runs: the same calls as the stock variants,
+        # timed with dj_mint.install() active (see run_batch()).
+        variants_extra.update(
+            mint_list=installed(lambda: list(sliced(qs()))),
+            mint_iterator=installed(lambda: list(sliced(qs()).iterator(chunk_size=2000))),
+            mint_values_list=installed(lambda: list(sliced(qs().values_list(*attnames)))),
+            mint_values=installed(lambda: list(sliced(qs().values(*attnames)))),
+            mint_count=installed(lambda: qs().count()),
+            mint_exists=installed(lambda: qs().exists()),
+        )
         reason = dj_mint.ineligible_reason(
             qs(), allow_select_related=bool(select_related), allow_annotations=True
         )
         if reason:
             print(f"note: dj_mint fast path not eligible for {model.__name__}: {reason}")
         else:
-
             fetch_mode = qs()._fetch_mode
 
             def rust_hydrate_loop():
                 return dj_mint.hydrate_rows(model, rows, db, attnames, fetch_mode=fetch_mode)
-
-            def mint_iterator():
-                q = sliced(qs())
-                q._iterable_class = dj_mint.MintModelIterable
-                return list(q.iterator(chunk_size=2000))
-
-            def mint_qs():
-                # The LazyQuerySet chain install() would produce: order_by on a
-                # pristine base records an op instead of building a Query.
-                # mint_filter must be called by hand for the same reason:
-                # without install()'s patch, .filter() on a LazyQuerySet is
-                # stock QuerySet.filter and would realize the queryset.
-                from dj_mint.lazy import mint_annotate, mint_filter, mint_order_by
-
-                q = mint_order_by(model._default_manager.using(db), "pk")
-                if select_related:
-                    q = q.select_related(*select_related)
-                if filter_kwargs:
-                    q = mint_filter(q, **filter_kwargs(n))
-                if annotate_kwargs:
-                    q = mint_annotate(q, **annotate_kwargs(n))
-                return q
-
-            def _with_execute_sql(fn):
-                # install() patches SQLCompiler.execute_sql, which the
-                # LazyQuerySet count/exists capture needs on a shape miss
-                # (hits never reach it). Patch only for the call so the
-                # stock variants above stay genuinely stock.
-                from django.db.models.sql.compiler import SQLCompiler
-
-                from dj_mint.single import STOCK_EXECUTE_SQL, mint_execute_sql
-
-                def run():
-                    if SQLCompiler.execute_sql is mint_execute_sql:
-                        return fn()
-                    SQLCompiler.execute_sql = mint_execute_sql
-                    try:
-                        return fn()
-                    finally:
-                        SQLCompiler.execute_sql = STOCK_EXECUTE_SQL
-
-                return run
-
-            def mint_count():
-                return _with_execute_sql(lambda: mint_qs().count())()
-
-            def mint_exists():
-                return _with_execute_sql(lambda: mint_qs().exists())()
 
             def end_to_end(iterable_cls):
                 def run():
@@ -399,10 +428,7 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None, annotat
                 return run
 
             if select_related:
-                variants_extra = {
-                    "mint_iterator": mint_iterator,
-                    "mint_count": mint_count,
-                    "mint_exists": mint_exists,
+                variants_extra |= {
                     "fast_iter_rust": end_to_end(dj_mint.iterables.HydrateOnlyModelIterable),
                     "rust_fetch_loop": end_to_end(dj_mint.MintModelIterable),
                 }
@@ -418,10 +444,7 @@ def make_variants(model, n, db, select_related=None, filter_kwargs=None, annotat
                     q._iterable_class = dj_mint.MintValuesIterable
                     return list(q)
 
-                variants_extra = {
-                    "mint_iterator": mint_iterator,
-                    "mint_count": mint_count,
-                    "mint_exists": mint_exists,
+                variants_extra |= {
                     "values_list_fast": values_list_fast,
                     "values_fast": values_fast,
                     "rust_hydrate_loop": rust_hydrate_loop,
@@ -500,24 +523,35 @@ def check_fast_variants(model, variants, drop_attrs=()):
     stock = variants["list_qs"]()
     checked = []
     for name in (
+        "mint_list",
+        "mint_iterator",
         "rust_hydrate_loop",
         "fast_iter_py",
         "fast_iter_rust",
         "rust_fetch_loop",
-        "mint_iterator",
     ):
         if name not in variants:
             continue
-        got = variants[name]()
+        got = call(variants[name])
         assert len(got) == len(stock), f"{name}: {len(got)} rows vs {len(stock)}"
         drop = drop_attrs if name == "rust_hydrate_loop" else ()
         for a, b in zip(stock, got):
             _same_instance(a, b, name, set(), drop)
         checked.append(name)
-    for name, stock_name in (("values_list_fast", "values_list"), ("values_fast", "values")):
+    for name, stock_name in (
+        ("mint_values_list", "values_list"),
+        ("mint_values", "values"),
+        ("mint_count", "qs_count"),
+        ("mint_exists", "qs_exists"),
+        ("values_list_fast", "values_list"),
+        ("values_fast", "values"),
+    ):
         if name not in variants or stock_name not in variants:
             continue
-        assert variants[name]() == variants[stock_name](), f"{name}: output differs"
+        # Twice: an install()ed shape is cached on its second use, so the second call is the
+        # cached path.
+        for _ in range(2):
+            assert call(variants[name]) == variants[stock_name](), f"{name}: output differs"
         checked.append(name)
     return checked
 
@@ -538,10 +572,7 @@ def calls_per_sample(fn, min_sample_s):
     """How many calls make one sample last at least min_sample_s (like timeit's autorange)."""
     number = 1
     while True:
-        t0 = time.perf_counter()
-        for _ in range(number):
-            fn()
-        if time.perf_counter() - t0 >= min_sample_s:
+        if run_batch(fn, number) >= min_sample_s:
             return number
         number *= 2
 
@@ -557,8 +588,7 @@ def time_interleaved(fns, repeats, warmup, no_gc, min_sample_s):
     neighbour (e.g. one that leaves the GC or the connection in a given state).
     """
     for fn in fns.values():
-        for _ in range(warmup):
-            fn()
+        run_batch(fn, warmup)
     numbers = {name: calls_per_sample(fn, min_sample_s) for name, fn in fns.items()}
     times = {name: [] for name in fns}
     order = list(fns)
@@ -570,10 +600,7 @@ def time_interleaved(fns, repeats, warmup, no_gc, min_sample_s):
             gc.collect()
             if no_gc:
                 gc.disable()
-            t0 = time.perf_counter()
-            for _ in range(number):
-                fn()
-            dt = time.perf_counter() - t0
+            dt = run_batch(fn, number)
             if no_gc:
                 gc.enable()
             times[name].append(dt / number)
@@ -594,13 +621,41 @@ def summarize(times, n):
     }
 
 
+def paired_ratios(base, other):
+    """Per-round ratios base/other: how many times faster `other` is than `base` in each round.
+    time_interleaved() runs every variant once per round, so pairing samples from the same
+    round cancels drift that affects both (database latency, CPU frequency, background load)."""
+    return [b / o for b, o in zip(base["samples_ms"], other["samples_ms"], strict=True)]
+
+
 def paired_ratio(base, other):
-    """How many times faster `other` is than `base`: the median of per-round
-    ratios. time_interleaved() runs every variant once per round, so pairing
-    samples from the same round cancels drift that affects both (database
-    latency, CPU frequency, background load) instead of comparing medians
-    taken at different moments."""
-    return statistics.median(b / o for b, o in zip(base["samples_ms"], other["samples_ms"], strict=True))
+    """The median per-round ratio."""
+    return statistics.median(paired_ratios(base, other))
+
+
+def speedup(base, other):
+    """(median per-round ratio, within_noise). Within noise: the middle half of the per-round
+    ratios reaches both sides of 1.0, so the rounds don't agree which side is faster."""
+    rs = sorted(paired_ratios(base, other))
+    q1, q3 = rs[len(rs) // 4], rs[(3 * len(rs)) // 4]
+    return statistics.median(rs), q1 <= 1.0 <= q3
+
+
+def fmt_speedup(base, other):
+    """'1.26x', or '~1.02x' when the difference is within noise."""
+    ratio, noise = speedup(base, other)
+    return f"{'~' if noise else ''}{ratio:.2f}x"
+
+
+LEGEND = """\
+How to read the tables
+  speedup  how many times faster than stock Django: 2.00x = half the time, 0.80x = slower.
+           The median of per-round ratios (variants are interleaved round by round), so it
+           can differ a little from django ms / dj-mint ms.
+  ~        within noise: across rounds the ratio fell on both sides of 1.00x.
+  -        not measured for this workload.
+  dj-mint columns run with dj_mint.install() active, as an app with it in INSTALLED_APPS;
+  django columns run with it uninstalled. --verbose adds the per-layer diagnostic loops."""
 
 
 def _ms(v):
@@ -610,71 +665,114 @@ def _ms(v):
 
 
 def _row(label, r, base):
-    ratio = f"{paired_ratio(base, r):.2f}x" if base else "-"
-    return f"  {label:<24}{_ms(r['median_ms']):>10}{r['min_ms']:>9.2f}{r['us_per_row']:>9.2f}  {ratio:>10}"
+    ratio = fmt_speedup(base, r) if base else "-"
+    return f"  {label:<36}{_ms(r['median_ms']):>10}{r['min_ms']:>9.2f}{r['us_per_row']:>9.2f}  {ratio:>10}"
 
 
-def print_table(workload, res, verbose, verified):
-    base = res.get(BASELINE)
-    rows_n = next(iter(res.values()))["rows"]
-    header = f"\n== {workload} ({rows_n} rows) =="
+def workload_header(workload, rows_n, asked, verified):
+    rows = (
+        f"{rows_n} rows"
+        if rows_n == asked
+        else f"{rows_n} rows (--rows {asked}; the filter matches fewer)"
+    )
+    header = f"\n== {workload}: {rows} =="
     if verified:
         header += "  [dj-mint output verified identical to stock]"
+    return header
+
+
+def print_table(workload, res, verbose, verified, asked):
+    base = res.get(BASELINE)
+    rows_n = res[BASELINE]["rows"]
+    print(workload_header(workload, rows_n, asked, verified))
     if verbose:
-        print(header)
-        print(f"  {'variant':<24}{'median ms':>10}{'min ms':>9}{'us/row':>9}  {'vs list(qs)':>10}")
+        print(f"  {'variant':<36}{'median ms':>10}{'min ms':>9}{'us/row':>9}  {'vs list(qs)':>10}")
         for v in VARIANT_ORDER:
             if v in res:
                 print(_row(LABELS[v] if v in LABELS else v, res[v], base))
         return
-    print(header)
     has_djox = "djox_list" in res
-    head = f"  {'approach':<20}{'django ms':>12}{'dj-mint ms':>12}{'dj-mint':>10}"
+    head = f"  {'call':<16}{'django ms':>11}{'dj-mint ms':>12}{'speedup':>9}"
     if has_djox:
-        head += f"{'djox ms':>12}{'djox':>10}"
+        head += f"{'djox ms':>11}{'speedup':>9}"
     print(head)
-    # (row label, django variant, dj-mint variant, djox variant)
-    rows = [
-        ("list(qs)", "list_qs", "rust_fetch_loop", "djox_list"),
-        ("qs.iterator()", "iterator", "mint_iterator", None),
-        ("values_list()", "values_list", "values_list_fast", None),
-        ("values()", "values", "values_fast", None),
-        ("qs.count()", "qs_count", "mint_count", None),
-        ("qs.exists()", "qs_exists", "mint_exists", None),
-    ]
-    for label, dj, mint, djox in rows:
+    for label, dj, mint, djox in ROW_TABLE:
         if dj not in res:
             continue
-        line = f"  {label:<20}{_ms(res[dj]['median_ms']):>12}"
+        line = f"  {label:<16}{_ms(res[dj]['median_ms']):>11}"
         if mint in res:
-            line += f"{_ms(res[mint]['median_ms']):>12}{paired_ratio(res[dj], res[mint]):>9.2f}x"
+            line += f"{_ms(res[mint]['median_ms']):>12}{fmt_speedup(res[dj], res[mint]):>9}"
         else:
-            line += f"{'-':>12}{'-':>10}"
+            line += f"{'-':>12}{'-':>9}"
         if has_djox:
-            if djox in res:
-                line += f"{_ms(res[djox]['median_ms']):>12}{paired_ratio(res[dj], res[djox]):>9.2f}x"
+            if djox and djox in res:
+                line += f"{_ms(res[djox]['median_ms']):>11}{fmt_speedup(res[dj], res[djox]):>9}"
             else:
-                line += f"{'-':>12}{'-':>10}"
+                line += f"{'-':>11}{'-':>9}"
         print(line)
-    print("  (speedup = median of per-round ratios, so it won't exactly equal")
-    print("   django ms / dj-mint ms; pairing cancels timing drift)")
 
 
-def print_attribution(res, verbose):
-    """Rough split of list_qs. Layers overlap in code, so treat as indicative."""
+def print_attribution(res):
+    """Rough split of stock list(qs). The layers overlap in code and are separate timings, so
+    the shares are normalised to 100% and indicative only."""
     need = ("raw_cursor", "values_list", "list_qs")
     if not all(k in res for k in need):
         return
     total = res["list_qs"]["median_ms"]
-    db = res["raw_cursor"]["median_ms"]
-    conv = max(res["values_list"]["median_ms"] - db, 0)
-    hyd = max(total - res["values_list"]["median_ms"], 0)
+    db = min(res["raw_cursor"]["median_ms"], total)
+    conv = max(min(res["values_list"]["median_ms"], total) - db, 0)
+    hyd = max(total - max(res["values_list"]["median_ms"], db), 0)
+    parts = db + conv + hyd
     print(
-        f"  where list(qs) time goes: driver+SQL {db / total:.0%}, "
-        f"column converters {conv / total:.0%}, row->model {hyd / total:.0%}"
+        f"  stock list(qs), roughly: driver+SQL {db / parts:.0%}, "
+        f"column converters {conv / parts:.0%}, row->model {hyd / parts:.0%}"
     )
-    if not verbose:
-        print("  (--verbose shows the per-layer ceiling loops)")
+
+
+def print_whole_query(whole):
+    """count()/exists(): one table for the run, one row per workload."""
+    if not whole:
+        return
+    print("\n== count() / exists(): the whole query, unsliced, timed once per workload ==")
+    print("  (they return no rows, so --rows doesn't change them; most scan the whole table,")
+    print("   so database time dominates and small differences are noise)")
+    print(
+        f"  {'workload':<22}{'counted':>8}  {'call':<12}{'django ms':>11}{'dj-mint ms':>12}{'speedup':>9}"
+    )
+    for workload, (counted, res) in whole.items():
+        for label, dj, mint in WHOLE_TABLE:
+            if dj not in res:
+                continue
+            line = f"  {workload:<22}{counted:>8}  {label:<12}{_ms(res[dj]['median_ms']):>11}"
+            if mint in res:
+                line += f"{_ms(res[mint]['median_ms']):>12}{fmt_speedup(res[dj], res[mint]):>9}"
+            else:
+                line += f"{'-':>12}{'-':>9}"
+            print(line)
+            workload, counted = "", ""
+
+
+def print_summary(summary, row_counts):
+    """dj-mint speedup for every workload and --rows, one block per call: the whole run on one
+    screen. summary: {(workload, asked_rows): res}."""
+    if not summary:
+        return
+    workloads = list(dict.fromkeys(w for w, _ in summary))
+    cols = "".join(f"{n:>9}" for n in row_counts)
+    print("\n== Summary: dj-mint speedup vs stock Django, by --rows ==")
+    for label, dj, mint, djox in ROW_TABLE:
+        for impl, name in (("dj-mint", mint), ("djox", djox)):
+            if not name or not any(name in r for r in summary.values()):
+                continue
+            print(f"\n  {label if impl == 'dj-mint' else label + ' (djox)':<22}{cols}")
+            for w in workloads:
+                cells = ""
+                for n in row_counts:
+                    r = summary.get((w, n))
+                    cells += (
+                        f"{fmt_speedup(r[dj], r[name]) if r and dj in r and name in r else '-':>9}"
+                    )
+                print(f"  {w:<22}{cells}")
 
 
 # ------------------------------------------------------------------- compare
@@ -707,8 +805,14 @@ def compare(a_path, b_path, threshold):
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--rows", default="100,10000", help="comma-separated row counts to benchmark (default 100,10000)")
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument(
+        "--rows",
+        default="100,10000",
+        help="comma-separated row counts to benchmark (default 100,10000)",
+    )
     p.add_argument("--repeats", type=int, default=15)
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument(
@@ -717,17 +821,34 @@ def main():
         default=20,
         help="each sample times enough calls to last at least this long (default 20)",
     )
-    p.add_argument("--no-gc", action="store_true", help="disable the GC while timing (isolates pure CPU cost)")
+    p.add_argument(
+        "--no-gc", action="store_true", help="disable the GC while timing (isolates pure CPU cost)"
+    )
     p.add_argument("--settings", help="your Django settings module (use your own database)")
-    p.add_argument("--model", help="app_label.Model to benchmark from your own database (needs --settings)")
+    p.add_argument(
+        "--model", help="app_label.Model to benchmark from your own database (needs --settings)"
+    )
     p.add_argument("--db-url", help="postgres://user:pw@host:port/db for the built-in models")
-    p.add_argument("--djox", action="store_true", help="also run the workloads through djox (adds a 'djox' db alias)")
+    p.add_argument(
+        "--djox",
+        action="store_true",
+        help="also run the workloads through djox (adds a 'djox' db alias)",
+    )
     p.add_argument("--json", help="write results to this file")
-    p.add_argument("--label", default="", help="free-text label stored in the JSON (e.g. 'patched')")
+    p.add_argument(
+        "--label", default="", help="free-text label stored in the JSON (e.g. 'patched')"
+    )
     p.add_argument("--profile", help="workload/variant to cProfile, e.g. wide/list_qs")
-    p.add_argument("--verbose", action="store_true", help="show all diagnostic variants in one table")
+    p.add_argument(
+        "--verbose", action="store_true", help="show all diagnostic variants in one table"
+    )
     p.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"))
-    p.add_argument("--threshold", type=float, default=0.10, help="minimum relative change to call real in --compare")
+    p.add_argument(
+        "--threshold",
+        type=float,
+        default=0.10,
+        help="minimum relative change to call real in --compare",
+    )
     args = p.parse_args()
 
     if args.compare:
@@ -780,7 +901,13 @@ def main():
             "wide+annotate-sum": (Wide, None, None, lambda n: {"s": Sum("views")}),
         }
 
+    # Without --verbose only the variants the tables show are timed (plus raw_cursor for the
+    # rough split of list(qs)); the diagnostic loops would only cost run time.
+    shown = {v for row in ROW_TABLE for v in row[1:] if v} | set(WHOLE_QUERY) | {"raw_cursor"}
     results = {}
+    whole = {}
+    summary = {}
+    print(LEGEND)
     try:
         for n in row_counts:
             for name, (model, sr, fkw, akw) in workloads.items():
@@ -791,20 +918,27 @@ def main():
                     continue
                 if "fast_new_loop" in variants:
                     check_correctness(model, variants, attnames)
-                verified = bool(
-                    check_fast_variants(model, variants, set(akw(n)) if akw else ())
-                )
+                verified = bool(check_fast_variants(model, variants, set(akw(n)) if akw else ()))
                 qc = check_query_count(variants, "default")
                 if qc != 1:
-                    print(f"note: {wname} list_qs ran {qc} queries (expected 1); results include that cost")
+                    print(
+                        f"note: {wname} list_qs ran {qc} queries (expected 1); results include that cost"
+                    )
 
-                names = [v for v in VARIANT_ORDER if v in variants]
+                # count()/exists() don't depend on --rows: time them once, at the first.
+                timed_whole = n == row_counts[0]
+                names = [
+                    v
+                    for v in VARIANT_ORDER
+                    if v in variants
+                    and (args.verbose or v in shown)
+                    and (timed_whole or v not in WHOLE_QUERY)
+                ]
                 for vname in names:
                     if args.profile == f"{wname}/{vname}":
                         pr = cProfile.Profile()
                         pr.enable()
-                        for _ in range(max(args.repeats // 3, 3)):
-                            variants[vname]()
+                        run_batch(variants[vname], max(args.repeats // 3, 3))
                         pr.disable()
                         s = io.StringIO()
                         pstats.Stats(pr, stream=s).sort_stats("tottime").print_stats(18)
@@ -819,12 +953,18 @@ def main():
                 res = {v: summarize(times[v], len(rows)) for v in names}
                 for vname, r in res.items():
                     results[f"{wname}/{vname}"] = r
-                print_table(name, res, args.verbose, verified)
-                print_attribution(res, args.verbose)
+                summary[(name, n)] = res
+                if timed_whole:
+                    whole[name] = (variants["qs_count"](), res)
+                print_table(name, res, args.verbose, verified, n)
+                print_attribution(res)
     finally:
         if built:
             teardown(connection, *built)
 
+    print_whole_query(whole)
+    if len(row_counts) > 1:
+        print_summary(summary, row_counts)
     print("\nBenchmark numbers can fluctuate and are dependent on lots of factors.")
 
     if args.json:
