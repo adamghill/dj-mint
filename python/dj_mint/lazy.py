@@ -165,6 +165,7 @@ def _forget_lazy_shapes(**_details):
     _ANN_SINGLE.clear()
     _ANN_PARAMS_MEMO.clear()
     _PARAMS_MEMO.clear()
+    _DETAIL_MEMO.clear()
     _PREFIX_MEMO.clear()
     _VFIELD_MEMO.clear()
 
@@ -1262,16 +1263,31 @@ _BUILD_MEMO = ShapeCache()
 _ANN_PARAMS_MEMO = ShapeCache()
 
 
+# (struct, db alias, exact value key) -> _spec_detail(). The detail is a pure function of the
+# lookup class, the lhs output field, the raw value (get_prep_value() classification) and the
+# backend's integer ranges; the value key is exact (_param_vkey), so values that merely compare
+# equal (1 / 1.0 / True) never share a detail.
+_DETAIL_MEMO = ShapeCache()
+
+
 def _spec_detail(struct, value, connection):
     """leaf_sig()'s detail for a spec: the same (lookup class, lhs output
     field, rhs) inputs, without constructing the leaf - plus the None-in-rhs
     flag _leaf_clause()'s negated-In sibling rule keys on (dedupe drops
     Nones, so the bare detail can't distinguish in=[1] from in=[1,None])."""
+    try:
+        dkey = (struct, connection.alias, _param_vkey(value))
+        detail = _DETAIL_MEMO.get(dkey, _MISS)
+    except TypeError:
+        dkey = None
+        detail = _MISS
+    if detail is not _MISS:
+        return detail
     detail = lookup_detail(struct[0], struct[5], value, connection, prepped=False)
-    if detail is BAD_DETAIL:
-        return BAD_DETAIL
-    if detail and detail[0] == "in" and any(v is None for v in value):
-        return (*detail, True)
+    if detail is not BAD_DETAIL and detail and detail[0] == "in" and any(v is None for v in value):
+        detail = (*detail, True)
+    if dkey is not None:
+        _DETAIL_MEMO.put(dkey, detail)
     return detail
 
 
