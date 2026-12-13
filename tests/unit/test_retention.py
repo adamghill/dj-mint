@@ -61,7 +61,9 @@ CASES = {
 # Annotation memos are keyed by expression *content* (Value literals, aggregate filters), so these
 # keep the literal until evicted. Bounded and tunable (cache.set_limits(memos=...)) but not
 # value-free; strict xfail so fixing it later flips the test loudly.
-CONTENT_KEYED = {"annotate-value", "annotate-agg"}
+# ("annotate-value" used to be here too: its probe has no exact key, and lazy._ANN_CHECK kept it
+# under a key shared by every such expression. Those aren't memoized now.)
+CONTENT_KEYED = {"annotate-agg"}
 
 
 @pytest.mark.parametrize(
@@ -75,7 +77,15 @@ CONTENT_KEYED = {"annotate-value", "annotate-agg"}
         for n in CASES
     ],
 )
-def test_caches_do_not_retain_filter_values(name):
+@pytest.mark.parametrize("second_sight", [False, True], ids=["first-use", "second-sight"])
+def test_caches_do_not_retain_filter_values(name, second_sight):
+    # Second sight (production) fills from the second request and keeps the first one's key in
+    # a seen-set: every request's value is checked either way.
+    from dj_mint import lazy
+    from dj_mint.cache import set_admission
+
+    set_admission(second_sight=second_sight)
+    lazy._forget_lazy_shapes()  # content-keyed memos from an earlier case would hide this one's
     build = CASES[name]
     # The *first* request of a shape is the one a cache entry is built from, so it is the one an
     # entry can pin; later hits are checked too (memos keyed by expression objects).

@@ -58,6 +58,43 @@ class ShapeCache(dict):
 SHAPE_CACHE = ShapeCache(kind="shapes")
 
 
+class SeenSet(ShapeCache):
+    """Second-sight admission: a key is cached the second time it is seen, not the first.
+
+    Filling an entry (compile, verify params, detach the compiler) costs more than stock's own
+    compile, so a shape used once - a new pagination offset, a one-off report, more distinct
+    shapes than the cache holds - would run slower than stock and push a hot entry out. The first
+    sight only records the key (keys only, bounded like every cache) and runs the plain path."""
+
+    __slots__ = ("active",)
+
+    def __init__(self, kind="memos"):
+        super().__init__(kind=kind)
+        self.active = True
+
+    def first_sight(self, key):
+        """True, and remember `key`, when admission is on and `key` is new. A set that can't
+        remember (set_limits(...=0)) doesn't gate: it would turn every use into a first one."""
+        if not self.active or self.maxsize <= 0 or key in self:
+            return False
+        self.put(key, True)
+        return True
+
+
+SHAPE_SEEN = SeenSet(kind="shapes")
+
+
+def set_admission(second_sight=True):
+    """Cache a shape on its second use (the default) or its first. First-use admission makes a
+    query's first run fill the caches (tests of the cache mechanics want that); every one-off
+    shape then pays the fill cost, which is slower than stock."""
+    for cache in _live_caches():
+        if isinstance(cache, SeenSet):
+            cache.active = second_sight
+            with cache.lock:
+                cache.clear()
+
+
 def set_limits(shapes=None, memos=None):
     """Resize the process-wide caches (entries beyond a new smaller limit are evicted at once,
     oldest first).
@@ -83,6 +120,7 @@ def _forget_shapes(**_details):
     """Drop every cached statement when test settings change: SQL or field
     preparation can change with them."""
     SHAPE_CACHE.clear()
+    SHAPE_SEEN.clear()
 
 
 setting_changed.connect(_forget_shapes, dispatch_uid="dj_mint.cache")

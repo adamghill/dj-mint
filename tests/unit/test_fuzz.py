@@ -16,6 +16,7 @@ from uuid import UUID
 
 import pytest
 
+from dj_mint.cache import set_admission
 from dj_mint.lazy import _param_vkey
 from fuzz_helpers import (
     SLICES,
@@ -48,6 +49,18 @@ def report(bad):
 @pytest.mark.parametrize("target", sorted(TARGETS))
 @pytest.mark.parametrize("seed", [1, 2, 3, 4])
 def test_seeded_chains(seed, target):
+    rnd = random.Random(seed)
+    bad = differential([random_chain(rnd, target) for _ in range(1500)])
+    assert not bad, f"{len(bad)} mismatches\n{report(bad)}"
+
+
+@pytest.mark.parametrize("target", sorted(TARGETS))
+@pytest.mark.parametrize("seed", [5, 6])
+def test_seeded_chains_second_sight(seed, target):
+    """Production's admission (cache.SeenSet): a shape's first run is plain, its second fills.
+    The rest of this module runs with first-use fills (conftest), which is what its sequences
+    were mutation-checked against; this sweep covers the plain -> fill -> hit interplay."""
+    set_admission(second_sight=True)
     rnd = random.Random(seed)
     bad = differential([random_chain(rnd, target) for _ in range(1500)])
     assert not bad, f"{len(bad)} mismatches\n{report(bad)}"

@@ -67,7 +67,7 @@ from django.db.models.sql.where import WhereNode
 from django.utils import timezone
 
 from ._djmint import convert_iter, fetch_convert, fetch_hydrate, hydrate_iter
-from .cache import LEFT_TO_DJANGO, MAX_SHAPES, SHAPE_CACHE, ShapeCache
+from .cache import LEFT_TO_DJANGO, MAX_SHAPES, SHAPE_CACHE, SeenSet, ShapeCache
 from .eligibility import fetch_mode
 from .execute import (
     CompileCache,
@@ -93,6 +93,7 @@ from .shape import (
     column_sig,
     leaf_sig,
     lookup_detail,
+    plain_compile,
     plain_join_field,
     query_shape,
     same_values,
@@ -134,6 +135,9 @@ _STOCK_LAST = QuerySet.last
 
 _REALIZE = object()
 _NO_SHAPE = object()
+# _lazy_built()/_lazy_entry(): the chain's first sight (cache.SeenSet). Realize it, and run it
+# on the plain path: the second sight builds and fills, so nothing reads a shape walked now.
+_UNSEEN = object()
 _VALUES_KINDS = {
     ValuesIterable: (MintValuesIterable, ValuesKind.DICT),
     ValuesListIterable: (MintValuesListIterable, ValuesKind.TUPLE),
@@ -162,12 +166,14 @@ def _forget_lazy_shapes(**_details):
     _PARAM_COMPILERS.clear()
     _LEAF_MEMO.clear()
     _BUILD_MEMO.clear()
+    _BUILD_SEEN.clear()
     _ANN_SINGLE.clear()
     _ANN_PARAMS_MEMO.clear()
     _PARAMS_MEMO.clear()
     _DETAIL_MEMO.clear()
     _PREFIX_MEMO.clear()
     _VFIELD_MEMO.clear()
+    _ANN_CHECK.clear()
 
 
 from django.core.signals import setting_changed  # noqa: E402
@@ -615,13 +621,15 @@ def _resolve_spec(model, name, value):
         except TypeError:
             return None
     if isinstance(value, (list, tuple)):
-        for v in value:
-            if hasattr(v, "resolve_expression"):
-                return None
-            if related is not None and isinstance(v, Model) and not isinstance(v, related):
-                return None
-            if type(v) not in plain:
-                plain = ()
+        if not (plain and set(map(type, value)) <= plain):
+            # (Items all of a plain type - exact int/str - pass every check here: no loop.)
+            for v in value:
+                if hasattr(v, "resolve_expression"):
+                    return None
+                if related is not None and isinstance(v, Model) and not isinstance(v, related):
+                    return None
+                if type(v) not in plain:
+                    plain = ()
         if not plain or not issubclass(struct[0], In):
             # A list rhs is only plain for the In family (Exact with a list prepares it whole).
             _spec_leaf((struct, value))
@@ -1256,6 +1264,9 @@ def _lazy_build_ann(lqs, connection):
 # a pure function of the ops' structure; memoizing it skips the bookkeeping
 # walk on every same-structure chain.
 _BUILD_MEMO = ShapeCache()
+# Build keys seen once and not yet built (second-sight admission, see cache.SHAPE_SEEN). A memo, not
+# a shape cache: ops signatures carry value details.
+_BUILD_SEEN = SeenSet()
 
 # expr -> compiled select-clause params, for the ann_exprs side of
 # _lazy_params(). Keyed on the expr objects held alive by _BUILD_MEMO's
@@ -1283,7 +1294,11 @@ def _spec_detail(struct, value, connection):
         detail = _MISS
     if detail is not _MISS:
         return detail
-    detail = lookup_detail(struct[0], struct[5], value, connection, prepped=False)
+    if struct[0] is In and type(value) in (list, tuple) and len(value) > 8:
+        plain = _plain_value_types(struct)  # long `in` lists: skip a per-item prep
+    else:
+        plain = frozenset()
+    detail = lookup_detail(struct[0], struct[5], value, connection, prepped=False, plain=plain)
     if detail is not BAD_DETAIL and detail and detail[0] == "in" and any(v is None for v in value):
         detail = (*detail, True)
     if dkey is not None:
@@ -1443,6 +1458,10 @@ def _lazy_built(lqs, connection, db):
     bkey = (lqs.model, db, osig)
     built = _BUILD_MEMO.get(bkey, _MISS)
     if built is _MISS:
+        if _BUILD_SEEN.first_sight(bkey):
+            # First sight of this chain: don't build its shape (or fill anything): realize it
+            # (cache.SeenSet explains why). Not latched, so the next evaluation asks again.
+            return _UNSEEN
         built = lqs._lazy_built = _lazy_build(lqs, connection)
         _BUILD_MEMO.put(bkey, built if built is _NO_SHAPE else (built[0], built[2], built[3]))
         return built
@@ -1490,6 +1509,12 @@ def _param_vkey(value):
     if isinstance(value, Model):
         return (cls, value.pk)
     if cls in (list, tuple):
+        if len(value) > 1:
+            types = set(map(type, value))
+            if len(types) == 1 and next(iter(types)) in _EQ_EXACT:
+                # One exact type throughout (an `in` list of ints or strs): the items themselves
+                # are an exact key, built at C speed. A 3-tuple, so it can't meet the itemwise form.
+                return (cls, next(iter(types)), tuple(value))
         return (cls, tuple(_param_vkey(v) for v in value))
     raise TypeError(f"cannot key {cls.__name__} exactly")
 
@@ -1701,14 +1726,22 @@ def _fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
         _LAZY_LEFT.add(key)
         return None
     # Global entries get a detached compiler (no Query values); this call keeps the real one.
-    detached = detach_compiler(compiler)
+    # model_plan()/values_plan() compiled through shaped_compile(), which has usually just
+    # stored this very compiler, detached, under the plain shape key: share that copy instead of
+    # detaching again (entries are read-only; every user copies before binding a connection).
+    real_key = (qs.model, key[1], real_shape)
+    stored = SHAPE_CACHE.get(real_key)
+    if type(stored) is tuple and stored[1] is not None and stored[1] == compiled[0]:
+        detached = stored[0]
+    else:
+        detached = detach_compiler(compiler)
     entry = (compiled[0], spec, plan, detached)
     SHAPE_CACHE.put(key, entry)
     # _realize() latches onto the lqs, so later evals route through the
     # realized qs - shaped_compile() under the plain shape key for rows,
     # cached_compile()'s per-Query fingerprint for iterator(). Seed both
     # with the same compiler/sql rather than pay a second as_sql().
-    SHAPE_CACHE.put_if_absent((qs.model, key[1], real_shape), (detached, compiled[0]))
+    SHAPE_CACHE.put_if_absent(real_key, (detached, compiled[0]))
     # Compiling mutates the query: select_related joins materialize into
     # alias_map during as_sql(). The latched _realized queryset therefore
     # reports a different shape on later evals - seed that key too.
@@ -1739,6 +1772,8 @@ def _lazy_entry(lqs, db):
     built = _lazy_built(lqs, connection, db)
     if built is _NO_SHAPE:
         return _REALIZE
+    if built is _UNSEEN:
+        return _UNSEEN
     shape, leafs, vkind, ann_exprs = built
     # _fetch_mode is qs-level state (not on the Query) that changes what the
     # cached spec hydrates (state.fetch_mode/peers tracking) - key on it.
@@ -1767,10 +1802,10 @@ def _tracks_peers(lqs):
 
 
 def _lazy_rows(lqs, db):
-    """list(qs) via the lazy path, or _REALIZE. `db` is resolved once by the caller."""
+    """list(qs) via the lazy path, or _REALIZE / _UNSEEN. `db` is resolved once by the caller."""
     resolved = _lazy_entry(lqs, db)
-    if resolved is _REALIZE:
-        return _REALIZE
+    if resolved is _REALIZE or resolved is _UNSEEN:
+        return resolved
     _shape, leafs, ann_exprs, entry, connection = resolved
     sql, spec, plan, compiler = entry
     if sql is None:
@@ -1797,7 +1832,7 @@ def _lazy_rows(lqs, db):
 def _lazy_iter(lqs, db, chunk_size):
     """A generator for qs.iterator(), or None to materialize."""
     resolved = _lazy_entry(lqs, db)
-    if resolved is _REALIZE:
+    if resolved is _REALIZE or resolved is _UNSEEN:
         return None
     _shape, leafs, ann_exprs, entry, connection = resolved
     sql, spec, plan, compiler = entry
@@ -1940,6 +1975,11 @@ def _single(lqs, kind, db, pins):
     connection = connections[db]
     built = _lazy_built(lqs, connection, db)
     qs = None
+    if built is _UNSEEN:
+        # First sight: plain stock (the second sight builds this chain's shape and captures).
+        qs = _realize_pinned(lqs, db, pins)
+        with stock_execute():
+            return STOCK_COUNT(qs) if kind == "count" else STOCK_EXISTS(qs)
     if built is _NO_SHAPE:
         qs = _realize_pinned(lqs, db, pins)
         return qs.count() if kind == "count" else qs.exists()
@@ -2322,7 +2362,7 @@ class LazyQuerySet(QuerySet):
             else:
                 db = self.db  # the one router call: qs.db is a property that asks it
                 rows = _lazy_rows(self, db)
-            if rows is _REALIZE:
+            if rows is _REALIZE or rows is _UNSEEN:
                 qs = self._realize()
                 # A chain the lazy path gave back already asked the router: pin its answer for
                 # the stock fetch, as _realize_pinned() does for count()/exists().
@@ -2330,7 +2370,11 @@ class LazyQuerySet(QuerySet):
                 if pinned:
                     qs._db = db
                 try:
-                    qs._fetch_all()
+                    if rows is _UNSEEN:
+                        with plain_compile():
+                            qs._fetch_all()
+                    else:
+                        qs._fetch_all()
                 finally:
                     if pinned:
                         qs._db = None
@@ -2791,11 +2835,17 @@ def _check_annotations(model, prior, items, select):
         tuple((a, _expr_key(e)) for a, e in items),
         select,
     )
-    try:
-        ent = _ANN_CHECK.get(key, _MISS)
-    except TypeError:
+    if any(k is BAD_DETAIL for part in key[1:3] for k in (p[1] for p in part)):
+        # An expression without an exact key: one shared sentinel would make every such
+        # annotation another's memo slot (and serve its resolved expressions). Don't memoize.
         key = None
         ent = _MISS
+    else:
+        try:
+            ent = _ANN_CHECK.get(key, _MISS)
+        except TypeError:
+            key = None
+            ent = _MISS
     if ent is _MISS:
         q = Query(model)
         try:
