@@ -34,6 +34,7 @@ from django.conf import settings
 from django.core.exceptions import EmptyResultSet, FieldDoesNotExist
 from django.db import connections
 from django.db.models import Field, FilteredRelation, Model, Prefetch, Q
+from django.db.models import lookups as django_lookups
 from django.db.models.constants import LOOKUP_SEP
 from django.db.models.expressions import (
     Col,
@@ -43,7 +44,10 @@ from django.db.models.expressions import (
     Subquery,
     Value,
 )
+from django.db.models.fields import CharField, IntegerField, TextField
+from django.db.models.fields import related_lookups as django_related_lookups
 from django.db.models.fields.json import JSONField
+from django.db.models.fields.related import ForeignKey
 from django.db.models.fields.reverse_related import ForeignObjectRel
 from django.db.models.lookups import In, IsNull
 from django.db.models.query import (
@@ -488,11 +492,93 @@ def _spec_leaf(spec, col=None):
 _MISS: Any = object()  # sentinel; Any so narrowing on assignment does not pin `ent` to `object`
 _UNRESOLVED = "unresolved"
 
-# (model, name, type(value)) -> (struct, mode, related) | _UNRESOLVED.
+# (model, name, type(value)) -> (struct, mode, related, plain) | _UNRESOLVED.
 # The resolved spec structure is value-independent once the value's type is
 # fixed; per-value branches (In materialization, the None -> IsNull rewrite,
 # related-model/expression item scans) are re-applied on hit.
 _LEAF_MEMO = ShapeCache()
+
+# Lookups whose constructor, for a direct value and no transforms, only runs the lhs field's
+# get_prep_value() on the rhs (or on each item, for the In family) - Lookup.__init__,
+# Lookup.get_prep_lookup(), FieldGetDbPrepValueIterableMixin, IntegerFieldFloatRounding (a no-op
+# for int) and RelatedLookupMixin (get_normalized_value() is a no-op for a non-Model, non-tuple
+# value; then the target field's get_prep_value()). Exact classes only: a subclass, or a lookup a
+# project registers, may do anything.
+_PLAIN_LOOKUPS = frozenset(
+    cls
+    for name in (
+        "Exact",
+        "IExact",
+        "GreaterThan",
+        "GreaterThanOrEqual",
+        "LessThan",
+        "LessThanOrEqual",
+        "In",
+        "Contains",
+        "IContains",
+        "StartsWith",
+        "IStartsWith",
+        "EndsWith",
+        "IEndsWith",
+        "IntegerFieldExact",
+        "IntegerGreaterThan",
+        "IntegerGreaterThanOrEqual",
+        "IntegerLessThan",
+        "IntegerLessThanOrEqual",
+        "IntegerFieldIn",
+    )
+    if isinstance(cls := getattr(django_lookups, name, None), type)
+) | frozenset(
+    cls
+    for name in (
+        "RelatedExact",
+        "RelatedIn",
+        "RelatedGreaterThan",
+        "RelatedGreaterThanOrEqual",
+        "RelatedLessThan",
+        "RelatedLessThanOrEqual",
+    )
+    if isinstance(cls := getattr(django_related_lookups, name, None), type)
+)
+# The stock get_prep_value()/to_python() whose result for an exact int (integer fields: int())
+# or an exact str (text fields: returned as is) can't raise, warn or call anything else.
+_INT_PREP = IntegerField.get_prep_value
+_STR_PREP = (
+    CharField.get_prep_value,
+    CharField.to_python,
+    TextField.get_prep_value,
+    TextField.to_python,
+)
+_FIELD_PREP = Field.get_prep_value
+_FK_PREP = ForeignKey.get_prep_value
+
+
+def _plain_value_types(struct):
+    """The value types for which building this spec's lookup can't raise, warn or call user
+    code - so a memo hit can skip _spec_leaf()'s replay of stock's filter()-time validation.
+    Empty when that can't be proven: transforms, a lookup or a field that isn't stock's own."""
+    lookup_cls, col, transforms = struct[0], struct[1], struct[2]
+    if transforms or lookup_cls not in _PLAIN_LOOKUPS or Field.get_prep_value is not _FIELD_PREP:
+        return frozenset()
+    field = getattr(col, "output_field", None)
+    if not isinstance(field, Field):
+        return frozenset()
+    if field.is_relation:
+        # ForeignKey.get_prep_value() and RelatedLookupMixin both prepare with the target field.
+        if type(field).get_prep_value is not _FK_PREP:
+            return frozenset()
+        infos = field.path_infos
+        if len(infos) != 1 or len(infos[-1].target_fields) != 1:
+            return frozenset()
+        field = infos[-1].target_fields[-1]
+        if field.is_relation:
+            return frozenset()
+    cls = type(field)
+    if cls.get_prep_value is _INT_PREP:
+        return frozenset((int,))
+    if (cls.get_prep_value, cls.to_python) in (_STR_PREP[:2], _STR_PREP[2:]):
+        return frozenset((str,))
+    return frozenset()
 
 
 def _resolve_spec(model, name, value):
@@ -502,17 +588,17 @@ def _resolve_spec(model, name, value):
     if ent is _MISS:
         spec = _resolve_leaf(model, name, value)
         if spec is None:
-            _LEAF_MEMO[key] = _UNRESOLVED
+            _LEAF_MEMO.put(key, _UNRESOLVED)
             return None
         struct, spec_value = spec
         # spec_value differs from value for In materialization (an iterable
         # consumed into a list) and the None -> IsNull rewrite (True).
         mode = 0 if spec_value is value else (2 if spec_value is True else 1)
-        _LEAF_MEMO.put(key, (struct, mode, struct[6]))
+        _LEAF_MEMO.put(key, (struct, mode, struct[6], _plain_value_types(struct)))
         return spec
     if ent is _UNRESOLVED:
         return None
-    struct, mode, related = ent
+    struct, mode, related, plain = ent
     if mode == 2:
         return (struct, True)
     if mode == 1:
@@ -526,12 +612,20 @@ def _resolve_spec(model, name, value):
                 return None
             if related is not None and isinstance(v, Model) and not isinstance(v, related):
                 return None
-    elif related is not None and isinstance(value, Model) and not isinstance(value, related):
+            if type(v) not in plain:
+                plain = ()
+        if not plain or not issubclass(struct[0], In):
+            # A list rhs is only plain for the In family (Exact with a list prepares it whole).
+            _spec_leaf((struct, value))
+        return (struct, value)
+    if related is not None and isinstance(value, Model) and not isinstance(value, related):
         return None
     # Replay the lookup's __init__ validation (get_prep_lookup()): stock runs
     # it inside .filter() - unsaved related instances, uncoercible values and
-    # friends must raise there, not defer to evaluation.
-    _spec_leaf((struct, value))
+    # friends must raise there, not defer to evaluation. Skipped only where it
+    # provably can't raise, warn or call anything (_plain_value_types()).
+    if type(value) not in plain:
+        _spec_leaf((struct, value))
     return (struct, value)
 
 
@@ -565,7 +659,11 @@ def _snapshot(spec, value):
     struct, spec_value = spec
     if spec_value is not value or not isinstance(value, _CONTAINERS):
         return spec
-    if _spec_leaf(spec).rhs is value:
+    # Stock's In family always prepares a new list from a direct-value rhs
+    # (FieldGetDbPrepValueIterableMixin, RelatedIn): no need to build the lookup to find out.
+    if not (struct[0] in _PLAIN_LOOKUPS and issubclass(struct[0], In) and not struct[2]) and (
+        _spec_leaf(spec).rhs is value
+    ):
         return spec
     items = value.values() if isinstance(value, dict) else value
     if not all(isinstance(v, _SNAPSHOT_ELEMENTS) for v in items):
