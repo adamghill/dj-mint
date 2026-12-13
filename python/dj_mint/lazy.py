@@ -2612,7 +2612,7 @@ _PLAIN_RHS = frozenset(
 )
 
 
-def _lazy_or_stock(qs, kind, stock, args, kwargs):
+def _lazy_or_stock(qs, kind, stock, args, kwargs, base_checked=False):
     # A subquery value (OuterRef, a queryset for __in, Exists/Subquery) never records: skip the
     # resolution attempt. isinstance only - probing a LazyQuerySet would realize it. Inline loops:
     # this runs on every filter().
@@ -2652,7 +2652,7 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
     else:
         if not getattr(qs, "_cloning_enabled", True) or subquery:
             return stock(qs, *args, **kwargs)
-        if not _base_is_clean(qs):
+        if not base_checked and not _base_is_clean(qs):
             # Nothing can record on this base: stock does its own validation (same raises,
             # slice check included), so skip resolving the kwargs.
             return stock(qs, *args, **kwargs)
@@ -3114,13 +3114,15 @@ def _lazy_get_clone(qs, args, kwargs):
             return None
     elif not _base_is_clean(qs):
         return None
-    clone = qs.filter(*args, **kwargs)
+    clone = _lazy_or_stock(qs, "filter", _STOCK_FILTER, args, kwargs, base_checked=True)
     if not isinstance(clone, LazyQuerySet) or clone._realized is not None:
         return None
-    clone = clone.order_by()
-    if not isinstance(clone, LazyQuerySet) or clone._realized is not None:
-        return None
-    return clone[:MAX_GET_RESULTS]
+    # .order_by()[:MAX_GET_RESULTS] on the recorded chain, as one queryset: the same two ops
+    # mint_order_by() (no fields always records) and __getitem__ append.
+    return LazyQuerySet(
+        clone._lazy_base,
+        clone._lazy_ops + (("order_by", ()), ("slice", None, MAX_GET_RESULTS)),
+    )
 
 
 def mint_get(self, *args, **kwargs):
