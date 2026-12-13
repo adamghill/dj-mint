@@ -49,8 +49,11 @@ def count_calls(fn):
         mon.register_callback(TOOL, EV.PY_START, py_start)
         mon.register_callback(TOOL, EV.PY_RESUME, py_start)
         mon.register_callback(TOOL, EV.CALL, call)
-        mon.set_events(TOOL, EV.PY_START | EV.PY_RESUME | EV.CALL)
+        # _no_gc() collects before the events go on: a collection while counting would run the
+        # finalizers of an earlier workload's garbage (402 ModelState.__del__ frames after the
+        # Prefetch form) and count them as fn()'s.
         with _no_gc():
+            mon.set_events(TOOL, EV.PY_START | EV.PY_RESUME | EV.CALL)
             fn()
     finally:
         mon.set_events(TOOL, 0)

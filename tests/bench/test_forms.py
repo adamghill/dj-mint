@@ -131,8 +131,8 @@ FORMS = {
     # --- known fallbacks: correct, served by stock, and not allowed to get costlier ---
     "values(alias=F)": (
         lambda: list(B.filter(pages__lt=3).values(t=F("title"))),
-        1.10,
-    ),  # 1.07 sqlite / 1.06 pg (records then realizes the filter: step 7)
+        1.06,
+    ),  # 1.03 sqlite / 1.03 pg (records then realizes the filter)
     "count of a slice": (
         lambda: B.filter(pages__gt=1)[:3].count(),
         0.40,
@@ -185,23 +185,23 @@ def _delete():
 REGRESSIONS = {
     # Writes run stock (mode.py): save() pays only the stock-mode gates. A write at the end of a
     # lazy chain (filter().update()) also pays for recording the filter, which the write then
-    # replays onto a real queryset; cheaper recording (step 7) is what moves these two.
+    # replays onto a real queryset: recording is the floor (filter() can't know a write follows).
     "save": (_save, 1.06),  # 1.02 sqlite / 1.02 pg
-    "update": (_update, 1.12),  # 1.08 sqlite / 1.07 pg
-    "delete": (_delete, 1.13),  # 1.09 sqlite / 1.07 pg
+    "update": (_update, 1.08),  # 1.05 sqlite / 1.04 pg
+    "delete": (_delete, 1.08),  # 1.05 sqlite / 1.04 pg
     # read terminals that fall back: handed to the real queryset in one step (lazy._realized_call)
     "filter().aggregate()": (
         lambda: B.filter(pages__lt=500).aggregate(m=Max("pages")),
-        1.11,
-    ),  # 1.07 sqlite / 1.06 pg
+        1.07,
+    ),  # 1.04 sqlite / 1.04 pg
     "union": (
         lambda: list(B.filter(pages=1).union(B.filter(pages=2))),
-        1.11,
-    ),  # 1.07 sqlite / 1.07 pg
+        1.08,
+    ),  # 1.05 sqlite / 1.04 pg
     "extra": (
         lambda: list(B.filter(pages__lt=3).extra(select={"x": "1"})),
-        1.12,
-    ),  # 1.08 sqlite / 1.07 pg
+        1.08,
+    ),  # 1.05 sqlite / 1.05 pg
     # annotated count()/exists(): step 3
     "annotate Sum exists": (
         lambda: B.order_by("pk").annotate(s=Sum("pages")).filter(pages__lt=3).exists(),
