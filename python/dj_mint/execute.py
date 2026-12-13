@@ -10,7 +10,7 @@ import copy
 
 from django.core.exceptions import EmptyResultSet
 from django.db import DatabaseError, connections
-from django.db.models.expressions import Value
+from django.db.models.expressions import Col, Value
 from django.db.models.lookups import Lookup
 from django.db.models.sql.compiler import cursor_iter
 from django.db.models.sql.where import WhereNode
@@ -265,6 +265,11 @@ _NO_ARGS = ((), {})
 def _scrub(expr):
     """A copy of an expression tree without literal values: `Value.value` and direct lookup rhs
     become None; structure and output fields (all the plan layer reads) are kept."""
+    if type(expr) is Col:
+        # A column reference holds no literal (alias, target field, output field) and no
+        # reference back to its Query: keep it as is. Most select entries are Cols, and copying
+        # each was most of a shape miss's detach_compiler() cost.
+        return expr
     if expr is None or not hasattr(expr, "get_source_expressions"):
         return expr
     clone = copy.copy(expr)

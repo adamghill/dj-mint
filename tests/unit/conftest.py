@@ -96,9 +96,17 @@ def _populate():
 @pytest.fixture(autouse=True)
 def clear_shape_cache():
     """The compiled-SQL shape cache is global; each test starts empty so a
-    hit from an earlier test can't mask a compile it's asserting on."""
-    from dj_mint.cache import SHAPE_CACHE
+    hit from an earlier test can't mask a compile it's asserting on.
 
+    Tests run with first-use admission: a query's first run fills the caches, so a test that
+    runs a shape twice gets a fill and a hit. That is what the pinned bug tests and the fuzzer's
+    sequences were built and mutation-checked against (under production's second-sight
+    admission the fuzz module catches half as many planted memo bugs). Second-sight admission
+    has its own coverage: test_admission.py, the second-sight fuzz sweep, test_retention.py."""
+    from dj_mint.cache import SHAPE_CACHE, set_admission
+
+    set_admission(second_sight=False)
     SHAPE_CACHE.clear()
     yield
     SHAPE_CACHE.clear()
+    set_admission(second_sight=False)

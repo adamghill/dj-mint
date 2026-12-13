@@ -20,6 +20,11 @@ already-built Query rather than a deferred query note.
 """
 
 import copy
+import datetime
+import decimal
+import threading
+import uuid
+from contextlib import contextmanager
 
 import django
 from django.core.exceptions import EmptyResultSet, FieldError
@@ -45,7 +50,7 @@ from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.where import WhereNode
 from django.utils.datastructures import OrderedSet
 
-from .cache import LEFT_TO_DJANGO, SHAPE_CACHE
+from .cache import LEFT_TO_DJANGO, SHAPE_CACHE, SHAPE_SEEN
 from .execute import compile_fingerprint, compile_query, detach_compiler
 
 
@@ -102,7 +107,27 @@ def _prepped_in_values(lookup_cls, output_field, rhs):
     return [output_field.get_prep_value(v) for v in rhs]
 
 
-def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True):
+# Exact builtin value types that are never expressions (no resolve_expression), so an `in` list
+# made only of them needs no per-item probe.
+_NOT_EXPRESSIONS = frozenset(
+    {
+        str,
+        int,
+        bool,
+        float,
+        bytes,
+        type(None),
+        decimal.Decimal,
+        uuid.UUID,
+        datetime.date,
+        datetime.datetime,
+        datetime.time,
+        datetime.timedelta,
+    }
+)
+
+
+def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True, plain=frozenset()):
     """The value-dependent tail of a leaf signature - shared by leaf_sig()
     (real leafs) and lazy.py's _spec_detail (leaf specs), so both compute
     the same detail from (class, lhs output_field, rhs) without needing a
@@ -132,7 +157,12 @@ def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True):
         detail = ("isnull", rhs)
     elif issubclass(lookup_cls, In):
         try:
-            values = rhs if prepped else _prepped_in_values(lookup_cls, output_field, rhs)
+            if prepped or (plain and lookup_cls is In and set(map(type, rhs)) <= plain):
+                # `plain`: types whose get_prep_value() returns each item unchanged here
+                # (lazy._plain_value_types()), so the raw items are what In dedupes.
+                values = rhs
+            else:
+                values = _prepped_in_values(lookup_cls, output_field, rhs)
             if values is None:
                 return BAD_DETAIL
             deduped = OrderedSet(values)
@@ -141,7 +171,8 @@ def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True):
             # Unhashable values (Django keeps duplicates) or a value get_prep_value() rejects
             # (stock raises when it builds the leaf; the realized query will do the same).
             return BAD_DETAIL
-        if any(hasattr(v, "resolve_expression") for v in deduped):
+        types = set(map(type, deduped))
+        if not types <= _NOT_EXPRESSIONS and any(hasattr(v, "resolve_expression") for v in deduped):
             # A list rhs is "direct" even when its items are expressions
             # (F(), KeyTransform) - those compile into per-item SQL text,
             # not params, so the shape can't fingerprint them.
@@ -149,8 +180,12 @@ def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True):
         # Value-dependent rhs SQL: KeyTransformIn wraps every param whose
         # adapted form is not 'null'/'true'/'false' in JSON_EXTRACT(), so
         # `in=[True]` and `in=[7]` produce different IN(...) text under the
-        # same class+count. Tag each slot by that literal split.
-        tags = tuple("lit" if isinstance(v, bool) else "ext" for v in deduped)
+        # same class+count. Tag each slot by that literal split (bool can't be subclassed, so
+        # no bool among the types means no "lit" slot).
+        if bool in types:
+            tags = tuple("lit" if isinstance(v, bool) else "ext" for v in deduped)
+        else:
+            tags = ("ext",) * len(deduped)
         detail = ("in", len(deduped), tags)
     elif isinstance(rhs, (list, tuple)):
         if any(hasattr(v, "resolve_expression") for v in rhs):
@@ -537,6 +572,26 @@ def same_values(first, second):
     return all(same_value(a, b) for a, b in zip(first, second, strict=True))
 
 
+class _PlainCompile(threading.local):
+    on = False
+
+
+PLAIN_COMPILE = _PlainCompile()
+
+
+@contextmanager
+def plain_compile():
+    """Compile normally in this block, without walking a shape: for a fetch the lazy layer
+    already counted as a first sight (cache.SeenSet), whose second sight it fills itself. The
+    shape walk would only record a sight that nothing reads."""
+    previous = PLAIN_COMPILE.on
+    PLAIN_COMPILE.on = True
+    try:
+        yield
+    finally:
+        PLAIN_COMPILE.on = previous
+
+
 def shaped_compile(query, db):
     """(compiler, compiled) for a whitelist-shape query, or None to compile
     normally.
@@ -551,6 +606,8 @@ def shaped_compile(query, db):
     (in=[], [n:n]) cache a None compiled; a value-dependent empty answer can
     never be served to a different value.
     """
+    if PLAIN_COMPILE.on:
+        return None  # a first sight the lazy layer already counted (plain_compile())
     connection = connections[db]
     shape = query_shape(query, connection)
     if shape is None:
@@ -581,6 +638,8 @@ def shaped_compile(query, db):
         except EmptyResultSet:
             return compiler, None
         return compiler, (sql, tuple(params))
+    if SHAPE_SEEN.first_sight(key):
+        return None  # compile normally; the second sight fills the entry (cache.SeenSet)
     # A repeat Query object whose alias bookkeeping moved on (compiles
     # materialize select_related joins into alias_map) still fingerprints
     # to the same compiled SQL - reuse it and learn this shape too.

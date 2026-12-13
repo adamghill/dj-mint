@@ -24,7 +24,9 @@ def stats():
         for c in (
             lazy._LEAF_MEMO,
             lazy._VFIELD_MEMO,
+            lazy._ANN_CHECK,
             lazy._BUILD_MEMO,
+            lazy._BUILD_SEEN,
             lazy._ANN_PARAMS_MEMO,
             lazy._PARAMS_MEMO,
             lazy._DETAIL_MEMO,

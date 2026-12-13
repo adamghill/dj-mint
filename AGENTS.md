@@ -78,7 +78,10 @@ Never probe an unknown value with `hasattr()` before ruling out querysets: a mis
    decides eligibility; Rust only validates that specs are internally consistent.
 2. **Shape cache** (`shape.py`, `cache.py`, `execute.py`, `single.py`). Structurally identical
    querysets (`filter(x=1)` / `filter(x=2)`) share one compile; params are re-derived by
-   `process_rhs()` and verified against Django's own on the *first* use of a shape.
+   `process_rhs()` and verified against Django's own when a shape is filled. A shape is filled on
+   its *second* use (`cache.SeenSet`): filling costs more than stock's own compile, so a shape used
+   once (a new offset, a one-off report) runs the plain path, and the lazy layer's first sight
+   compiles without even walking a shape (`shape.plain_compile()`).
 3. **Lazy querysets** (`lazy.py`, ~2.4k lines). `filter()/exclude()/order_by()/[a:b]/...` record ops
    instead of building a `Query`; evaluation maps ops straight onto the shape cache. This
    *reimplements* parts of Django's `names_to_path`, `trim_joins` and `JoinPromoter`.
@@ -101,7 +104,9 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
 - **Cache keys must contain everything that changes the SQL *or the params*, and value keys must
   be exact.** `==`/hash is not exact: `1 == 1.0 == True`, `Decimal("1") == Decimal("1.0")`,
   `0.0 == -0.0`, yet they prepare to different params. Key on `(type, repr)` - see
-  `lazy._param_vkey`. (This exact mistake shipped once and returned wrong rows.)
+  `lazy._param_vkey`. (This exact mistake shipped once and returned wrong rows.) Never put
+  `BAD_DETAIL` (or any sentinel for "can't key this") in a key: it is one object for every
+  unkeyable value, so they all share a slot. Don't memoize instead (`lazy._check_annotations`).
 - **Classify values after `get_prep_value()`, never raw.** Django dedupes `IN` values and decides
   `bool`-ness *after* prep: `[0, 0.0]` is 1 raw value but 2 placeholders on a CharField;
   `flag=1`/`flag=0` are `True`/`False` and render as `WHERE flag` / `WHERE NOT flag` on Postgres.
@@ -146,6 +151,12 @@ fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
   `helpers.assert_same_as_stock` / `with stock():` and `fuzz_helpers.differential`.
 - `conftest.py` clears `SHAPE_CACHE` before every test; tests asserting on compiles/hit counts
   rely on it. Other memos in `lazy.py` are cleared on `setting_changed`.
+- `tests/unit` runs with **first-use admission** (`conftest` -> `cache.set_admission(second_sight=False)`):
+  the pinned bug tests and fuzz sequences assume a shape's first run fills, and were mutation-checked
+  that way (under production's second-sight admission the fuzz module catches half as many planted
+  memo bugs). Production admission has its own coverage: `test_admission.py`,
+  `test_seeded_chains_second_sight`, the second-sight half of `test_retention.py`, and the bench
+  gates and Django's suite, which run with the defaults.
 - New cacheable query form => add it to the fuzzer's field/lookup tables, not just a unit test.
   `fuzz_helpers.TARGETS` (book / gadget / pgthing) hold the value pools. Random chains rarely build
   the exact collision a bug needs (e.g. `IN [0, 0.0]`), so pin each found bug as its own test and

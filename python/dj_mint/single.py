@@ -17,7 +17,7 @@ from django.db.models import QuerySet
 from django.db.models.expressions import Value
 from django.db.models.sql.compiler import GET_ITERATOR_CHUNK_SIZE, MULTI, SINGLE, SQLCompiler
 
-from .cache import LEFT_TO_DJANGO, SHAPE_CACHE
+from .cache import LEFT_TO_DJANGO, SHAPE_CACHE, SHAPE_SEEN
 from .mode import MODE
 from .shape import (
     expr_sig,
@@ -187,6 +187,10 @@ def mint_execute_sql(
             return None
         self.col_count = col_count
     else:
+        cap = getattr(QS_CAPTURE, "current", None)
+        if cap is None and SHAPE_SEEN.first_sight(key):
+            # First sight of a direct SINGLE query (a capturing caller already decided to fill).
+            return STOCK_EXECUTE_SQL(self, result_type, chunked_fetch, chunk_size)
         try:
             sql, params = self.as_sql()
             if not sql:
@@ -277,7 +281,11 @@ def prefix_params(prefix_exprs, connection):
 
 def single_capture(self, stock, key, shape, prefix_exprs):
     """Run the stock call with SQL capture armed; on success store
-    (captured sql,) under key if the re-derived params match Django's."""
+    (captured sql,) under key if the re-derived params match Django's.
+    A key's first sight runs plain stock and captures nothing (cache.SeenSet)."""
+    if SHAPE_SEEN.first_sight(key):
+        with stock_execute():
+            return stock(self)
     db = self.db
     connection = connections[db]
     cap = {}
