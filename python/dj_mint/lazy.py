@@ -50,7 +50,7 @@ from django.db.models.fields import related_lookups as django_related_lookups
 from django.db.models.fields.json import JSONField
 from django.db.models.fields.related import ForeignKey
 from django.db.models.fields.reverse_related import ForeignObjectRel
-from django.db.models.lookups import In, IsNull
+from django.db.models.lookups import In, IsNull, YearLookup
 from django.db.models.query import (
     GET_ITERATOR_CHUNK_SIZE,
     MAX_GET_RESULTS,
@@ -69,7 +69,12 @@ from django.utils import timezone
 from ._djmint import convert_iter, fetch_convert, fetch_hydrate, hydrate_iter
 from .cache import LEFT_TO_DJANGO, MAX_SHAPES, SHAPE_CACHE, ShapeCache
 from .eligibility import fetch_mode
-from .execute import CompileCache, compile_fingerprint, detach_compiler, execute_native
+from .execute import (
+    CompileCache,
+    compile_fingerprint,
+    detach_compiler,
+    execute_rows,
+)
 from .iterables import (
     DEFAULT_FETCH_MODE,
     MintFlatValuesListIterable,
@@ -1532,22 +1537,46 @@ def _exact_expr_key(obj):
     return _param_vkey(obj)
 
 
+# Lookup modules whose lookups, on a bare column with no transforms, never read the current
+# timezone (only transforms - Extract/Trunc - and YearLookup's bounds do; YearLookup always sits
+# on an Extract transform, and is excluded by name besides).
+_TZ_FREE_MODULES = frozenset(
+    ("django.db.models.lookups", "django.db.models.fields.related_lookups")
+)
+
+
+def _tz_free(struct):
+    """Whether a leaf's params can't depend on the current timezone: a plain column, no
+    transforms, one of Django's own lookups (not YearLookup)."""
+    lookup_cls = struct[0]
+    return (
+        not struct[2]
+        and type(struct[1]) is Col
+        and lookup_cls.__module__ in _TZ_FREE_MODULES
+        and not issubclass(lookup_cls, YearLookup)
+    )
+
+
 def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
     """extract_params() over freshly re-instantiated leaf objects - a leaf
     must not be re-processed (process_rhs() can mutate rhs, e.g. UUID
-    lookups wrap it in another Replace() every call). compiler must already
-    be a throwaway copy; params for (spec, db, value) triples are memoized
-    so repeat evals skip the compile entirely. ann_exprs are the resolved
-    annotation_select exprs in emission order - as_sql() emits their
-    select-clause params before the where tree's."""
-    compiler.connection = connection
+    lookups wrap it in another Replace() every call). params for
+    (spec, db, value) triples are memoized so repeat evals skip the compile
+    entirely; `compiler` (shared, possibly bound to another thread's
+    connection) is copied only when something has to be compiled. ann_exprs
+    are the resolved annotation_select exprs in emission order - as_sql()
+    emits their select-clause params before the where tree's."""
+    work = None
     # Extract/Trunc transforms emit the *current* timezone's name as a
     # param (datetime_extract_sql/_convert_tznames_to_sql); params computed
-    # under one timezone would otherwise be served under another.
-    tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
+    # under one timezone would otherwise be served under another. Asked for only
+    # when a leaf (or any annotation) could depend on it.
+    tzname: Any = _MISS
     params: list = []
     ent: Any
     for expr in ann_exprs:
+        if tzname is _MISS:
+            tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
         # ann_exprs are the memoized built entry's own expr objects - their
         # params are a pure function of (expr, db, tz), so compile once.
         try:
@@ -1557,23 +1586,35 @@ def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
             akey = None
             ent = _MISS
         if ent is _MISS:
-            _, ps = compiler.compile(expr)
+            if work is None:
+                work = copy.copy(compiler)
+                work.connection = connection
+            _, ps = work.compile(expr)
             ent = tuple(ps)
             if akey is not None:
                 _ANN_PARAMS_MEMO.put(akey, ent)
         params.extend(ent)
     for spec in leaf_specs:
         struct, value = spec
+        if _tz_free(struct):
+            tz = None
+        else:
+            if tzname is _MISS:
+                tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
+            tz = tzname
         try:
-            vkey = (struct, db, tzname, _param_vkey(value))
+            vkey = (struct, db, tz, _param_vkey(value))
             ent = _PARAMS_MEMO.get(vkey, _MISS)
         except TypeError:
             vkey = None
             ent = _MISS
         if ent is _MISS:
+            if work is None:
+                work = copy.copy(compiler)
+                work.connection = connection
             leaf = _spec_leaf(spec)
             try:
-                _, ent = compiler.compile(leaf)
+                _, ent = work.compile(leaf)
             except EmptyResultSet:
                 ent = _PARAMS_EMPTY
             else:
@@ -1637,7 +1678,7 @@ def _fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
         keys, plan, compiler, compiled = planned
         spec = ("values", vkeys[0], keys)
     try:
-        params = _lazy_params(leafs, copy.copy(compiler), connection, connection.alias, ann_exprs)
+        params = _lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
     except EmptyResultSet:
         params = UNEXTRACTABLE
     if params is UNEXTRACTABLE or not same_values(list(compiled[1]), params):
@@ -1718,25 +1759,20 @@ def _lazy_rows(lqs):
     sql, spec, plan, compiler = entry
     if sql is None:
         return []
-    compiler = copy.copy(compiler)
     try:
         params = _lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
     except EmptyResultSet:
         return []
-    if isinstance(spec, tuple) and spec[0] == "values":
-        return fetch_convert(
-            spec[1],
-            spec[2],
-            plan.native,
-            plan.helpers,
-            execute_native(compiler, (sql, tuple(params)), False, GET_ITERATOR_CHUNK_SIZE),
-        )
-    objs = fetch_hydrate(
-        spec,
-        plan.native,
-        plan.helpers,
-        execute_native(compiler, (sql, tuple(params)), False, GET_ITERATOR_CHUNK_SIZE),
+    rows = execute_rows(
+        connection,
+        (sql, tuple(params)),
+        False,
+        GET_ITERATOR_CHUNK_SIZE,
+        compiler.col_count if compiler.has_extra_select else None,
     )
+    if isinstance(spec, tuple) and spec[0] == "values":
+        return fetch_convert(spec[1], spec[2], plan.native, plan.helpers, rows)
+    objs = fetch_hydrate(spec, plan.native, plan.helpers, rows)
     if lqs._fetch_mode is not DEFAULT_FETCH_MODE and _tracks_peers(lqs):
         finish_rows(objs, [], None)
     return objs
@@ -1751,12 +1787,12 @@ def _lazy_iter(lqs, db, chunk_size):
     sql, spec, plan, compiler = entry
     if sql is None:
         return iter(())
-    compiler = copy.copy(compiler)
     try:
         params = _lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
     except EmptyResultSet:
         return iter(())
     compiled = (sql, tuple(params))
+    col_count = compiler.col_count if compiler.has_extra_select else None
     peers = [] if lqs._fetch_mode is not DEFAULT_FETCH_MODE and _tracks_peers(lqs) else None
 
     def gen():
@@ -1766,7 +1802,7 @@ def _lazy_iter(lqs, db, chunk_size):
             # RowIter.drop() can't touch Python during teardown.
             if isinstance(spec, tuple) and spec[0] == "values":
                 it = convert_iter(
-                    execute_native(compiler, compiled, True, chunk_size),
+                    execute_rows(connection, compiled, True, chunk_size, col_count),
                     spec[1],
                     spec[2],
                     plan.native,
@@ -1774,7 +1810,7 @@ def _lazy_iter(lqs, db, chunk_size):
                 )
             else:
                 it = hydrate_iter(
-                    execute_native(compiler, compiled, True, chunk_size),
+                    execute_rows(connection, compiled, True, chunk_size, col_count),
                     spec,
                     plan.native,
                     plan.helpers,
@@ -1792,14 +1828,14 @@ def _lazy_iter(lqs, db, chunk_size):
                     spec[2],
                     plan.native,
                     plan.helpers,
-                    execute_native(compiler, compiled, True, chunk_size),
+                    execute_rows(connection, compiled, True, chunk_size, col_count),
                 )
             else:
                 objs = fetch_hydrate(
                     spec,
                     plan.native,
                     plan.helpers,
-                    execute_native(compiler, compiled, True, chunk_size),
+                    execute_rows(connection, compiled, True, chunk_size, col_count),
                 )
                 yield from objs if peers is None else finished_rows(objs, peers, None)
 
@@ -1807,13 +1843,13 @@ def _lazy_iter(lqs, db, chunk_size):
 
 
 # Bare per-(model, db) compilers for process_rhs() on lazily-built leaves
-# when no compiled plan exists yet (count/exists hits). _lazy_params callers
-# pass a copy; the cached instance itself stays unbound.
+# when no compiled plan exists yet (count/exists hits). _lazy_params() copies
+# it before compiling anything; the cached instance itself stays unbound.
 _PARAM_COMPILERS = {}
 
-# (db, expr values) -> the literal-prefix params exists() prepends
+# (db, exact expr keys) -> the literal-prefix params exists() prepends
 # (Value(1) -> (1,)); count()'s empty prefix must not collide with it.
-_PREFIX_MEMO = {}
+_PREFIX_MEMO = ShapeCache(kind="memos")
 
 
 def _param_compiler(model, db):
@@ -1826,14 +1862,20 @@ def _param_compiler(model, db):
 def _single_params(prefix_exprs, leafs, model, db, connection):
     """prefix params (exists()'s Value(1)) + leaf params, memoized per
     (db, exprs) / (struct, db, value) respectively."""
-    pkey = (db, tuple(getattr(e, "value", e) for e in prefix_exprs))
-    prefix = _PREFIX_MEMO.get(pkey, _MISS)
+    try:
+        # Exact keys (exists()'s Value(1) today): `==` would let Value(1.0) share Value(1)'s slot.
+        pkey = (db, tuple(_exact_expr_key(e) for e in prefix_exprs))
+        prefix = _PREFIX_MEMO.get(pkey, _MISS)
+    except TypeError:
+        pkey = None
+        prefix = _MISS
     if prefix is _MISS:
-        prefix = _PREFIX_MEMO[pkey] = prefix_params(prefix_exprs, connection)
+        prefix = prefix_params(prefix_exprs, connection)
+        if pkey is not None:
+            _PREFIX_MEMO.put(pkey, prefix)
     if prefix is UNEXTRACTABLE:
         return UNEXTRACTABLE
-    compiler = copy.copy(_param_compiler(model, db))
-    return prefix + _lazy_params(leafs, compiler, connection, db)
+    return prefix + _lazy_params(leafs, _param_compiler(model, db), connection, db)
 
 
 def _realize_pinned(lqs, db, pins):
