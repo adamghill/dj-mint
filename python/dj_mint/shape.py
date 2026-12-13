@@ -318,9 +318,12 @@ def query_shape(query, connection):
     if not plain_joins(query):
         return None
     # Annotations first: one that can't be sig'd (a Subquery) ends the walk before the where tree.
-    # Selected annotations sig through expr_sig(). Annotations masked out
-    # of annotation_select (annotate().values() subsets) are still keyed:
-    # resolved joins live in alias_map and the selected mask is in the key.
+    # Selected annotations sig through expr_sig(), as (alias, sig) in select order. Annotations
+    # masked out of annotation_select (annotate().values() subsets, alias()) are keyed too, as
+    # (alias, sig, None): they emit no SQL of their own, but their joins hold the alias refcounts
+    # that decide which alias_map entries reach the FROM clause, and join_spec() can't see those.
+    # (values_list("fk_id") leaves a trimmed, unreferenced join in alias_map; a masked
+    # Count("fk__name") references the same join, so without this the two shared SQL.)
     if not set(query.annotation_select) <= set(query.annotations):
         return None
     ann_sig = []
@@ -329,6 +332,15 @@ def query_shape(query, connection):
         if sig is None:
             return None
         ann_sig.append((alias, sig))
+    if len(query.annotations) != len(ann_sig):
+        selected = query.annotation_select
+        for alias, expr in query.annotations.items():
+            if alias in selected:
+                continue
+            sig = expr_sig(expr, base_table, query.alias_map, connection)
+            if sig is None:
+                return None
+            ann_sig.append((alias, sig, None))
     where = where_sig(query.where, base_table, connection, query.alias_map)
     if where is None:
         return None

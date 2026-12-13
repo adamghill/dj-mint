@@ -204,6 +204,12 @@ fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
   has the same where tree and alias names either way, so one served the other's SQL
   (`tests/unit/test_self_join_keys.py`). Don't slice a shape for a key without asking what the dropped
   positions decide.
+- **An alias in `alias_map` is not a JOIN in the SQL.** The FROM clause skips aliases whose refcount is
+  0, and `join_spec()` doesn't key refcounts. `values_list("author_id")` leaves a trimmed author join
+  at refcount 0; an annotation masked out of the SELECT (`annotate().values()`, `alias()`) over
+  `author__...` references it. Only selected annotations were keyed, so the two shared SQL.
+  `query_shape()` now keys masked annotations as `(alias, sig, None)`
+  (`tests/unit/test_masked_annotation_keys.py`). Anything that holds a refcount must be in the key.
 - **Related managers mirror stock's known-related step per Django version.** 6.1 skips a row whose FK
   column is deferred; 5.2/6.0 load it (a query per row). `iterables._SKIP_DEFERRED_KNOWN` reads which from
   stock's source. The fuzzer starts 20% of chains from a related manager (`fuzz_helpers.RELATED_ROOTS`).

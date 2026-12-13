@@ -133,9 +133,12 @@ BOOK = Target(
     prefetches=[("author",)],
     orderings=[("pk",), ("-pages",), ("title", "pk"), ()],
     only=[("title",), ("pages", "title")],
-    value_fields=("id", "title"),
+    # author_id: an FK column leaves a trimmed, unreferenced join in alias_map, which a masked
+    # (values()-subset) annotation over the same relation references (test_masked_annotation_keys).
+    value_fields=("id", "title", "author_id"),
     annotations={
         "n": lambda: Count("author__books"),
+        "author_name": lambda: F("author__name"),
         "plus": lambda: F("pages") + 1,
         "lit_int": lambda: Value(1),
         "lit_float": lambda: Value(1.0),
@@ -222,9 +225,10 @@ GADGET = Target(
     prefetches=[("tags",), ("children",), ("maker",)],
     orderings=[("pk",), ("-price",), ("day", "pk"), ("-made", "slug"), ()],
     only=[("slug",), ("price", "made"), ("parent__slug",)],
-    value_fields=("id", "slug", "price", "made", "span"),
+    value_fields=("id", "slug", "price", "made", "span", "maker_id"),
     annotations={
         "n_tags": lambda: Count("tags"),
+        "maker_name": lambda: F("maker__name"),
         "n_kids": lambda: Count("children"),
         "total": lambda: Sum("price"),
         "double": lambda: F("price") * 2,
