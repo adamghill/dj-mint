@@ -93,3 +93,41 @@ def test_masked_annotation_chains_stay_lazy():
         _run(masked, terminal)
         _run(masked, terminal)
     assert not lazy._LAZY_LEFT
+
+
+# count()/exists() run Django's aggregation query, which drops an unused annotation but keeps the join
+# it referenced. A related manager's fk filter leaves the same join trimmed at refcount 0. The
+# aggregation query's own key (mint_execute_sql's single shape) has no annotation left to tell them
+# apart, so it keys the refcounts. The fuzzer found it on Postgres after ~1500 warm chains; minimised:
+# author2.books.defer(..).count() then author1.books.annotate(author_name=F("author__name")).count().
+SINGLE_FIRST = {
+    "defer": lambda m: m.defer("pages", "title"),
+    "plain": lambda m: m.all(),
+    "filter_pk": lambda m: m.filter(author__id__gte=0),
+}
+SINGLE_SECOND = {
+    "alias_join": lambda m: m.annotate(author_name=F("author__name")),
+    "alias_join_masked": lambda m: m.alias(author_name=F("author__name")),
+}
+
+
+def _single(make, author, term):
+    with CaptureQueriesContext(connection) as ctx:
+        result = getattr(make(author.books), term)()
+    return result, [q["sql"] for q in ctx.captured_queries]
+
+
+@pytest.mark.parametrize("term", ["count", "exists"])
+@pytest.mark.parametrize("second", list(SINGLE_SECOND))
+@pytest.mark.parametrize("first", list(SINGLE_FIRST))
+def test_aggregation_keeps_the_dropped_annotations_join(layer, first, second, term):
+    with stock():
+        author = Author.objects.get(name="masked-a")
+    SHAPE_CACHE.clear()
+    lazy._forget_lazy_shapes()
+    _single(SINGLE_FIRST[first], author, term)  # warms the key
+    _single(SINGLE_FIRST[first], author, term)  # served from it
+    got = _single(SINGLE_SECOND[second], author, term)
+    with stock():
+        expected = _single(SINGLE_SECOND[second], author, term)
+    assert got == expected
