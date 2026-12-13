@@ -4,6 +4,7 @@ import pytest
 from django.db import connection
 
 from dj_mint._djmint import (
+    convert_rows,
     fetch_convert,
     fetch_hydrate,
     fetch_serialize,
@@ -96,6 +97,80 @@ def test_col_count_truncates_rows():
     sentinel = connection.features.empty_fetchmany_value
     out = fetch_convert(1, [], [0, 0], [], (cursor, 100, sentinel, 2))
     assert [tuple(r) for r in out] == [(1, 2), (4, 5)]
+
+
+class ChunkCursor:
+    """Hands out fixed fetchmany() chunks, then the sentinel; records close()."""
+
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+        self.closed = False
+
+    def fetchmany(self, size):
+        return self.chunks.pop(0) if self.chunks else []
+
+    def close(self):
+        self.closed = True
+
+
+class RowTuple(tuple):
+    pass
+
+
+ODD_CHUNKS = [
+    [(1, "a"), (2, "b")],  # exact tuples: taken whole
+    [(3, "c"), [4, "d"], (5, "e")],  # a list row: converted to a tuple, row by row
+    [RowTuple((6, "f")), (7, "g")],  # a tuple subclass: emitted as is, row by row
+    [(8, "h", "extra")],  # wider than ncols: passes through whole, like stock
+    [],
+]
+
+
+@pytest.mark.parametrize("ops", [[0, 0], [0, 3]], ids=["all_pass", "converted"])
+def test_fetch_convert_tuples_match_row_by_row(ops):
+    """fetch_convert() may take an all-pass tuple chunk whole: the output must equal
+    convert_rows() over the same rows, object for object."""
+    helpers = [str.upper]
+    rows = [r for chunk in ODD_CHUNKS for r in chunk]
+    expected = convert_rows(1, [], rows, ops, helpers)
+    cursor = ChunkCursor(ODD_CHUNKS[:-1])
+    got = fetch_convert(1, [], ops, helpers, (cursor, 100, [], None))
+    assert got == expected
+    assert [type(r) for r in got] == [type(r) for r in expected]
+    if ops == [0, 0]:  # pass-through: every tuple row is the fetched object itself
+        for g, r in zip(got, rows, strict=True):
+            assert (g is r) == (type(r) is not list)
+    assert cursor.closed
+
+
+def test_fetch_convert_short_row_in_a_chunk_raises_and_closes():
+    cursor = ChunkCursor([[(1, "a")], [(2, "b"), (3,)]])
+    with pytest.raises(ValueError, match="row has 1 values"):
+        fetch_convert(1, [], [0, 0], [], (cursor, 100, [], None))
+    assert cursor.closed
+
+
+def test_fetch_convert_col_count_trims_every_chunk():
+    cursor = ChunkCursor([[(1, "a", "x"), (2, "b", "y")], [(3, "c", "z")]])
+    got = fetch_convert(1, [], [0, 0], [], (cursor, 100, [], 2))
+    assert got == [(1, "a"), (2, "b"), (3, "c")]
+
+
+def test_fetch_hydrate_reads_untrimmed_rows():
+    """Model rows skip the col_count slice (the builders read their columns by index): same
+    instances as with the rows pre-trimmed."""
+    qs = Author.objects.order_by("pk")
+    compiler, _ = _compiled(qs)
+    spec = flat_spec(compiler, qs, "default")
+    with stock():
+        expected = [state(a) for a in qs]
+    cursor = connection.cursor()
+    cursor.execute("SELECT id, name, city, 'extra' FROM testapp_author ORDER BY id")
+    raw_rows = cursor.fetchall()
+    width = len(spec.cols)
+    fetch = (ChunkCursor([raw_rows]), 100, [], width)
+    got = fetch_hydrate(spec, [0] * width, [], fetch)
+    assert [state(a) for a in got] == expected
 
 
 def test_cursor_closed_after_fetch():
