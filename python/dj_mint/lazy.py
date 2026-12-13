@@ -1727,7 +1727,7 @@ def _single(lqs, kind, db, pins):
     """count()/exists() on a lazy qs via the shape cache - no Query, no
     get_aggregation() clone, no as_sql() on a hit.
 
-    Miss: replay ops, verify lazy_shape[:8] == query_shape()[:8], run the
+    Miss: replay ops, verify lazy_shape[:8] and the joins [13] against query_shape(), run the
     stock call under QS_CAPTURE and verify lazily-derived params match
     Django's captured params. Mismatch → _LAZY_LEFT → materialize forever."""
     if any(
@@ -1783,13 +1783,15 @@ def _single(lqs, kind, db, pins):
             key = (lqs.model, db, "count_sliced", shape)
             verified = len(shape)
         else:
-            key = (lqs.model, db, "count", shape[:8])
+            # The join conditions (13) as well as the where: on a self-relation they are all
+            # that tells parent (parent_id = T2.id) from children (id = T2.parent_id).
+            key = (lqs.model, db, "count", shape[:8], shape[13])
             verified = 8
         prefix_exprs = ()
         empty = 0
         stock = STOCK_COUNT
     else:
-        key = (lqs.model, db, "exists", shape[:8] + shape[-2:])
+        key = (lqs.model, db, "exists", shape[:8] + shape[-2:], shape[13])
         verified = 8
         prefix_exprs = (Value(1),)
         empty = False
@@ -1815,7 +1817,11 @@ def _single(lqs, kind, db, pins):
         # capture stock's SQL the same way single_capture() does.
         qs = _realize_pinned(lqs, db, pins)
         real_shape = query_shape(qs.query, connection)
-        if real_shape is not None and real_shape[:verified] == shape[:verified]:
+        if (
+            real_shape is not None
+            and real_shape[:verified] == shape[:verified]
+            and real_shape[13] == shape[13]
+        ):
             # Only a sliced count may capture a count() that wraps a subquery: a grouped one
             # looks the same, and its SQL depends on ordering, which the plain count key omits.
             cap: dict = {"wrapped": True} if sliced_count else {}
