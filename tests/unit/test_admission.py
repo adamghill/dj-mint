@@ -154,3 +154,43 @@ def test_lazy_first_sight_count_is_plain_stock(name, monkeypatch):
         expected = _captured(FORMS[name])
     assert _captured(FORMS[name]) == expected
     assert calls == [] and walks == []
+
+
+def test_annotated_exists_left_to_django_stops_trying(monkeypatch):
+    """exists() over a non-aggregate annotation, which mint_exists() leaves to Django. The lazy
+    layer remembers mint_exists()'s decision per shape; under second-sight admission its first
+    sight runs plain and fills nothing, and a verdict read from that empty entry said "served"
+    forever: every later call replayed the chain into mint_exists() and walked query_shape()
+    only to be told "left to Django"."""
+    from django.db.models import F
+
+    from dj_mint import single
+
+    def run():
+        return Book.objects.order_by("pk").annotate(x=F("pages") + 1).filter(pages__lt=3).exists()
+
+    with stock():
+        expected = run()
+    for _ in range(4):
+        assert run() == expected
+    assert list(lazy._ANN_SINGLE.values()) == [cache.LEFT_TO_DJANGO]
+    walks = []
+    real = single.query_shape
+    monkeypatch.setattr(single, "query_shape", lambda *a: walks.append(1) or real(*a))
+    for _ in range(3):
+        assert run() == expected
+    assert walks == []
+
+
+def test_annotated_count_mint_serves_keeps_being_served():
+    """The same chain's count() is one mint_count() serves: its verdict must say so once filled."""
+    from django.db.models import F
+
+    def run():
+        return Book.objects.order_by("pk").annotate(x=F("pages") + 1).filter(pages__lt=3).count()
+
+    with stock():
+        expected = run()
+    for _ in range(4):
+        assert run() == expected
+    assert list(lazy._ANN_SINGLE.values()) == [True]

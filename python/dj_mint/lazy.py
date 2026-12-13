@@ -1994,17 +1994,23 @@ def _single(lqs, kind, db, pins):
         qs = _realize_pinned(lqs, db, pins)
         verdict = _ANN_SINGLE.get(akey)
         if verdict is LEFT_TO_DJANGO:
-            with stock_execute():
-                return STOCK_COUNT(qs) if kind == "count" else STOCK_EXISTS(qs)
+            # Not under stock_execute(): the query stock compiles may still be one
+            # mint_execute_sql() serves from its own cache (an exists() whose annotation it drops).
+            return STOCK_COUNT(qs) if kind == "count" else STOCK_EXISTS(qs)
         result = qs.count() if kind == "count" else qs.exists()
         if verdict is None:
-            # Decided once per shape: whether mint_count()/mint_exists() serve it (then keep
-            # calling them) or left it to Django.
+            # Decided once per shape, and only once mint_count()/mint_exists() have decided
+            # it themselves: whether they serve it (then keep calling them) or left it to
+            # Django. Their first sights run plain and capture nothing, so an empty entry is
+            # no verdict yet - recording True then kept a shape they later left to Django
+            # paying for their attempt on every call.
             real = query_shape(qs.query, connection)
-            left = real is None or (
-                SHAPE_CACHE.get(single_key(qs.model, db, kind, real)) is LEFT_TO_DJANGO
-            )
-            _ANN_SINGLE.put(akey, LEFT_TO_DJANGO if left else True)
+            if real is None:
+                _ANN_SINGLE.put(akey, LEFT_TO_DJANGO)
+            else:
+                entry = SHAPE_CACHE.get(single_key(qs.model, db, kind, real))
+                if entry is not None:
+                    _ANN_SINGLE.put(akey, LEFT_TO_DJANGO if entry is LEFT_TO_DJANGO else True)
         return result
     if shape[-3]:
         # DISTINCT changes count()'s and exists()'s SQL; their cache keys don't carry it.
