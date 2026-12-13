@@ -1766,9 +1766,9 @@ def _tracks_peers(lqs):
     )
 
 
-def _lazy_rows(lqs):
-    """list(qs) via the lazy path, or _REALIZE."""
-    resolved = _lazy_entry(lqs, lqs.db)
+def _lazy_rows(lqs, db):
+    """list(qs) via the lazy path, or _REALIZE. `db` is resolved once by the caller."""
+    resolved = _lazy_entry(lqs, db)
     if resolved is _REALIZE:
         return _REALIZE
     _shape, leafs, ann_exprs, entry, connection = resolved
@@ -2316,10 +2316,24 @@ class LazyQuerySet(QuerySet):
         if self._result_cache is None:
             # Once materialized (or externally mutated through .query), the
             # realized queryset is authoritative.
-            rows: Any = _REALIZE if self._realized is not None else _lazy_rows(self)
+            db = None
+            if self._realized is not None:
+                rows: Any = _REALIZE
+            else:
+                db = self.db  # the one router call: qs.db is a property that asks it
+                rows = _lazy_rows(self, db)
             if rows is _REALIZE:
                 qs = self._realize()
-                qs._fetch_all()
+                # A chain the lazy path gave back already asked the router: pin its answer for
+                # the stock fetch, as _realize_pinned() does for count()/exists().
+                pinned = db is not None and qs._db is None
+                if pinned:
+                    qs._db = db
+                try:
+                    qs._fetch_all()
+                finally:
+                    if pinned:
+                        qs._db = None
                 self.__dict__.update(qs.__dict__)
                 self._lazy_query = qs.query
             else:
@@ -2340,13 +2354,13 @@ class LazyQuerySet(QuerySet):
             raise ValueError("Chunk size must be strictly positive.")
         db = self.db
         use_chunked_fetch = not connections[db].settings_dict.get("DISABLE_SERVER_SIDE_CURSORS")
-        if chunk_size is None:
-            chunk_size = GET_ITERATOR_CHUNK_SIZE
         if self._realized is None and use_chunked_fetch and not self._prefetch_related_lookups:
-            it = _lazy_iter(self, db, chunk_size)
+            # QuerySet._iterator()'s iterable fetches `chunk_size or 2000` rows at a time.
+            it = _lazy_iter(self, db, chunk_size or 2000)
             if it is not None:
                 return it
-        return self._realize().iterator(chunk_size)
+        # The rest of stock's iterator(): its own router call is the one just made above.
+        return self._realize()._iterator(use_chunked_fetch, chunk_size)
 
     def count(self):
         if MODE.depth:
