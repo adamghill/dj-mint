@@ -228,44 +228,139 @@ fn native_json<'py>(v: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>
     } else {
         return Ok(None);
     };
-    match serde_json::from_slice::<serde_json::Value>(bytes) {
-        Ok(j) => json_to_py(v.py(), &j).map(Some),
-        Err(_) => Ok(None),
+    if may_spell_number_token(bytes) {
+        return Ok(None);
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let out = match serde::de::DeserializeSeed::deserialize(PySeed(v.py()), &mut de) {
+        Ok(out) => out,
+        Err(_) => return Ok(None),
+    };
+    // Trailing characters after the value: invalid JSON, let Django raise its own error.
+    if de.end().is_err() {
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
+/// serde_json's `arbitrary_precision` hands every number to a visitor as a one-entry map keyed
+/// by this token; a JSON object that really has this key would read as a number. It can only
+/// be spelled with the literal text or with `\u00XX` escapes of printable ASCII (which
+/// `json.dumps` never writes: it escapes only control characters and non-ASCII), so any
+/// document with either goes to Django's converter instead.
+const NUMBER_TOKEN: &[u8] = b"$serde_json::private::Number";
+
+fn may_spell_number_token(bytes: &[u8]) -> bool {
+    bytes.windows(6).any(|w| {
+        w[0] == b'\\'
+            && w[1] == b'u'
+            && w[2] == b'0'
+            && w[3] == b'0'
+            && (b'2'..=b'7').contains(&w[4])
+    }) || bytes
+        .windows(NUMBER_TOKEN.len() - 1)
+        .any(|w| w == &NUMBER_TOKEN[1..])
+}
+
+/// Builds the Python object for one JSON value straight from the parser - no intermediate
+/// `serde_json::Value` tree. Same result as `json.loads`: dict keys in first-seen position with
+/// the last value (dict assignment order), big ints exact, floats correctly rounded.
+#[derive(Clone, Copy)]
+struct PySeed<'py>(Python<'py>);
+
+fn de_err<E: serde::de::Error>(e: PyErr) -> E {
+    E::custom(e)
+}
+
+impl<'de, 'py> serde::de::DeserializeSeed<'de> for PySeed<'py> {
+    type Value = Bound<'py, PyAny>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
     }
 }
 
-fn json_to_py<'py>(py: Python<'py>, v: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
-    use serde_json::Value;
-    Ok(match v {
-        Value::Null => py.None().into_bound(py),
-        Value::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
-        Value::Number(n) => {
-            // arbitrary_precision keeps the literal; convert it the way json.loads
-            // does (int(literal) / float(literal)) so big ints stay exact and
-            // floats round identically.
-            let lit = n.as_str();
-            if let Ok(i) = lit.parse::<i64>() {
-                i.into_pyobject(py)?.into_any()
-            } else if lit.contains(['.', 'e', 'E']) {
-                py.get_type::<PyFloat>().call1((lit,))?
-            } else {
-                py.get_type::<PyInt>().call1((lit,))?
-            }
+impl<'de, 'py> serde::de::Visitor<'de> for PySeed<'py> {
+    type Value = Bound<'py, PyAny>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(self.0.None().into_bound(self.0))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, b: bool) -> Result<Self::Value, E> {
+        Ok(PyBool::new(self.0, b).to_owned().into_any())
+    }
+
+    // arbitrary_precision passes integers that fit 64 bits here, and every other number (floats,
+    // big ints) through visit_map() with its literal.
+    fn visit_i64<E: serde::de::Error>(self, i: i64) -> Result<Self::Value, E> {
+        Ok(i.into_pyobject(self.0)
+            .unwrap_or_else(|e| match e {})
+            .into_any())
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, u: u64) -> Result<Self::Value, E> {
+        Ok(u.into_pyobject(self.0)
+            .unwrap_or_else(|e| match e {})
+            .into_any())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _f: f64) -> Result<Self::Value, E> {
+        // Not reached with arbitrary_precision; without the literal, rounding can't be proven
+        // identical to float(): let Django's converter parse it.
+        Err(E::custom("float without its literal"))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(PyString::new(self.0, s).into_any())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(item) = seq.next_element_seed(self)? {
+            items.push(item);
         }
-        Value::String(s) => PyString::new(py, s).into_any(),
-        Value::Array(items) => {
-            let out = items
-                .iter()
-                .map(|it| json_to_py(py, it))
-                .collect::<PyResult<Vec<_>>>()?;
-            PyList::new(py, out)?.into_any()
+        Ok(PyList::new(self.0, items).map_err(de_err)?.into_any())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let py = self.0;
+        let Some(first) = map.next_key::<std::borrow::Cow<'de, str>>()? else {
+            return Ok(dict_new(py, 0).map_err(de_err)?.into_any());
+        };
+        if first.as_bytes() == NUMBER_TOKEN {
+            // A number (may_spell_number_token() ruled out an object with this key).
+            let lit: std::borrow::Cow<'de, str> = map.next_value()?;
+            return number_to_py(py, &lit).map_err(de_err);
         }
-        Value::Object(map) => {
-            let d = dict_new(py, map.len())?;
-            for (k, val) in map {
-                d.set_item(PyString::new(py, k), json_to_py(py, val)?)?;
-            }
-            d.into_any()
+        let d = dict_new(py, 0).map_err(de_err)?;
+        let value = map.next_value_seed(self)?;
+        d.set_item(PyString::new(py, &first), value)
+            .map_err(de_err)?;
+        while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            let value = map.next_value_seed(self)?;
+            d.set_item(PyString::new(py, &k), value).map_err(de_err)?;
         }
-    })
+        Ok(d.into_any())
+    }
+}
+
+/// A JSON number literal as json.loads reads it: int(literal), or float(literal) for one with a
+/// fraction or exponent. Rust's f64 parsing is correctly rounded like Python's float(): the same
+/// bits for every literal, overflow to inf and -0.0 included.
+fn number_to_py<'py>(py: Python<'py>, lit: &str) -> PyResult<Bound<'py, PyAny>> {
+    if let Ok(i) = lit.parse::<i64>() {
+        Ok(i.into_pyobject(py)?.into_any())
+    } else if lit.contains(['.', 'e', 'E']) {
+        match lit.parse::<f64>() {
+            Ok(f) => Ok(PyFloat::new(py, f).into_any()),
+            Err(_) => py.get_type::<PyFloat>().call1((lit,)),
+        }
+    } else {
+        py.get_type::<PyInt>().call1((lit,))
+    }
 }

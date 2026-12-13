@@ -14,6 +14,7 @@ abi3 = ["pyo3/abi3-py311"]
 
 [dependencies]
 pyo3 = { version = "0.26", features = ["extension-module"] }
+serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 
 [profile.release]
