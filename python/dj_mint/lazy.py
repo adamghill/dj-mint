@@ -26,6 +26,7 @@ import threading
 import warnings
 from decimal import Decimal
 from itertools import chain
+from operator import attrgetter
 from typing import Any
 from uuid import UUID
 
@@ -34,6 +35,7 @@ from django.conf import settings
 from django.core.exceptions import EmptyResultSet, FieldDoesNotExist
 from django.db import connections
 from django.db.models import Field, FilteredRelation, Model, Prefetch, Q
+from django.db.models import lookups as django_lookups
 from django.db.models.constants import LOOKUP_SEP
 from django.db.models.expressions import (
     Col,
@@ -43,9 +45,12 @@ from django.db.models.expressions import (
     Subquery,
     Value,
 )
+from django.db.models.fields import CharField, IntegerField, TextField
+from django.db.models.fields import related_lookups as django_related_lookups
 from django.db.models.fields.json import JSONField
+from django.db.models.fields.related import ForeignKey
 from django.db.models.fields.reverse_related import ForeignObjectRel
-from django.db.models.lookups import In, IsNull
+from django.db.models.lookups import In, IsNull, YearLookup
 from django.db.models.query import (
     GET_ITERATOR_CHUNK_SIZE,
     MAX_GET_RESULTS,
@@ -64,7 +69,12 @@ from django.utils import timezone
 from ._djmint import convert_iter, fetch_convert, fetch_hydrate, hydrate_iter
 from .cache import LEFT_TO_DJANGO, MAX_SHAPES, SHAPE_CACHE, ShapeCache
 from .eligibility import fetch_mode
-from .execute import CompileCache, compile_fingerprint, detach_compiler, execute_native
+from .execute import (
+    CompileCache,
+    compile_fingerprint,
+    detach_compiler,
+    execute_rows,
+)
 from .iterables import (
     DEFAULT_FETCH_MODE,
     MintFlatValuesListIterable,
@@ -101,6 +111,7 @@ from .single import (
     stock_execute,
 )
 
+_SET_DICT = object.__setattr__
 _STOCK_FILTER = QuerySet.filter
 _STOCK_EXCLUDE = QuerySet.exclude
 _STOCK_ORDER_BY = QuerySet.order_by
@@ -154,6 +165,7 @@ def _forget_lazy_shapes(**_details):
     _ANN_SINGLE.clear()
     _ANN_PARAMS_MEMO.clear()
     _PARAMS_MEMO.clear()
+    _DETAIL_MEMO.clear()
     _PREFIX_MEMO.clear()
     _VFIELD_MEMO.clear()
 
@@ -488,11 +500,93 @@ def _spec_leaf(spec, col=None):
 _MISS: Any = object()  # sentinel; Any so narrowing on assignment does not pin `ent` to `object`
 _UNRESOLVED = "unresolved"
 
-# (model, name, type(value)) -> (struct, mode, related) | _UNRESOLVED.
+# (model, name, type(value)) -> (struct, mode, related, plain) | _UNRESOLVED.
 # The resolved spec structure is value-independent once the value's type is
 # fixed; per-value branches (In materialization, the None -> IsNull rewrite,
 # related-model/expression item scans) are re-applied on hit.
 _LEAF_MEMO = ShapeCache()
+
+# Lookups whose constructor, for a direct value and no transforms, only runs the lhs field's
+# get_prep_value() on the rhs (or on each item, for the In family) - Lookup.__init__,
+# Lookup.get_prep_lookup(), FieldGetDbPrepValueIterableMixin, IntegerFieldFloatRounding (a no-op
+# for int) and RelatedLookupMixin (get_normalized_value() is a no-op for a non-Model, non-tuple
+# value; then the target field's get_prep_value()). Exact classes only: a subclass, or a lookup a
+# project registers, may do anything.
+_PLAIN_LOOKUPS = frozenset(
+    cls
+    for name in (
+        "Exact",
+        "IExact",
+        "GreaterThan",
+        "GreaterThanOrEqual",
+        "LessThan",
+        "LessThanOrEqual",
+        "In",
+        "Contains",
+        "IContains",
+        "StartsWith",
+        "IStartsWith",
+        "EndsWith",
+        "IEndsWith",
+        "IntegerFieldExact",
+        "IntegerGreaterThan",
+        "IntegerGreaterThanOrEqual",
+        "IntegerLessThan",
+        "IntegerLessThanOrEqual",
+        "IntegerFieldIn",
+    )
+    if isinstance(cls := getattr(django_lookups, name, None), type)
+) | frozenset(
+    cls
+    for name in (
+        "RelatedExact",
+        "RelatedIn",
+        "RelatedGreaterThan",
+        "RelatedGreaterThanOrEqual",
+        "RelatedLessThan",
+        "RelatedLessThanOrEqual",
+    )
+    if isinstance(cls := getattr(django_related_lookups, name, None), type)
+)
+# The stock get_prep_value()/to_python() whose result for an exact int (integer fields: int())
+# or an exact str (text fields: returned as is) can't raise, warn or call anything else.
+_INT_PREP = IntegerField.get_prep_value
+_STR_PREP = (
+    CharField.get_prep_value,
+    CharField.to_python,
+    TextField.get_prep_value,
+    TextField.to_python,
+)
+_FIELD_PREP = Field.get_prep_value
+_FK_PREP = ForeignKey.get_prep_value
+
+
+def _plain_value_types(struct):
+    """The value types for which building this spec's lookup can't raise, warn or call user
+    code - so a memo hit can skip _spec_leaf()'s replay of stock's filter()-time validation.
+    Empty when that can't be proven: transforms, a lookup or a field that isn't stock's own."""
+    lookup_cls, col, transforms = struct[0], struct[1], struct[2]
+    if transforms or lookup_cls not in _PLAIN_LOOKUPS or Field.get_prep_value is not _FIELD_PREP:
+        return frozenset()
+    field = getattr(col, "output_field", None)
+    if not isinstance(field, Field):
+        return frozenset()
+    if field.is_relation:
+        # ForeignKey.get_prep_value() and RelatedLookupMixin both prepare with the target field.
+        if type(field).get_prep_value is not _FK_PREP:
+            return frozenset()
+        infos = field.path_infos
+        if len(infos) != 1 or len(infos[-1].target_fields) != 1:
+            return frozenset()
+        field = infos[-1].target_fields[-1]
+        if field.is_relation:
+            return frozenset()
+    cls = type(field)
+    if cls.get_prep_value is _INT_PREP:
+        return frozenset((int,))
+    if (cls.get_prep_value, cls.to_python) in (_STR_PREP[:2], _STR_PREP[2:]):
+        return frozenset((str,))
+    return frozenset()
 
 
 def _resolve_spec(model, name, value):
@@ -502,17 +596,17 @@ def _resolve_spec(model, name, value):
     if ent is _MISS:
         spec = _resolve_leaf(model, name, value)
         if spec is None:
-            _LEAF_MEMO[key] = _UNRESOLVED
+            _LEAF_MEMO.put(key, _UNRESOLVED)
             return None
         struct, spec_value = spec
         # spec_value differs from value for In materialization (an iterable
         # consumed into a list) and the None -> IsNull rewrite (True).
         mode = 0 if spec_value is value else (2 if spec_value is True else 1)
-        _LEAF_MEMO.put(key, (struct, mode, struct[6]))
+        _LEAF_MEMO.put(key, (struct, mode, struct[6], _plain_value_types(struct)))
         return spec
     if ent is _UNRESOLVED:
         return None
-    struct, mode, related = ent
+    struct, mode, related, plain = ent
     if mode == 2:
         return (struct, True)
     if mode == 1:
@@ -526,12 +620,20 @@ def _resolve_spec(model, name, value):
                 return None
             if related is not None and isinstance(v, Model) and not isinstance(v, related):
                 return None
-    elif related is not None and isinstance(value, Model) and not isinstance(value, related):
+            if type(v) not in plain:
+                plain = ()
+        if not plain or not issubclass(struct[0], In):
+            # A list rhs is only plain for the In family (Exact with a list prepares it whole).
+            _spec_leaf((struct, value))
+        return (struct, value)
+    if related is not None and isinstance(value, Model) and not isinstance(value, related):
         return None
     # Replay the lookup's __init__ validation (get_prep_lookup()): stock runs
     # it inside .filter() - unsaved related instances, uncoercible values and
-    # friends must raise there, not defer to evaluation.
-    _spec_leaf((struct, value))
+    # friends must raise there, not defer to evaluation. Skipped only where it
+    # provably can't raise, warn or call anything (_plain_value_types()).
+    if type(value) not in plain:
+        _spec_leaf((struct, value))
     return (struct, value)
 
 
@@ -565,7 +667,11 @@ def _snapshot(spec, value):
     struct, spec_value = spec
     if spec_value is not value or not isinstance(value, _CONTAINERS):
         return spec
-    if _spec_leaf(spec).rhs is value:
+    # Stock's In family always prepares a new list from a direct-value rhs
+    # (FieldGetDbPrepValueIterableMixin, RelatedIn): no need to build the lookup to find out.
+    if not (struct[0] in _PLAIN_LOOKUPS and issubclass(struct[0], In) and not struct[2]) and (
+        _spec_leaf(spec).rhs is value
+    ):
         return spec
     items = value.values() if isinstance(value, dict) else value
     if not all(isinstance(v, _SNAPSHOT_ELEMENTS) for v in items):
@@ -704,6 +810,70 @@ def _ops_sliced(ops):
     return low != 0 or high is not None
 
 
+# _base_is_clean()'s checks as one C-level attrgetter + tuple compare: the pristine values a
+# fresh QuerySet/Query carries. `==` against these is as strict as the truthiness tests it
+# replaces or stricter ({} for select_related, [] for select): a stricter miss only means stock.
+_QS_STATE = attrgetter(
+    "_iterable_class",
+    "_fields",
+    "_result_cache",
+    "_sticky_filter",
+    "_defer_next_filter",
+    "_prefetch_related_lookups",
+)
+_QS_PRISTINE = (ModelIterable, None, None, False, False, ())
+_QUERY_STATE = attrgetter(
+    "default_cols",
+    "select",
+    "group_by",
+    "order_by",
+    "low_mark",
+    "high_mark",
+    "distinct",
+    "distinct_fields",
+    "select_for_update",
+    "select_related",
+    "values_select",
+    "selected",
+    "annotations",
+    "annotation_select_mask",
+    "combinator",
+    "extra",
+    "extra_tables",
+    "extra_order_by",
+    "deferred_loading",
+    "explain_info",
+    "default_ordering",
+    "standard_ordering",
+    "_filtered_relations",
+)
+_QUERY_PRISTINE = (
+    True,
+    (),
+    None,
+    (),
+    0,
+    None,
+    False,
+    (),
+    False,
+    False,
+    (),
+    None,
+    {},
+    None,
+    None,
+    {},
+    (),
+    (),
+    (frozenset(), True),
+    None,
+    True,
+    True,
+    {},
+)
+
+
 def _base_is_clean(qs):
     """Whether a plain queryset is a valid lazy-chain base.
 
@@ -714,43 +884,17 @@ def _base_is_clean(qs):
     stock."""
     if (
         type(qs) is not QuerySet
-        or qs._iterable_class is not ModelIterable
-        or qs._fields is not None
-        or qs._result_cache is not None
-        or qs._sticky_filter
-        or qs._defer_next_filter
-        or qs._prefetch_related_lookups
+        or _QS_STATE(qs) != _QS_PRISTINE
         or not getattr(qs, "_cloning_enabled", True)
     ):
         return False
     q = qs.query
+    where = q.where
     return (
-        type(q.where) is WhereNode
-        and not q.where.children
-        and not q.where.negated
-        and q.default_cols
-        and not q.select
-        and q.group_by is None
-        and not q.order_by
-        and q.low_mark == 0
-        and q.high_mark is None
-        and not q.distinct
-        and not q.distinct_fields
-        and not q.select_for_update
-        and not q.select_related
-        and not q.values_select
-        and q.selected is None
-        and not q.annotations
-        and q.annotation_select_mask is None
-        and q.combinator is None
-        and not q.extra
-        and not q.extra_tables
-        and not q.extra_order_by
-        and q.deferred_loading == (frozenset(), True)
-        and q.explain_info is None
-        and q.default_ordering
-        and q.standard_ordering
-        and not q._filtered_relations
+        type(where) is WhereNode
+        and not where.children
+        and not where.negated
+        and _QUERY_STATE(q) == _QUERY_PRISTINE
     )
 
 
@@ -1119,16 +1263,31 @@ _BUILD_MEMO = ShapeCache()
 _ANN_PARAMS_MEMO = ShapeCache()
 
 
+# (struct, db alias, exact value key) -> _spec_detail(). The detail is a pure function of the
+# lookup class, the lhs output field, the raw value (get_prep_value() classification) and the
+# backend's integer ranges; the value key is exact (_param_vkey), so values that merely compare
+# equal (1 / 1.0 / True) never share a detail.
+_DETAIL_MEMO = ShapeCache()
+
+
 def _spec_detail(struct, value, connection):
     """leaf_sig()'s detail for a spec: the same (lookup class, lhs output
     field, rhs) inputs, without constructing the leaf - plus the None-in-rhs
     flag _leaf_clause()'s negated-In sibling rule keys on (dedupe drops
     Nones, so the bare detail can't distinguish in=[1] from in=[1,None])."""
+    try:
+        dkey = (struct, connection.alias, _param_vkey(value))
+        detail = _DETAIL_MEMO.get(dkey, _MISS)
+    except TypeError:
+        dkey = None
+        detail = _MISS
+    if detail is not _MISS:
+        return detail
     detail = lookup_detail(struct[0], struct[5], value, connection, prepped=False)
-    if detail is BAD_DETAIL:
-        return BAD_DETAIL
-    if detail and detail[0] == "in" and any(v is None for v in value):
-        return (*detail, True)
+    if detail is not BAD_DETAIL and detail and detail[0] == "in" and any(v is None for v in value):
+        detail = (*detail, True)
+    if dkey is not None:
+        _DETAIL_MEMO.put(dkey, detail)
     return detail
 
 
@@ -1394,22 +1553,46 @@ def _exact_expr_key(obj):
     return _param_vkey(obj)
 
 
+# Lookup modules whose lookups, on a bare column with no transforms, never read the current
+# timezone (only transforms - Extract/Trunc - and YearLookup's bounds do; YearLookup always sits
+# on an Extract transform, and is excluded by name besides).
+_TZ_FREE_MODULES = frozenset(
+    ("django.db.models.lookups", "django.db.models.fields.related_lookups")
+)
+
+
+def _tz_free(struct):
+    """Whether a leaf's params can't depend on the current timezone: a plain column, no
+    transforms, one of Django's own lookups (not YearLookup)."""
+    lookup_cls = struct[0]
+    return (
+        not struct[2]
+        and type(struct[1]) is Col
+        and lookup_cls.__module__ in _TZ_FREE_MODULES
+        and not issubclass(lookup_cls, YearLookup)
+    )
+
+
 def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
     """extract_params() over freshly re-instantiated leaf objects - a leaf
     must not be re-processed (process_rhs() can mutate rhs, e.g. UUID
-    lookups wrap it in another Replace() every call). compiler must already
-    be a throwaway copy; params for (spec, db, value) triples are memoized
-    so repeat evals skip the compile entirely. ann_exprs are the resolved
-    annotation_select exprs in emission order - as_sql() emits their
-    select-clause params before the where tree's."""
-    compiler.connection = connection
+    lookups wrap it in another Replace() every call). params for
+    (spec, db, value) triples are memoized so repeat evals skip the compile
+    entirely; `compiler` (shared, possibly bound to another thread's
+    connection) is copied only when something has to be compiled. ann_exprs
+    are the resolved annotation_select exprs in emission order - as_sql()
+    emits their select-clause params before the where tree's."""
+    work = None
     # Extract/Trunc transforms emit the *current* timezone's name as a
     # param (datetime_extract_sql/_convert_tznames_to_sql); params computed
-    # under one timezone would otherwise be served under another.
-    tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
+    # under one timezone would otherwise be served under another. Asked for only
+    # when a leaf (or any annotation) could depend on it.
+    tzname: Any = _MISS
     params: list = []
     ent: Any
     for expr in ann_exprs:
+        if tzname is _MISS:
+            tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
         # ann_exprs are the memoized built entry's own expr objects - their
         # params are a pure function of (expr, db, tz), so compile once.
         try:
@@ -1419,23 +1602,35 @@ def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
             akey = None
             ent = _MISS
         if ent is _MISS:
-            _, ps = compiler.compile(expr)
+            if work is None:
+                work = copy.copy(compiler)
+                work.connection = connection
+            _, ps = work.compile(expr)
             ent = tuple(ps)
             if akey is not None:
                 _ANN_PARAMS_MEMO.put(akey, ent)
         params.extend(ent)
     for spec in leaf_specs:
         struct, value = spec
+        if _tz_free(struct):
+            tz = None
+        else:
+            if tzname is _MISS:
+                tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
+            tz = tzname
         try:
-            vkey = (struct, db, tzname, _param_vkey(value))
+            vkey = (struct, db, tz, _param_vkey(value))
             ent = _PARAMS_MEMO.get(vkey, _MISS)
         except TypeError:
             vkey = None
             ent = _MISS
         if ent is _MISS:
+            if work is None:
+                work = copy.copy(compiler)
+                work.connection = connection
             leaf = _spec_leaf(spec)
             try:
-                _, ent = compiler.compile(leaf)
+                _, ent = work.compile(leaf)
             except EmptyResultSet:
                 ent = _PARAMS_EMPTY
             else:
@@ -1499,7 +1694,7 @@ def _fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
         keys, plan, compiler, compiled = planned
         spec = ("values", vkeys[0], keys)
     try:
-        params = _lazy_params(leafs, copy.copy(compiler), connection, connection.alias, ann_exprs)
+        params = _lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
     except EmptyResultSet:
         params = UNEXTRACTABLE
     if params is UNEXTRACTABLE or not same_values(list(compiled[1]), params):
@@ -1580,25 +1775,20 @@ def _lazy_rows(lqs):
     sql, spec, plan, compiler = entry
     if sql is None:
         return []
-    compiler = copy.copy(compiler)
     try:
         params = _lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
     except EmptyResultSet:
         return []
-    if isinstance(spec, tuple) and spec[0] == "values":
-        return fetch_convert(
-            spec[1],
-            spec[2],
-            plan.native,
-            plan.helpers,
-            execute_native(compiler, (sql, tuple(params)), False, GET_ITERATOR_CHUNK_SIZE),
-        )
-    objs = fetch_hydrate(
-        spec,
-        plan.native,
-        plan.helpers,
-        execute_native(compiler, (sql, tuple(params)), False, GET_ITERATOR_CHUNK_SIZE),
+    rows = execute_rows(
+        connection,
+        (sql, tuple(params)),
+        False,
+        GET_ITERATOR_CHUNK_SIZE,
+        compiler.col_count if compiler.has_extra_select else None,
     )
+    if isinstance(spec, tuple) and spec[0] == "values":
+        return fetch_convert(spec[1], spec[2], plan.native, plan.helpers, rows)
+    objs = fetch_hydrate(spec, plan.native, plan.helpers, rows)
     if lqs._fetch_mode is not DEFAULT_FETCH_MODE and _tracks_peers(lqs):
         finish_rows(objs, [], None)
     return objs
@@ -1613,12 +1803,12 @@ def _lazy_iter(lqs, db, chunk_size):
     sql, spec, plan, compiler = entry
     if sql is None:
         return iter(())
-    compiler = copy.copy(compiler)
     try:
         params = _lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
     except EmptyResultSet:
         return iter(())
     compiled = (sql, tuple(params))
+    col_count = compiler.col_count if compiler.has_extra_select else None
     peers = [] if lqs._fetch_mode is not DEFAULT_FETCH_MODE and _tracks_peers(lqs) else None
 
     def gen():
@@ -1628,7 +1818,7 @@ def _lazy_iter(lqs, db, chunk_size):
             # RowIter.drop() can't touch Python during teardown.
             if isinstance(spec, tuple) and spec[0] == "values":
                 it = convert_iter(
-                    execute_native(compiler, compiled, True, chunk_size),
+                    execute_rows(connection, compiled, True, chunk_size, col_count),
                     spec[1],
                     spec[2],
                     plan.native,
@@ -1636,7 +1826,7 @@ def _lazy_iter(lqs, db, chunk_size):
                 )
             else:
                 it = hydrate_iter(
-                    execute_native(compiler, compiled, True, chunk_size),
+                    execute_rows(connection, compiled, True, chunk_size, col_count),
                     spec,
                     plan.native,
                     plan.helpers,
@@ -1654,14 +1844,14 @@ def _lazy_iter(lqs, db, chunk_size):
                     spec[2],
                     plan.native,
                     plan.helpers,
-                    execute_native(compiler, compiled, True, chunk_size),
+                    execute_rows(connection, compiled, True, chunk_size, col_count),
                 )
             else:
                 objs = fetch_hydrate(
                     spec,
                     plan.native,
                     plan.helpers,
-                    execute_native(compiler, compiled, True, chunk_size),
+                    execute_rows(connection, compiled, True, chunk_size, col_count),
                 )
                 yield from objs if peers is None else finished_rows(objs, peers, None)
 
@@ -1669,13 +1859,13 @@ def _lazy_iter(lqs, db, chunk_size):
 
 
 # Bare per-(model, db) compilers for process_rhs() on lazily-built leaves
-# when no compiled plan exists yet (count/exists hits). _lazy_params callers
-# pass a copy; the cached instance itself stays unbound.
+# when no compiled plan exists yet (count/exists hits). _lazy_params() copies
+# it before compiling anything; the cached instance itself stays unbound.
 _PARAM_COMPILERS = {}
 
-# (db, expr values) -> the literal-prefix params exists() prepends
+# (db, exact expr keys) -> the literal-prefix params exists() prepends
 # (Value(1) -> (1,)); count()'s empty prefix must not collide with it.
-_PREFIX_MEMO = {}
+_PREFIX_MEMO = ShapeCache(kind="memos")
 
 
 def _param_compiler(model, db):
@@ -1688,14 +1878,20 @@ def _param_compiler(model, db):
 def _single_params(prefix_exprs, leafs, model, db, connection):
     """prefix params (exists()'s Value(1)) + leaf params, memoized per
     (db, exprs) / (struct, db, value) respectively."""
-    pkey = (db, tuple(getattr(e, "value", e) for e in prefix_exprs))
-    prefix = _PREFIX_MEMO.get(pkey, _MISS)
+    try:
+        # Exact keys (exists()'s Value(1) today): `==` would let Value(1.0) share Value(1)'s slot.
+        pkey = (db, tuple(_exact_expr_key(e) for e in prefix_exprs))
+        prefix = _PREFIX_MEMO.get(pkey, _MISS)
+    except TypeError:
+        pkey = None
+        prefix = _MISS
     if prefix is _MISS:
-        prefix = _PREFIX_MEMO[pkey] = prefix_params(prefix_exprs, connection)
+        prefix = prefix_params(prefix_exprs, connection)
+        if pkey is not None:
+            _PREFIX_MEMO.put(pkey, prefix)
     if prefix is UNEXTRACTABLE:
         return UNEXTRACTABLE
-    compiler = copy.copy(_param_compiler(model, db))
-    return prefix + _lazy_params(leafs, compiler, connection, db)
+    return prefix + _lazy_params(leafs, _param_compiler(model, db), connection, db)
 
 
 def _realize_pinned(lqs, db, pins):
@@ -1933,26 +2129,32 @@ class LazyQuerySet(QuerySet):
             elif op[0] == "values_list":
                 fields = op[1]
                 iterable_class = FlatValuesListIterable if op[2] else ValuesListIterable
-        self.__dict__.update(
-            _lazy_base=base,
-            _lazy_ops=ops,
-            _lazy_built=None,
-            _lazy_query=None,
-            _realized=None,
-            model=base.model,
-            _db=base._db,
-            _hints=base._hints,
-            _result_cache=None,
-            _sticky_filter=getattr(base, "_sticky_filter", False),
-            _for_write=base._for_write,
-            _cloning_enabled=getattr(base, "_cloning_enabled", True),
-            _defer_next_filter=getattr(base, "_defer_next_filter", False),
-            _prefetch_related_lookups=prefetch,
-            _prefetch_done=False,
-            _known_related_objects=getattr(base, "_known_related_objects", {}),
-            _iterable_class=iterable_class,
-            _fields=fields,
-            _fetch_mode=getattr(base, "_fetch_mode", None),
+        # A fresh instance's __dict__ is empty: replace it outright (object.__setattr__ skips
+        # the override).
+        _SET_DICT(
+            self,
+            "__dict__",
+            {
+                "_lazy_base": base,
+                "_lazy_ops": ops,
+                "_lazy_built": None,
+                "_lazy_query": None,
+                "_realized": None,
+                "model": base.model,
+                "_db": base._db,
+                "_hints": base._hints,
+                "_result_cache": None,
+                "_sticky_filter": getattr(base, "_sticky_filter", False),
+                "_for_write": base._for_write,
+                "_cloning_enabled": getattr(base, "_cloning_enabled", True),
+                "_defer_next_filter": getattr(base, "_defer_next_filter", False),
+                "_prefetch_related_lookups": prefetch,
+                "_prefetch_done": False,
+                "_known_related_objects": getattr(base, "_known_related_objects", {}),
+                "_iterable_class": iterable_class,
+                "_fields": fields,
+                "_fetch_mode": getattr(base, "_fetch_mode", None),
+            },
         )
 
     # Query-set state _realize() copies onto the realized qs. If the realize
@@ -2392,15 +2594,38 @@ def _norm_q(q):
     return clone
 
 
-def _lazy_or_stock(qs, kind, stock, args, kwargs):
+# Exact types that are neither subqueries nor iterators: the per-value checks below skip them.
+_PLAIN_RHS = frozenset(
+    (
+        int,
+        str,
+        bool,
+        float,
+        type(None),
+        list,
+        tuple,
+        Decimal,
+        UUID,
+        datetime.date,
+        datetime.datetime,
+    )
+)
+
+
+def _lazy_or_stock(qs, kind, stock, args, kwargs, base_checked=False):
     # A subquery value (OuterRef, a queryset for __in, Exists/Subquery) never records: skip the
     # resolution attempt. isinstance only - probing a LazyQuerySet would realize it. Inline loops:
     # this runs on every filter().
     subquery = False
+    iterators = False
     for v in kwargs.values():
+        if type(v) in _PLAIN_RHS:
+            continue
         if isinstance(v, _SUBQUERY_TYPES):
             subquery = True
             break
+        if not iterators and _is_iterator(v):
+            iterators = True
     else:
         for a in args:
             if isinstance(a, _SUBQUERY_TYPES):
@@ -2427,7 +2652,7 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
     else:
         if not getattr(qs, "_cloning_enabled", True) or subquery:
             return stock(qs, *args, **kwargs)
-        if not _base_is_clean(qs):
+        if not base_checked and not _base_is_clean(qs):
             # Nothing can record on this base: stock does its own validation (same raises,
             # slice check included), so skip resolving the kwargs.
             return stock(qs, *args, **kwargs)
@@ -2439,7 +2664,7 @@ def _lazy_or_stock(qs, kind, stock, args, kwargs):
     # Materialize iterator rhs before resolution: spec probes (In, Range and
     # friends iterate the rhs in their ctor) would otherwise leave exhausted
     # iterators for the stock fallback or the recorded op's replay.
-    if kwargs and any(_is_iterator(v) for v in kwargs.values()):
+    if iterators:
         kwargs = {name: list(v) if _is_iterator(v) else v for name, v in kwargs.items()}
     if args:
         args = tuple(_norm_q(a) if isinstance(a, Q) else a for a in args)
@@ -2889,13 +3114,15 @@ def _lazy_get_clone(qs, args, kwargs):
             return None
     elif not _base_is_clean(qs):
         return None
-    clone = qs.filter(*args, **kwargs)
+    clone = _lazy_or_stock(qs, "filter", _STOCK_FILTER, args, kwargs, base_checked=True)
     if not isinstance(clone, LazyQuerySet) or clone._realized is not None:
         return None
-    clone = clone.order_by()
-    if not isinstance(clone, LazyQuerySet) or clone._realized is not None:
-        return None
-    return clone[:MAX_GET_RESULTS]
+    # .order_by()[:MAX_GET_RESULTS] on the recorded chain, as one queryset: the same two ops
+    # mint_order_by() (no fields always records) and __getitem__ append.
+    return LazyQuerySet(
+        clone._lazy_base,
+        clone._lazy_ops + (("order_by", ()), ("slice", None, MAX_GET_RESULTS)),
+    )
 
 
 def mint_get(self, *args, **kwargs):

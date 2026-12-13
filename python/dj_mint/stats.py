@@ -27,6 +27,8 @@ def stats():
             lazy._BUILD_MEMO,
             lazy._ANN_PARAMS_MEMO,
             lazy._PARAMS_MEMO,
+            lazy._DETAIL_MEMO,
+            lazy._PREFIX_MEMO,
         )
     )
     entries = list(SHAPE_CACHE.values())

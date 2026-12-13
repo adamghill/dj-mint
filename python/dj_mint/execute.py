@@ -222,7 +222,18 @@ def execute_native(compiler, compiled, chunked_fetch, chunk_size):
     iterable's lazy chunked-read path still uses execute_compiled() - chunked
     here is only for reads that materialise fully anyway (like _fetch_all()).
     """
-    connection = compiler.connection
+    return execute_rows(
+        compiler.connection,
+        compiled,
+        chunked_fetch,
+        chunk_size,
+        compiler.col_count if compiler.has_extra_select else None,
+    )
+
+
+def execute_rows(connection, compiled, chunked_fetch, chunk_size, col_count):
+    """execute_native() given the three things it reads from a compiler: the lazy hit path keeps
+    them (the thread's connection, col_count) without copying a shared, detached compiler."""
     cursor = connection.chunked_cursor() if chunked_fetch else connection.cursor()
     try:
         # as_sql() hands back tuple params; keep that convention so captured
@@ -235,7 +246,6 @@ def execute_native(compiler, compiled, chunked_fetch, chunk_size):
         except DatabaseError:
             raise e from None
         raise
-    col_count = compiler.col_count if compiler.has_extra_select else None
     return cursor, chunk_size, connection.features.empty_fetchmany_value, col_count
 
 
