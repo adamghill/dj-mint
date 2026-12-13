@@ -80,6 +80,11 @@ pub(crate) struct ModelNode {
     pub(crate) keys: Vec<Py<PyString>>,
     pub(crate) cols: Vec<usize>,
     pub(crate) state_cls: Py<PyType>,
+    /// The state class reads `fields_cache` through Django's own
+    /// `ModelStateFieldsCacheDescriptor` (`ModelState` itself, or a subclass that doesn't
+    /// override it): the builders may then create the dict in the state's `__dict__` directly,
+    /// which is all that descriptor does.
+    pub(crate) plain_fields_cache: bool,
     pub(crate) state_proto: Py<PyDict>,
     // Applied with setattr after _state, exactly like ModelIterable's annotation loop.
     pub(crate) extras: Vec<(Py<PyString>, usize)>,
@@ -107,6 +112,7 @@ impl ModelNode {
             model: raw.model.unbind(),
             keys: intern_all(&raw.attnames),
             cols: raw.cols,
+            plain_fields_cache: plain_fields_cache(&raw.state_cls),
             state_cls: raw.state_cls.unbind(),
             state_proto: raw.state_proto.unbind(),
             extras: raw
@@ -121,6 +127,20 @@ impl ModelNode {
                 .collect::<PyResult<_>>()?,
         })
     }
+}
+
+fn plain_fields_cache(state_cls: &Bound<'_, PyType>) -> bool {
+    let py = state_cls.py();
+    let Ok(descriptor_cls) = py
+        .import("django.db.models.base")
+        .and_then(|m| m.getattr("ModelStateFieldsCacheDescriptor"))
+    else {
+        return false;
+    };
+    // Class attribute access calls __get__(None, cls), which returns the descriptor itself.
+    state_cls
+        .getattr("fields_cache")
+        .is_ok_and(|d| d.get_type().is(&descriptor_cls))
 }
 
 impl Related {
