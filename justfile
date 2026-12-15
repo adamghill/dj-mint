@@ -27,25 +27,37 @@ test-postgres DB="benchdb":
 test-matrix:
     uv run nox -s tests
 
-# Run Django's own test suite under dj_mint (clones the matching django
-# source once into .cache/; ARGS = modules, empty = full suite)
+# Django release series the library supports; `test-django-suite-all` runs each one
+django_series := "5.2 6.0 6.1"
+
+# Tests the release installed in .venv (or in $SUITE_PY's venv). Its source is cloned into .cache/
+# once, from a local Django checkout at $DJANGO_SRC if set, otherwise from GitHub.
+# Run Django's own test suite under dj_mint (ARGS = modules, empty = full suite)
 test-django-suite *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
     ROOT="{{ justfile_directory() }}"
-    VERSION=$(uv run python -c "import django; print(django.get_version())")
+    [ -n "${SUITE_PY:-}" ] || uv sync -q
+    PY="${SUITE_PY:-$ROOT/.venv/bin/python}"
+    VERSION=$("$PY" -c "import django; print(django.get_version())")
     SRC="$ROOT/.cache/django-$VERSION"
     if [ ! -d "$SRC/tests" ]; then
-      git clone --depth 1 --branch "$VERSION" https://github.com/django/django "$SRC"
+      if [ -n "${DJANGO_SRC:-}" ] && [ -d "$DJANGO_SRC/.git" ]; then
+        git -C "$DJANGO_SRC" rev-parse -q --verify "refs/tags/$VERSION" >/dev/null \
+          || git -C "$DJANGO_SRC" fetch --quiet origin tag "$VERSION"
+        git clone --quiet --depth 1 --branch "$VERSION" "file://$DJANGO_SRC" "$SRC"
+      else
+        git clone --depth 1 --branch "$VERSION" https://github.com/django/django "$SRC"
+      fi
     fi
     cp "$ROOT/ci/djmint_sqlite.py" "$SRC/tests/"
     # The suite's optional deps (black, docutils, ...); a missing one shows
     # up as errors on both sides of the diff, so install failures are
     # tolerated - same as CI.
-    uv pip install -r "$SRC/tests/requirements/py3.txt" || true
+    uv pip install -q --python "$PY" -r "$SRC/tests/requirements/py3.txt" || true
     cd "$SRC/tests"
     set +e
-    uv run --project "$ROOT" python runtests.py \
+    "$PY" runtests.py \
       --settings=djmint_sqlite --noinput {{ ARGS }} 2>&1 | tee mint.log
     MINT=${PIPESTATUS[0]}
     set -e
@@ -56,11 +68,32 @@ test-django-suite *ARGS:
       exit 1
     fi
     echo "--- failures found; running stock baseline ---"
-    uv run --project "$ROOT" python runtests.py \
+    "$PY" runtests.py \
       --settings=test_sqlite --noinput {{ ARGS }} 2>&1 | tee baseline.log
     echo "baseline runtests exit=${PIPESTATUS[0]}"
-    uv run --project "$ROOT" python "$ROOT/ci/compare_django_suite.py" \
+    "$PY" "$ROOT/ci/compare_django_suite.py" \
       baseline.log mint.log "$ROOT/ci/django_suite_allow.txt"
+
+# Each series gets its own venv under .cache/, with that series' latest release.
+# Run Django's own test suite on every series in django_series (ARGS = modules)
+test-django-suite-all *ARGS:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    ROOT="{{ justfile_directory() }}"
+    FAILED=()
+    for SERIES in {{ django_series }}; do
+      VENV="$ROOT/.cache/venv-django-$SERIES"
+      echo "=== Django $SERIES ==="
+      [ -x "$VENV/bin/python" ] || uv venv -q --python "$ROOT/.venv/bin/python" "$VENV"
+      if ! uv pip install -q --python "$VENV/bin/python" --upgrade \
+          -e "$ROOT" "django~=$SERIES.0" tblib; then
+        FAILED+=("$SERIES (install)"); continue
+      fi
+      SUITE_PY="$VENV/bin/python" just --justfile "{{ justfile() }}" test-django-suite {{ ARGS }} \
+        || FAILED+=("$SERIES")
+    done
+    if [ ${#FAILED[@]} -gt 0 ]; then echo "FAILED: ${FAILED[*]}" >&2; exit 1; fi
+    echo "all passed: {{ django_series }}"
 
 # Run the benchmark suite
 bench *ARGS:
