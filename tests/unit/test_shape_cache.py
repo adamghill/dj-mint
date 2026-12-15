@@ -805,7 +805,7 @@ def test_annotated_count_and_exists_have_own_shapes(monkeypatch):
         assert Author.objects.annotate(n=Count("books")).count() == expected
         assert Author.objects.annotate(n=Count("books")).exists() is True
     sqls = [q["sql"].lower() for q in ctx.captured_queries]
-    assert all("group by" in sql or "select count" in sql and "select" in sql for sql in sqls)
+    assert all("group by" in sql or ("select count" in sql and "select" in sql) for sql in sqls)
     assert any("group by" in sql for sql in sqls)
     assert len(calls) == 2  # each distinct annotated shape compiled once
 
@@ -1025,7 +1025,7 @@ def test_masked_field_annotation_allowed():
         expected = list(Book.objects.values("author").annotate(pages=Count("pk")))
     assert list(Book.objects.values("author").annotate(pages=Count("pk"))) == expected
     # ...while an alias colliding with a SELECTED field still raises.
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="conflicts with a field"):
         Book.objects.values("author").annotate(author=Count("pk"))
 
 

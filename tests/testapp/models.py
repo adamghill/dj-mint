@@ -167,7 +167,7 @@ class SlugPage(models.Model):
 
 # Postgres-only column types. Defined only on Postgres runs (DJ_MINT_TEST_DB=postgres:NAME) so
 # SQLite runs - and installs without psycopg - never import django.contrib.postgres.
-from testapp.settings import is_postgres  # noqa: E402
+from testapp.settings import is_postgres
 
 if is_postgres():
     from django.contrib.postgres.fields import ArrayField, HStoreField

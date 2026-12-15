@@ -8,7 +8,7 @@ Exit 0 = clean; 1 = mint has failures stock doesn't.
 import re
 import sys
 
-LINE = re.compile(r"^(?:FAIL|ERROR): \S+ \((\S+)\)", re.M)
+LINE = re.compile(r"^(?:FAIL|ERROR): \S+ \((\S+)\)", re.MULTILINE)
 
 
 def failures(path):
@@ -22,10 +22,11 @@ baseline = failures(sys.argv[1])
 mint = failures(sys.argv[2])
 allow = set()
 try:
-    for line in open(sys.argv[3]):
-        line = line.strip()
-        if line and not line.startswith("#"):
-            allow.add(line)
+    with open(sys.argv[3]) as f:
+        for raw in f:
+            line = raw.strip()
+            if line and not line.startswith("#"):
+                allow.add(line)
 except FileNotFoundError:
     pass
 
@@ -39,7 +40,11 @@ if baseline is None:
 new = sorted(mint - baseline - allow)
 print(f"mint failures: {len(mint)}, baseline failures: {len(baseline)}, allowed: {len(allow)}")
 if mint:
-    print("mint-only failures not in baseline/allowlist:" if new else "mint failures all in baseline/allowlist")
+    print(
+        "mint-only failures not in baseline/allowlist:"
+        if new
+        else "mint failures all in baseline/allowlist"
+    )
 for name in new:
     print(f"  {name}")
 sys.exit(1 if new else 0)

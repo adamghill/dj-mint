@@ -20,10 +20,10 @@ from testapp.settings import configure, drop_leftover_tables
 
 configure(["testapp"])  # NOT dj_mint: patch explicitly per test
 
-from django.db import connection  # noqa: E402
+from django.db import connection
 
-import dj_mint  # noqa: E402
-from testapp.models import Author, Book, Tag  # noqa: E402
+import dj_mint
+from testapp.models import Author, Book, Tag
 
 N_BOOKS = 2000
 

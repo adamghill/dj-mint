@@ -134,13 +134,13 @@ bench-djox *ARGS:
 
 # Lint Python
 lint:
-    uv run ruff check python tests
-    uv run ruff format --check python tests
+    uv run ruff check python tests ci
+    uv run ruff format --check python tests ci
 
 # Format Python
 fmt:
-    uv run ruff format python tests
-    uv run ruff check --fix python tests
+    uv run ruff format python tests ci
+    uv run ruff check --fix python tests ci
 
 # Check types
 type *ARGS="python":

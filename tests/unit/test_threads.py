@@ -98,7 +98,7 @@ def run_threads(work, n=THREADS):
         try:
             barrier.wait()
             work(i)
-        except BaseException as e:  # noqa: BLE001 - reported to the main thread
+        except BaseException as e:
             errors.append(repr(e))
         finally:
             connections.close_all()

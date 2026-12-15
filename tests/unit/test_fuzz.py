@@ -213,7 +213,7 @@ def test_timezone_changes_do_not_leak_between_chains(zone):
 
 
 @pytest.mark.parametrize("use_tz", [True, False])
-def test_use_tz_toggle_mid_process(use_tz, settings=None):
+def test_use_tz_toggle_mid_process(use_tz):
     """Flipping USE_TZ between queries (setting_changed) must invalidate plans/shapes."""
     from django.test import override_settings
 
@@ -294,7 +294,7 @@ def test_exact_expr_key_distinguishes_equal_literals():
 
     from dj_mint.lazy import _exact_expr_key
 
-    exprs = [Value(1), Value(1.0), Value(True), Value(D("1")), Value(D("1.0")), Value("1")]
+    exprs = [Value(1), Value(1.0), Value(True), Value(D(1)), Value(D("1.0")), Value("1")]
     assert len({_exact_expr_key(e) for e in exprs}) == len(exprs)
     assert _exact_expr_key(F("pages") + 1) == _exact_expr_key(F("pages") + 1)
     assert _exact_expr_key(F("pages") + 1) != _exact_expr_key(F("pages") + 1.0)

@@ -32,7 +32,7 @@ PAIRS = {
 def _threshold(first, second, kind):
     """A threshold at which stock gives the two chains different answers."""
     with stock():
-        for t in range(0, 60):
+        for t in range(60):
             a, b = (getattr(make(t), kind)() for make in (first, second))
             if a != b:
                 return t
