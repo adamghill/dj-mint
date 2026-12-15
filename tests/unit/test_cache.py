@@ -47,7 +47,7 @@ def test_same_values_compares_state_for_identity_equal_objects():
     from dj_mint.shape import same_values
 
     class Wrapper:  # identity equality, like psycopg.types.json.Jsonb
-        __slots__ = ("obj", "dumps")
+        __slots__ = ("dumps", "obj")
 
         def __init__(self, obj):
             self.obj, self.dumps = obj, repr

@@ -35,7 +35,6 @@ def fresh():
     set_admission(second_sight=True)  # production's admission (conftest defaults to first use)
     SHAPE_CACHE.clear()
     lazy._forget_lazy_shapes()
-    yield
 
 
 @pytest.fixture

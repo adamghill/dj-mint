@@ -70,7 +70,7 @@ def run(fn):
     if isinstance(result, type):  # outcome() reduces exceptions to their class
         try:
             fn()
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             return (type(e).__name__, str(e))
     return describe(result)
 

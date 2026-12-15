@@ -33,16 +33,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/ -> `testapp`
 
-from testapp.settings import configure  # noqa: E402
+from testapp.settings import configure
 
 configure(["testapp"])  # NOT dj_mint: install()/uninstall() are toggled per measurement
 
-import django  # noqa: E402
-from django.db import connection, transaction  # noqa: E402
-from django.db.models import F, OuterRef, Subquery, Sum  # noqa: E402
+import django
+from django.db import connection, transaction
+from django.db.models import F, OuterRef, Subquery, Sum
 
-import dj_mint  # noqa: E402
-from testapp.models import Author, Book, Tag  # noqa: E402
+import dj_mint
+from testapp.models import Author, Book, Tag
 
 SIZES = (1, 10, 100, 1000, 10000)
 QUICK_SIZES = (1, 10, 100, 1000)

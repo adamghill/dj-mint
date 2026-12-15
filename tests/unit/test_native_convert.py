@@ -234,12 +234,12 @@ def test_helper_mutating_list_row():
 )
 def test_plan_validated_before_rows(ops, helpers):
     # rows=[] proves these fail at parse time, not when a cell is converted
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"^(unknown op|op -?\d+ refers to a missing helper)"):
         convert_rows(1, [], [], ops, helpers)
 
 
 def test_unknown_kind_raises():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="unknown kind 9"):
         convert_rows(9, [], [], [0], [])
 
 

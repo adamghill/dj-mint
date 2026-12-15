@@ -1870,25 +1870,24 @@ def _lazy_iter(lqs, db, chunk_size):
                 yield from it if peers is None else finished_rows(it, peers, None)
             finally:
                 it.close()
+        # No chunked reads: stock still asks for the chunked cursor (a server-side cursor on
+        # Postgres) and then fetches everything - so does execute_native(chunked=True).
+        elif isinstance(spec, tuple) and spec[0] == "values":
+            yield from fetch_convert(
+                spec[1],
+                spec[2],
+                plan.native,
+                plan.helpers,
+                execute_rows(connection, compiled, True, chunk_size, col_count),
+            )
         else:
-            # No chunked reads: stock still asks for the chunked cursor (a server-side cursor on
-            # Postgres) and then fetches everything - so does execute_native(chunked=True).
-            if isinstance(spec, tuple) and spec[0] == "values":
-                yield from fetch_convert(
-                    spec[1],
-                    spec[2],
-                    plan.native,
-                    plan.helpers,
-                    execute_rows(connection, compiled, True, chunk_size, col_count),
-                )
-            else:
-                objs = fetch_hydrate(
-                    spec,
-                    plan.native,
-                    plan.helpers,
-                    execute_rows(connection, compiled, True, chunk_size, col_count),
-                )
-                yield from objs if peers is None else finished_rows(objs, peers, None)
+            objs = fetch_hydrate(
+                spec,
+                plan.native,
+                plan.helpers,
+                execute_rows(connection, compiled, True, chunk_size, col_count),
+            )
+            yield from objs if peers is None else finished_rows(objs, peers, None)
 
     return gen()
 
@@ -2846,8 +2845,8 @@ def _expr_key(expr):
         return BAD_DETAIL
 
 
-# (model, prior aliases+expr keys, new aliases+expr keys, select) ->
-# exception | None: add_annotation()'s resolve_expression() raises at
+# Keyed on (model, prior aliases+expr keys, new aliases+expr keys, select), holding
+# the exception or None: add_annotation()'s resolve_expression() raises at
 # .annotate() call time (bad F refs, aggregate-in-aggregate, unresolvable
 # names), so replaying it on a scratch Query reproduces the exact raises.
 _ANN_CHECK = ShapeCache()
@@ -2928,7 +2927,7 @@ def _has_subquery(exprs):
             return True
         if isinstance(expr, Q):
             for child in expr.children:
-                stack.append(child[1] if isinstance(child, tuple) else child)
+                stack.append(child[1] if isinstance(child, tuple) else child)  # noqa: PERF401 - a loop beats extend(genexpr) here
         elif isinstance(expr, Expression) and type(expr) not in _LEAF_EXPRS:
             stack.extend(expr.get_source_expressions())
     return False
