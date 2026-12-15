@@ -202,29 +202,29 @@ REGRESSIONS = {
         lambda: list(B.filter(pages__lt=3).extra(select={"x": "1"})),
         1.08,
     ),  # 1.05 sqlite / 1.05 pg
-    # annotated count()/exists(): step 3
+    # annotated count()/exists(): param-free annotations are cached under the whole lazy shape
     "annotate Sum exists": (
         lambda: B.order_by("pk").annotate(s=Sum("pages")).filter(pages__lt=3).exists(),
-        1.18,
-    ),  # 1.14 sqlite / 1.14 pg
+        0.40,
+    ),  # 0.28 sqlite / 0.36 pg (1.14 before whole-shape caching)
     "annotate Sum count": (
         lambda: B.order_by("pk").annotate(s=Sum("pages")).filter(pages__lt=3).count(),
-        1.18,
-    ),  # 1.14 sqlite / 1.13 pg
+        0.37,
+    ),  # 0.27 sqlite / 0.33 pg (1.14)
     "annotate Count exists": (
         lambda: A.annotate(n=Count("books")).exists(),
-        1.19,
-    ),  # 1.15 sqlite / 1.13 pg
+        0.48,
+    ),  # 0.38 sqlite / 0.44 pg (1.15)
     # A non-aggregate annotation that mint_exists() leaves to Django: the lazy verdict must
     # wait for that decision, not record "served" from the not-yet-filled first sight.
     "annotate F exists": (
         lambda: B.order_by("pk").annotate(x=F("pages") + 1).filter(pages__lt=3).exists(),
-        1.32,
-    ),  # 1.28 sqlite / 1.25 pg (1.42 before the verdict waited)
+        1.35,
+    ),  # 1.31 sqlite / 1.28 pg (1.42 before the verdict waited). F + 1 has a param: not cached.
     "annotate F count": (
         lambda: B.order_by("pk").annotate(x=F("pages") + 1).filter(pages__lt=3).count(),
-        0.80,
-    ),  # 0.74 sqlite / 0.76 pg
+        0.82,
+    ),  # 0.76 sqlite / 0.78 pg
 }
 
 try:  # Django 6.1 fetch modes: FETCH_PEERS tracks peers per row on the fast path too
