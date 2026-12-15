@@ -68,11 +68,17 @@ src = ["python", "tests", "tests/unit"]
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+# BLE: `except Exception` must say why it is safe (# noqa: BLE001 - reason). See AGENTS.md.
+select = ["E", "F", "I", "UP", "B", "SIM", "BLE"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["E402"]
+"tests/**" = ["E402", "BLE001"]
+
+[tool.ty.src]
+# Package code only: tests lean on Django's dynamic attributes (Model.objects, ...), which ty
+# can't see without django-stubs' mypy plugin. `just type` and CI pass `python` too.
+include = ["python"]
 
 [tool.ty.rules]
 possibly-unresolved-reference = "ignore"

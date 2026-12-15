@@ -131,6 +131,10 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
 - Caches are bounded via `ShapeCache.put()` (evicts the oldest tenth). Don't write `d[k] = v` to a
   cache or `clear()` it on overflow.
 - Fallback must be exact: when unsure, return `None`/`LEFT_TO_DJANGO` and let Django do it.
+- `except Exception` only around a call into Django or user-extensible code (`get_field`, field,
+  lookup and transform constructors, `get_prep_value`, `output_field`), and only to fall back to
+  stock. Keep dj-mint's own logic out of the `try`: a bug there becomes a silent fallback that
+  every test passes. Mark each one `# noqa: BLE001 - <why>`; ruff's `BLE` rejects it otherwise.
 - Global cache entries must not retain request data. `SHAPE_CACHE` entries and
   `query._dj_mint_compile` hold `execute.detach_compiler(compiler)`: select layout, `klass_info`,
   `col_count`, no where tree / params / literals. Storing the real compiler also creates a

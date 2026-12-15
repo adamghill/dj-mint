@@ -199,7 +199,7 @@ def _resolve_chain(model, parts):
     for i, part in enumerate(parts):
         try:
             f = opts.pk if part == "pk" else opts.get_field(part)
-        except Exception:
+        except Exception:  # noqa: BLE001 - unknown name: stock raises the canonical error
             return None
         pathinfos = getattr(f, "path_infos", None)
         if pathinfos is None:
@@ -222,7 +222,7 @@ def _resolve_chain(model, parts):
         jf = info.join_field
         try:
             cols = tuple((lhs.column, rhs.column) for lhs, rhs in jf.get_joining_fields())
-        except Exception:
+        except Exception:  # noqa: BLE001 - custom relations can raise anything: stock builds the join
             return None
         emitted.append((info.to_opts.db_table, jf, info.direct, info.m2m, cols))
     # trim_joins() walks the path backwards popping direct hops whose join
@@ -304,7 +304,7 @@ def _accessor_owner(lhs):
     ):
         try:
             return lhs.output_field or lhs
-        except Exception:
+        except Exception:  # noqa: BLE001 - output_field can raise anything: the expr answers itself
             return lhs
     return lhs
 
@@ -380,7 +380,7 @@ def _leaf_tail(lhs_base, rest, value, emitted, active_n, related):
             return None
         try:
             lhs = tcls(lhs)
-        except Exception:
+        except Exception:  # noqa: BLE001 - transforms are user code: stock decides
             return None
         transforms.append(tcls)
     if rest:
@@ -389,7 +389,7 @@ def _leaf_tail(lhs_base, rest, value, emitted, active_n, related):
             return None
         try:
             lookup_cls = lhs.get_lookup(lookup_name)
-        except Exception:
+        except Exception:  # noqa: BLE001 - get_lookup() is user-extensible: treat as no lookup
             lookup_cls = None
         if not isinstance(lookup_cls, type):
             # Not a lookup - try it as a transform meaning __exact
@@ -399,7 +399,7 @@ def _leaf_tail(lhs_base, rest, value, emitted, active_n, related):
                 return None
             try:
                 lhs = tcls(lhs)
-            except Exception:
+            except Exception:  # noqa: BLE001 - transforms are user code: stock decides
                 return None
             transforms.append(tcls)
             lookup_name = "exact"
@@ -437,14 +437,14 @@ def _leaf_tail(lhs_base, rest, value, emitted, active_n, related):
         return None
     try:
         output_field = lhs.output_field
-    except Exception:
+    except Exception:  # noqa: BLE001 - see below
         # Unresolvable output_field (CombinedExpression over mismatched
         # types) - stock raises FieldError through its own resolve path.
         return None
     spec_tail = (emitted, active_n, output_field)
     try:
         leaf = lookup_cls(lhs, value)
-    except Exception:
+    except Exception:  # noqa: BLE001 - lookups are user code: stock raises the real error
         return None
     if leaf.rhs is None and not leaf.can_use_none_as_rhs:
         # build_lookup()'s exact/iexact=None -> IsNull rewrite, decided by
@@ -971,14 +971,14 @@ def _leaf_clause(spec, cur_neg, ctx, base, connection):
     if resolved != col.alias:
         try:
             col = col.target.get_col(resolved, col.output_field)
-        except Exception:
+        except Exception:  # noqa: BLE001 - get_col() is user-extensible: stock decides
             return None
     used.add(base)
     used.update(emitted_aliases[:active_n])
     used.add(resolved)
     try:
         leaf = _spec_leaf(spec, col)
-    except Exception:
+    except Exception:  # noqa: BLE001 - lookup ctors are user code; see below
         # A memoized struct hit a value the lookup ctor rejects - the
         # resolution memo keys on value type, not content.
         return None
@@ -1959,7 +1959,7 @@ def _annotation_params(model, db, connection, ann_exprs):
     "has params") when they don't compile on their own."""
     try:
         return _lazy_params((), _param_compiler(model, db), connection, db, ann_exprs)
-    except Exception:
+    except Exception:  # noqa: BLE001 - any compile error: answer "has params", the safe side
         return [None]
 
 
@@ -2328,7 +2328,7 @@ class LazyQuerySet(QuerySet):
                                 qs = (_STOCK_ANNOTATE if op[2] else _STOCK_ALIAS)(
                                     qs, **{alias: raw}
                                 )
-                            except Exception:
+                            except Exception:  # noqa: BLE001 - see below
                                 # Raw F() refs consumed call-time state
                                 # (register_lookup contexts, ...) - replay the
                                 # record-time resolved expr instead.
@@ -2897,7 +2897,7 @@ def _check_annotations(model, prior, items, select):
                     q.add_annotation(e, a, select=s)
                 for a, e in items:
                     q.add_annotation(e, a, select=select)
-        except Exception as exc:  # replay whatever stock raises, verbatim
+        except Exception as exc:  # noqa: BLE001 - replay whatever stock raises, verbatim
             ent = exc
         else:
             ent = q.annotations
@@ -3050,7 +3050,7 @@ def _order_fields_lazy_ok(qs, field_names):
         parts = bare.split("__")
         try:
             field = qs.model._meta.pk if parts[0] == "pk" else qs.model._meta.get_field(parts[0])
-        except Exception:
+        except Exception:  # noqa: BLE001 - unknown name: stock raises the FieldError
             return False
         if getattr(field, "is_relation", False) or len(parts) > 1:
             return False
