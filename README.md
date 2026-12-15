@@ -135,7 +135,8 @@ The Django suite recipe clones the matching Django source into `.cache/` once an
 ## Development
 
 ```bash
-just build        # maturin develop --release; re-run after any change under src/
+just sync         # uv sync + maturin develop --release; re-run after any change under src/
+just build        # the release's abi3 wheel and sdist into dist/
 just fmt          # format and autofix
 just lint         # ruff
 just type         # ty

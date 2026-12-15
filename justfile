@@ -11,13 +11,9 @@ _default:
 fetch:
   curl https://raw.githubusercontent.com/adamghill/dotfiles/master/just/justfile > adamghill.justfile
 
-# Set up .venv with the dev group and build the Rust extension into it
+# Set up .venv and build the Rust extension into it; re-run after any change under src/
 sync:
     uv sync
-    uv run maturin develop --release
-
-# Build the Rust extension into the venv
-build:
     uv run maturin develop --release
 
 # Run unit tests (in-memory SQLite)
@@ -27,10 +23,6 @@ test *ARGS:
 # Run unit tests on Postgres (host via DJ_MINT_TEST_HOST, default /tmp socket)
 test-postgres DB="benchdb":
     DJ_MINT_TEST_DB=postgres:{{ DB }} uv run pytest tests/unit
-
-# Run the full python x django matrix
-test-matrix:
-    uv run nox -s tests
 
 # Run Django's own test suite under dj_mint (clones the matching django
 # source once into .cache/; ARGS = modules, empty = full suite)
@@ -122,6 +114,12 @@ type *ARGS="python":
 rust:
     cargo fmt --check
     cargo clippy -- -D warnings
+
+# Build the release's abi3 wheel (this platform) and the sdist into dist/
+build:
+    rm -rf dist
+    uv run maturin build --release --features abi3 --out dist
+    uv run maturin sdist --out dist
 
 # Lint everything, type, and test
 check:

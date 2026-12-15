@@ -12,7 +12,7 @@ not a performance bug.
 ## Commands
 
 ```bash
-maturin develop --release        # build the extension -> python/dj_mint/_djmint*.so
+just sync                        # uv sync + maturin develop --release -> python/dj_mint/_djmint*.so
                                  # RE-RUN after ANY src/*.rs change: tests import the compiled .so
                                  # and nothing rebuilds it for you (a stale .so fails confusingly)
 pytest tests/unit                # ~25s, in-memory SQLite; DJ_MINT_TEST_DB=postgres:NAME for Postgres
