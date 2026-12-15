@@ -215,6 +215,16 @@ REGRESSIONS = {
         lambda: A.annotate(n=Count("books")).exists(),
         1.19,
     ),  # 1.15 sqlite / 1.13 pg
+    # A non-aggregate annotation that mint_exists() leaves to Django: the lazy verdict must
+    # wait for that decision, not record "served" from the not-yet-filled first sight.
+    "annotate F exists": (
+        lambda: B.order_by("pk").annotate(x=F("pages") + 1).filter(pages__lt=3).exists(),
+        1.32,
+    ),  # 1.28 sqlite / 1.25 pg (1.42 before the verdict waited)
+    "annotate F count": (
+        lambda: B.order_by("pk").annotate(x=F("pages") + 1).filter(pages__lt=3).count(),
+        0.80,
+    ),  # 0.74 sqlite / 0.76 pg
 }
 
 try:  # Django 6.1 fetch modes: FETCH_PEERS tracks peers per row on the fast path too

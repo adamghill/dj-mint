@@ -66,8 +66,10 @@ def under(which, fn):
 
 
 def steady_state_counts(fn):
-    fn()
-    fn()
+    # Four warm-up calls: with second-sight admission a shape fills on its 2nd use and a
+    # count()/exists() capture settles its verdict on the 3rd, so the 3rd call is not steady.
+    for _ in range(4):
+        fn()
     return count_calls(fn)
 
 
