@@ -148,3 +148,7 @@ Tests import the compiled extension, so a stale build gives confusing failures. 
 
 - Compiled SQL is cached per query shape (structure, not values) for supported query forms. Everything else compiles normally each time.
 - Status: prototype. The Django suite passes, but it hasn't run under production traffic.
+
+## License
+
+MIT

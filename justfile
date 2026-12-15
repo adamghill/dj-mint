@@ -11,6 +11,11 @@ _default:
 fetch:
   curl https://raw.githubusercontent.com/adamghill/dotfiles/master/just/justfile > adamghill.justfile
 
+# Set up .venv with the dev group and build the Rust extension into it
+sync:
+    uv sync
+    uv run maturin develop --release
+
 # Build the Rust extension into the venv
 build:
     uv run maturin develop --release

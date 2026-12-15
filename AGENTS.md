@@ -34,6 +34,12 @@ just check                       # lint + ty + rust + tests (recipes no longer s
 just test-django-suite queries lookup    # Django's own suite under dj_mint (clones into .cache/)
 ```
 
+Release: bump `version` in `pyproject.toml` (the only place it lives; `Cargo.toml` is not
+published), then push a `vX.Y.Z` tag. `.github/workflows/release.yml` builds abi3 wheels for
+Linux (x86_64, aarch64), macOS (arm64, x86_64) and Windows (x64) plus an sdist, tests the native
+ones, and publishes to PyPI with trusted publishing. `test.yml`'s `build` job builds and tests
+the same wheels on every PR, so a platform that breaks shows up before a release.
+
 - `tests/unit` and `tests/bench` configure Django differently: **separate pytest invocations**.
 - pytest-django is installed, but only for its `settings`/`django_db_blocker` helpers: Django is set
   up by `tests/testapp/settings.py::configure()` and the session `data` fixtures create the tables
