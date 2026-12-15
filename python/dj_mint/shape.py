@@ -151,7 +151,7 @@ def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True, plain
         # render bool rhs as `WHERE col` / `WHERE NOT col` the SQL text depends on which).
         try:
             rhs = output_field.get_prep_value(rhs)
-        except Exception:
+        except Exception:  # noqa: BLE001 - get_prep_value() is user code: stock raises it
             return BAD_DETAIL
     if issubclass(lookup_cls, IsNull):
         detail = ("isnull", rhs)
@@ -167,7 +167,7 @@ def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True, plain
                 return BAD_DETAIL
             deduped = OrderedSet(values)
             deduped.discard(None)
-        except Exception:
+        except Exception:  # noqa: BLE001 - see below
             # Unhashable values (Django keeps duplicates) or a value get_prep_value() rejects
             # (stock raises when it builds the leaf; the realized query will do the same).
             return BAD_DETAIL
@@ -689,7 +689,7 @@ def _field_sig(field):
         return None
     try:
         internal = field.get_internal_type()
-    except Exception:
+    except Exception:  # noqa: BLE001 - custom fields can raise anything
         internal = None
     return (type(field), internal)
 
