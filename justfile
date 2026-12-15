@@ -134,17 +134,17 @@ bench-djox *ARGS:
 
 # Lint Python
 lint:
-    uv run ruff check python tests ci
-    uv run ruff format --check python tests ci
+    .venv/bin/ruff check python tests ci
+    .venv/bin/ruff format --check python tests ci
 
 # Format Python
 fmt:
-    uv run ruff format python tests ci
-    uv run ruff check --fix python tests ci
+    .venv/bin/ruff format python tests ci
+    .venv/bin/ruff check --fix python tests ci
 
 # Check types
 type *ARGS="python":
-    uv run ty check {{ ARGS }}
+    .venv/bin/ty check {{ ARGS }}
 
 # Lint Rust
 rust:
