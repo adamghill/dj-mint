@@ -135,7 +135,8 @@ The Django suite recipe clones the matching Django source into `.cache/` once an
 ## Development
 
 ```bash
-just build        # maturin develop --release; re-run after any change under src/
+just sync         # uv sync + maturin develop --release; re-run after any change under src/
+just build        # the release's abi3 wheel and sdist into dist/
 just fmt          # format and autofix
 just lint         # ruff
 just type         # ty
@@ -148,3 +149,7 @@ Tests import the compiled extension, so a stale build gives confusing failures. 
 
 - Compiled SQL is cached per query shape (structure, not values) for supported query forms. Everything else compiles normally each time.
 - Status: prototype. The Django suite passes, but it hasn't run under production traffic.
+
+## License
+
+MIT

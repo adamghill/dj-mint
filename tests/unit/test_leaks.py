@@ -9,7 +9,6 @@ reference per call would show up as N extra refs after N calls.
 """
 
 import gc
-import resource
 import sys
 import weakref
 
@@ -28,6 +27,11 @@ from dj_mint.conversion import conversion_plan
 from dj_mint.execute import compile_query
 from dj_mint.specs import flat_spec
 from testapp.models import Author, Book
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
 
 N = 400
 
@@ -253,6 +257,7 @@ def test_no_instance_survives_the_queryset():
     assert len(instances) == 0, "model instances outlive their queryset"
 
 
+@pytest.mark.skipif(resource is None, reason="RSS is read through resource, which is Unix-only")
 def test_memory_stays_flat_over_many_queries():
     """High-water RSS must not keep climbing: ~60k rows per 400 loops, so a leak of even a
     few hundred bytes per row (a lost cell, a cached instance) breaks the budget."""
