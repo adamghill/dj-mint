@@ -9,6 +9,10 @@ differences" below. When unsure whether something is observable, assume it is. A
 path can't prove equivalent falls back to stock; a cache that guesses wrong is a correctness bug,
 not a performance bug.
 
+Before proposing a new approach, check `docs/adr/` for rejected and deferred ideas: a write fast
+path, sending every `count()` to stock and skipping SQLite's placeholder conversion have already
+been measured and turned down.
+
 ## Commands
 
 ```bash
