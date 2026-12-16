@@ -1,16 +1,10 @@
-import? 'adamghill.justfile'
-import? '../dotfiles/just/justfile'
-import? '../dj-presto/just/django-suite.justfile'
+import? '../dj-presto/just/dj-presto-shared.justfile'
 
 src := "python/dj_mint"
 
 # List commands
 _default:
     just --list --unsorted --justfile {{ justfile() }} --list-heading $'Available commands:\n'
-
-# Grab default `adamghill.justfile` from GitHub
-fetch:
-  curl https://raw.githubusercontent.com/adamghill/dotfiles/master/just/justfile > adamghill.justfile
 
 # Set up .venv and build the Rust extension into it; re-run after any change under src/
 sync:
@@ -27,7 +21,7 @@ test-postgres DB="benchdb":
     DJ_MINT_TEST_DB=postgres:{{ DB }} uv run pytest tests/unit
 
 # Django's own test suite: test-django-suite, test-django-suite-all (dj-presto's
-# just/django-suite.justfile)
+# just/dj-presto-shared.justfile)
 suite_settings := "djmint_sqlite"
 suite_runtests_args := ""
 suite_packages := ""
