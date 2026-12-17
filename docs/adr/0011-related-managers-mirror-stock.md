@@ -1,6 +1,6 @@
 # 0011. Related managers on the fast path, mirroring stock per Django version
 
-Status: Accepted · 2026-12-12 · `88320a2` (#10)
+Status: Accepted · 2026-12-12 · [`88320a2`](https://github.com/adamghill/dj-mint/commit/88320a2) ([#10](https://github.com/adamghill/dj-mint/pull/10))
 
 ## Context
 `author.books.all()` fell back to stock entirely, slightly slower than stock (1.01-1.05x),

@@ -1,6 +1,6 @@
 # 0016. Speed gates count Python calls, not time
 
-Status: Accepted · 2026-12-11/14 · `56fe9b9`, `d731149`, `f43fe9a` (#6), `4c84177` (#21)
+Status: Accepted · 2026-12-11/14 · [`56fe9b9`](https://github.com/adamghill/dj-mint/commit/56fe9b9), [`d731149`](https://github.com/adamghill/dj-mint/commit/d731149), [`f43fe9a`](https://github.com/adamghill/dj-mint/commit/f43fe9a) ([#6](https://github.com/adamghill/dj-mint/pull/6)), [`4c84177`](https://github.com/adamghill/dj-mint/commit/4c84177) ([#21](https://github.com/adamghill/dj-mint/pull/21))
 
 ## Context
 "No call slower than stock" needs a gate that CI can run without timing noise.
@@ -18,4 +18,4 @@ Status: Accepted · 2026-12-11/14 · `56fe9b9`, `d731149`, `f43fe9a` (#6), `4c84
 
 ## Consequences
 - Wasted work that costs time but few frames needs a spy test instead.
-- CI runs the gates on SQLite only; they also pass on Postgres locally (0018).
+- CI runs the gates on SQLite only; they also pass on Postgres locally ([0018](0018-ci-runs-on-ready-prs.md)).

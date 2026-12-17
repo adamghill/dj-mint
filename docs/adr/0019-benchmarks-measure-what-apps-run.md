@@ -1,6 +1,6 @@
 # 0019. Benchmarks measure what an app runs, and show their noise
 
-Status: Accepted · 2026-12-13/14 · `c3e61df` (#5), `243ce27` (#20)
+Status: Accepted · 2026-12-13/14 · [`c3e61df`](https://github.com/adamghill/dj-mint/commit/c3e61df) ([#5](https://github.com/adamghill/dj-mint/pull/5)), [`243ce27`](https://github.com/adamghill/dj-mint/commit/243ce27) ([#20](https://github.com/adamghill/dj-mint/pull/20))
 
 ## Context
 `django_orm_bench.py`'s dj-mint column wired iterables by hand, so the lazy layer and shape

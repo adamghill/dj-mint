@@ -8,6 +8,11 @@ shaped a decision are listed in that decision's ADR.
 Statuses: **Accepted** (on `main`), **Prototype** (branch / draft PR), **Experimental**
 (opt-in, being tested), **Proposed**, **Deferred**, **Rejected**.
 
+The Status line links the commits, PRs and branches that carry the decision, e.g.
+[`abc1234`](https://github.com/adamghill/dj-mint/commit/abc1234) ([#12](https://github.com/adamghill/dj-mint/pull/12)).
+Link only what is pushed: a commit that was rebased gets its new hash.
+A mention of another ADR links to its file, e.g. [0009](0009-second-sight-admission.md).
+
 | # | Decision | Status |
 |---|---|---|
 | 0001 | [Keep Django's Query, compiler and connection; replace only the per-query and per-row work](0001-keep-djangos-query-and-connection.md) | Accepted |

@@ -1,6 +1,6 @@
 # 0008. Writes are always stock
 
-Status: Accepted · 2026-12-12 · `59c50e3` (#9)
+Status: Accepted · 2026-12-12 · [`59c50e3`](https://github.com/adamghill/dj-mint/commit/59c50e3) ([#9](https://github.com/adamghill/dj-mint/pull/9))
 
 ## Context
 A write's time is mostly the database (transactions, index maintenance, constraints) plus
@@ -19,7 +19,7 @@ mint recorded the `filter()` for a read, then rebuilt it.
 - `select_for_update()` reads stay on the read path: same rows, and stock measured 1.05x.
 
 ## Consequences
-- `save()` ~1.0x; `filter().update()`/`delete()` ~1.1x stock, the recording floor (0006).
+- `save()` ~1.0x; `filter().update()`/`delete()` ~1.1x stock, the recording floor ([0006](0006-lazy-querysets.md)).
 - `tests/unit/test_writes_are_stock.py` fails if any other dj-mint code runs inside a write,
   including a write entry point dj-mint forgot to wrap.
 

@@ -1,6 +1,6 @@
 # 0009. Fill a shape on its second use
 
-Status: Accepted · 2026-12-13 · `7bef7f5` (#14)
+Status: Accepted · 2026-12-13 · [`7bef7f5`](https://github.com/adamghill/dj-mint/commit/7bef7f5) ([#14](https://github.com/adamghill/dj-mint/pull/14))
 
 ## Context
 Filling a cache entry (compile, re-derive and verify params, detach the compiler) costs more
@@ -12,7 +12,7 @@ report, more distinct shapes than the cache holds) ran slower than stock and evi
   second sight. The lazy layer's first sight compiles without walking a shape
   (`shape.plain_compile()`), and first-sight `count()`/`exists()` run plain stock.
 - `cache.set_admission(second_sight=False)` restores first-use filling.
-- `tests/unit` runs with first-use admission (0015).
+- `tests/unit` runs with first-use admission ([0015](0015-test-against-stock.md)).
 
 ## Consequences
 - One-off slices 0.62x → 0.93-0.96x stock; hot shapes unchanged (1.2-4x).

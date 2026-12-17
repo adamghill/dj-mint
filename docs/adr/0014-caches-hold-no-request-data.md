@@ -1,6 +1,6 @@
 # 0014. Global caches are bounded and hold no request data
 
-Status: Accepted · 2026-12-11 · `1045a00`, `be93680` (#12)
+Status: Accepted · 2026-12-11 · [`1045a00`](https://github.com/adamghill/dj-mint/commit/1045a00), [`be93680`](https://github.com/adamghill/dj-mint/commit/be93680) ([#12](https://github.com/adamghill/dj-mint/pull/12))
 
 ## Context
 Process-wide caches outlive requests. Storing the real compiler kept where trees, params and

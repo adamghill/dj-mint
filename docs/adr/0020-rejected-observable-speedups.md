@@ -14,6 +14,6 @@ Each of these was measured and turned down:
 - **Cache conversion plans for annotation columns:** the cached path doesn't build them per
   query; nothing to win (#11).
 - **Create `fields_cache` exactly when stock does:** a dict per row for a difference nothing
-  can see (0007).
-- **Drop fill-time verification** (0009), **send `select_for_update()` or every `count()` to
-  stock** (0008, 0013), **a write fast path** (0008).
+  can see ([0007](0007-code-must-not-be-able-to-tell.md)).
+- **Drop fill-time verification** ([0009](0009-second-sight-admission.md)), **send `select_for_update()` or every `count()` to
+  stock** ([0008](0008-writes-are-stock.md), [0013](0013-annotated-count-exists.md)), **a write fast path** ([0008](0008-writes-are-stock.md)).

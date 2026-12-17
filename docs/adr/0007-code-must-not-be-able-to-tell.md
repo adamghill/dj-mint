@@ -1,6 +1,6 @@
 # 0007. Code using dj-mint must not be able to tell; list the accepted differences
 
-Status: Accepted · 2026-12-12 · `5bfcebe` (#16)
+Status: Accepted · 2026-12-12 · [`5bfcebe`](https://github.com/adamghill/dj-mint/commit/5bfcebe) ([#16](https://github.com/adamghill/dj-mint/pull/16))
 
 ## Context
 The earlier rule, "same `_state` as stock", was stricter than its purpose. Stock creates an
@@ -20,4 +20,4 @@ adopting dj-mint can't break anyone's code.
 ## Consequences
 - Router calls are observable: each evaluation reads `qs.db` once (#8, #19).
 - `iterator()` fetches stock's chunk size, and opens the same kind of cursor (#16, #19).
-- Some speedups are off the table because they are observable (0020).
+- Some speedups are off the table because they are observable ([0020](0020-rejected-observable-speedups.md)).

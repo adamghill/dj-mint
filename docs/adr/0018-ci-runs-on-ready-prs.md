@@ -1,6 +1,6 @@
 # 0018. CI runs when a PR is ready for review, not on drafts
 
-Status: Accepted · 2026-12-12 · `00e8138` · Postgres speed gates in CI: Proposed
+Status: Accepted · 2026-12-12 · [`00e8138`](https://github.com/adamghill/dj-mint/commit/00e8138) · Postgres speed gates in CI: Proposed
 
 ## Context
 Each perf step was verified locally first (units on both databases, gates, `nox`, Django's suite,

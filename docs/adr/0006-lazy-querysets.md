@@ -1,9 +1,9 @@
 # 0006. Lazy querysets: record ops instead of building a Query
 
-Status: Accepted · 2026-12-10 · `ebce17a`, `911af55`, `d686e79`, `6013d42`
+Status: Accepted · 2026-12-10 · [`ebce17a`](https://github.com/adamghill/dj-mint/commit/ebce17a), [`911af55`](https://github.com/adamghill/dj-mint/commit/911af55), [`d686e79`](https://github.com/adamghill/dj-mint/commit/d686e79), [`6013d42`](https://github.com/adamghill/dj-mint/commit/6013d42)
 
 ## Context
-Even with the shape cache (0004), each `filter()`/`order_by()`/slice clones and builds a
+Even with the shape cache ([0004](0004-shape-cache-sql-from-django.md)), each `filter()`/`order_by()`/slice clones and builds a
 `Query` (~19µs for a typical chain) before the cache is consulted.
 
 ## Decision
@@ -17,7 +17,7 @@ Even with the shape cache (0004), each `filter()`/`order_by()`/slice clones and 
   serves it from then on.
 - Bases with state the lazy key can't see (extra, subquery annotations, locks, ...) never go
   lazy (`_base_is_clean`).
-- Anything else realizes a real `Query`; writes go to stock (0008).
+- Anything else realizes a real `Query`; writes go to stock ([0008](0008-writes-are-stock.md)).
 
 ## Consequences
 - Construction 18.7 → 6.8µs, `count()` 99 → 24µs at the time (`ebce17a`).

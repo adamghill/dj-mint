@@ -1,6 +1,6 @@
 # 0012. Django 6.1 fetch modes: queryset state, served natively
 
-Status: Accepted · 2026-12-12 · `5bfcebe` (#16)
+Status: Accepted · 2026-12-12 · [`5bfcebe`](https://github.com/adamghill/dj-mint/commit/5bfcebe) ([#16](https://github.com/adamghill/dj-mint/pull/16))
 
 ## Context
 `.fetch_mode()` (FETCH_ONE, FETCH_PEERS, FETCH_RAISE) changes how later attribute loads behave,

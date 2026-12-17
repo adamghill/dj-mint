@@ -1,6 +1,6 @@
 # 0002. Patch Django's classes in place from `install()`
 
-Status: Accepted · 2026-12-06 · `fd73a96`
+Status: Accepted · 2026-12-06 · [`fd73a96`](https://github.com/adamghill/dj-mint/commit/fd73a96)
 
 ## Context
 The fast path has to reach every queryset an app builds, including those from third-party
@@ -14,7 +14,7 @@ related classes, a few `QuerySet` methods and `SQLCompiler.execute_sql` **in pla
   pickled querysets behave as before.
 - Patched methods keep stock's `__name__`/`__doc__` (Manager builds methods with `@wraps`).
 - Runtime switches: `DJ_MINT = {"ENABLED": False}` makes the app a no-op; `{"LAZY": False}`
-  keeps hydration and the shape cache but drops the lazy layer (0017).
+  keeps hydration and the shape cache but drops the lazy layer ([0017](0017-stats-without-hit-counters.md)).
 
 ## Later fixes that shaped this
 - Django caches each relation's manager class on its descriptor. One built before `install()`

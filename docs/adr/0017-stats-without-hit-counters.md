@@ -1,6 +1,6 @@
 # 0017. Runtime switches, and `stats()` without hit counters
 
-Status: Accepted · 2026-12-11 · `4a65b2c`
+Status: Accepted · 2026-12-11 · [`4a65b2c`](https://github.com/adamghill/dj-mint/commit/4a65b2c)
 
 ## Context
 Operators need a way to turn dj-mint off and to see whether it's helping, without slowing the

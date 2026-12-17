@@ -1,6 +1,6 @@
 # 0013. Annotated `count()`/`exists()`: cache under the whole lazy shape when annotations add no params
 
-Status: Accepted · 2026-12-12/14 · `5b2c5fb` (#8), `4c84177` (#21), `08265db` (#22)
+Status: Accepted · 2026-12-12/14 · [`5b2c5fb`](https://github.com/adamghill/dj-mint/commit/5b2c5fb) ([#8](https://github.com/adamghill/dj-mint/pull/8)), [`4c84177`](https://github.com/adamghill/dj-mint/commit/4c84177) ([#21](https://github.com/adamghill/dj-mint/pull/21)), [`08265db`](https://github.com/adamghill/dj-mint/commit/08265db) ([#22](https://github.com/adamghill/dj-mint/pull/22))
 
 ## Context
 `count()`/`exists()` after `annotate()` ran a GROUP BY or wrapped aggregate query that the
@@ -24,8 +24,8 @@ capture had decided, so some chains retried forever (#21).
 ## Alternatives considered
 - **Send every `count()` to stock:** rejected. Plain and filtered `count()` beat stock (Postgres
   1.03-1.10x, SQLite 3.5x); the apparent slowness in `django_orm_bench.py` was database noise on
-  a 10,000-row count (0019).
+  a 10,000-row count ([0019](0019-benchmarks-measure-what-apps-run.md)).
 - **Skip lazy recording for aggregate `annotate()`:** prototyped (`proto/agg-annotate-stock`),
   no gain: recording wasn't the cost. Rejected.
 - **Key by where + joins only:** these chains' SQL is the same either way, but the whole shape
-  is the safe key (0005).
+  is the safe key ([0005](0005-exact-keys.md)).

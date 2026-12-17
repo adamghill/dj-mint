@@ -1,6 +1,6 @@
 # 0003. Rows are built in Rust; Python decides eligibility
 
-Status: Accepted · 2026-12-06/12 · `4a63ffe`, `c234789`, `c90ac69`, `8ba2c07`, `fce00ab`, `332cd67`, `53d8eb8`
+Status: Accepted · 2026-12-06/12 · [`4a63ffe`](https://github.com/adamghill/dj-mint/commit/4a63ffe), [`c234789`](https://github.com/adamghill/dj-mint/commit/c234789), [`c90ac69`](https://github.com/adamghill/dj-mint/commit/c90ac69), [`8ba2c07`](https://github.com/adamghill/dj-mint/commit/8ba2c07), [`fce00ab`](https://github.com/adamghill/dj-mint/commit/fce00ab), [`332cd67`](https://github.com/adamghill/dj-mint/commit/332cd67), [`53d8eb8`](https://github.com/adamghill/dj-mint/commit/53d8eb8)
 
 ## Context
 Per-row cost is Python work: calling converters, creating instances, setting `__dict__` and
@@ -27,6 +27,6 @@ can read reliably.
   Any document that could spell that key goes to Django's converter (#13).
 
 ## Consequences
-- Instance state must match what stock's `Model.__init__` leaves, field by field (0007).
+- Instance state must match what stock's `Model.__init__` leaves, field by field ([0007](0007-code-must-not-be-able-to-tell.md)).
 - Per row: model reads ~2.5-3x stock, `select_related` ~3x, `values_list` with no conversion
   about parity (SQLite, #13).

@@ -1,6 +1,6 @@
 # 0005. Cache keys are exact and contain everything that changes the SQL or params
 
-Status: Accepted · 2026-12-11/14 · `1045a00`, `c889c4d` (#17), `7de4c09` (#18), `08265db` (#22)
+Status: Accepted · 2026-12-11/14 · [`1045a00`](https://github.com/adamghill/dj-mint/commit/1045a00), [`c889c4d`](https://github.com/adamghill/dj-mint/commit/c889c4d) ([#17](https://github.com/adamghill/dj-mint/pull/17)), [`7de4c09`](https://github.com/adamghill/dj-mint/commit/7de4c09) ([#18](https://github.com/adamghill/dj-mint/pull/18)), [`08265db`](https://github.com/adamghill/dj-mint/commit/08265db) ([#22](https://github.com/adamghill/dj-mint/pull/22))
 
 ## Context
 A cache key that is too broad serves another query's SQL: wrong rows, silently. One that is too
@@ -15,7 +15,7 @@ narrow only costs a compile.
 - **Never put a sentinel for "can't key this" in a key**: all unkeyable values would share one
   slot. Don't memoize them.
 - **Don't slice a shape for a key** without asking what the dropped positions decide. When in
-  doubt, key the whole shape (sliced `count()`, annotated `count()`/`exists()` in 0013).
+  doubt, key the whole shape (sliced `count()`, annotated `count()`/`exists()` in [0013](0013-annotated-count-exists.md)).
 - Fixes only ever make keys stricter.
 
 ## Later fixes that shaped this
@@ -26,4 +26,4 @@ narrow only costs a compile.
   `count()`'s dropped annotation hold refcounts, so they are keyed (#18).
 
 ## Consequences
-Each key bug found is pinned as its own test and mutation-checked (0015).
+Each key bug found is pinned as its own test and mutation-checked ([0015](0015-test-against-stock.md)).

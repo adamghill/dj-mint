@@ -1,6 +1,6 @@
 # 0015. Tests compare against stock; bugs are pinned and mutation-checked
 
-Status: Accepted · 2026-12-10/13 · `56fe9b9`, `da71102`, `7bef7f5` (#14)
+Status: Accepted · 2026-12-10/13 · [`56fe9b9`](https://github.com/adamghill/dj-mint/commit/56fe9b9), [`da71102`](https://github.com/adamghill/dj-mint/commit/da71102), [`7bef7f5`](https://github.com/adamghill/dj-mint/commit/7bef7f5) ([#14](https://github.com/adamghill/dj-mint/pull/14))
 
 ## Context
 dj-mint's failures are silent: wrong rows from a cache that guessed wrong, usually only after a
@@ -16,7 +16,7 @@ specific sequence of warm-cache queries, often only on one backend.
 - **Django's own suite** under dj-mint (`just test-django-suite`) before merging any lazy-layer
   or shape-cache change; it has found bugs the rest missed.
 - **Matrix:** Python 3.11-3.14 × Django 5.2/6.0/6.1 (`nox`).
-- **`tests/unit` uses first-use admission:** under second sight (0009) the fuzzer caught 11 of
+- **`tests/unit` uses first-use admission:** under second sight ([0009](0009-second-sight-admission.md)) the fuzzer caught 11 of
   25 planted memo bugs instead of 25. Second sight has its own tests.
 - Before merging a cache-key change: ~25 thorough Postgres fuzz rounds (a key bug showed up in
   1 run of 10-17).
