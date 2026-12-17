@@ -13,6 +13,8 @@ Before proposing a new approach, check `docs/adr/` for rejected and deferred ide
 path, sending every `count()` to stock and skipping SQLite's placeholder conversion have already
 been measured and turned down.
 
+Conventions: `../django-lib-conventions/docs/conventions.md`, plus dj-presto's layer (`../dj-presto/docs/conventions.md`), which is stricter.
+
 ## Commands
 
 ```bash

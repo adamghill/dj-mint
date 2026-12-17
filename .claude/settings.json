@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "f=\"$CLAUDE_PROJECT_DIR/../dj-presto/.claude/hooks/guard.py\"; if [ -f \"$f\" ]; then python3 \"$f\" pre-edit; fi",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/../django-lib-conventions/.claude/hooks/guard.py\"; if [ -f \"$f\" ]; then python3 \"$f\" pre-edit; fi",
             "timeout": 10
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "f=\"$CLAUDE_PROJECT_DIR/../dj-presto/.claude/hooks/guard.py\"; if [ -f \"$f\" ]; then python3 \"$f\" pre-bash; fi",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/../django-lib-conventions/.claude/hooks/guard.py\"; if [ -f \"$f\" ]; then python3 \"$f\" pre-bash; fi",
             "timeout": 10
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "f=\"$CLAUDE_PROJECT_DIR/../dj-presto/.claude/hooks/guard.py\"; if [ -f \"$f\" ]; then python3 \"$f\" post-edit; fi",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/../django-lib-conventions/.claude/hooks/guard.py\"; if [ -f \"$f\" ]; then python3 \"$f\" post-edit; fi",
             "timeout": 30
           }
         ]
@@ -39,7 +39,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "f=\"$CLAUDE_PROJECT_DIR/../dj-presto/.claude/hooks/guard.py\"; if [ -f \"$f\" ]; then python3 \"$f\" stop; fi",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/../django-lib-conventions/.claude/hooks/guard.py\"; if [ -f \"$f\" ]; then python3 \"$f\" stop; fi",
             "timeout": 180,
             "statusMessage": "Running just lint and just type"
           }

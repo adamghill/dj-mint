@@ -1,0 +1,7 @@
+{
+  "protected_calls": [
+    "assert_same_as_stock(",
+    "differential(",
+    "with stock()"
+  ]
+}
