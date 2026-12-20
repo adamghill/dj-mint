@@ -11,6 +11,9 @@ import pytest
 from fuzz_helpers import differential, run
 from testapp.settings import is_postgres
 
+if is_postgres():
+    from fuzz_helpers import DATES, DAYS, SPANS, TIMES
+
 pytestmark = pytest.mark.skipif(
     not is_postgres(), reason="needs Postgres (DJ_MINT_TEST_DB=postgres:NAME)"
 )
@@ -138,3 +141,15 @@ def test_null_vs_empty_arrays_keep_their_identity():
             for b in (True, False, True)
         ]
     check(out)
+
+
+@pytest.mark.parametrize("terminal", ["list", "count", "exists", "values"])
+@pytest.mark.parametrize("flip", [False, True])
+@pytest.mark.parametrize("field", ["span", "days"])
+def test_range_contains_a_date_or_a_range(field, flip, terminal):
+    """`contains` casts a date in its SQL, but not a range: each must fill its own shape."""
+    dates = DATES if field == "days" else TIMES
+    ranges = DAYS if field == "days" else SPANS
+    a, b = (ranges, dates) if flip else (dates, ranges)
+    values = [a[0], a[1], a[0], b[0], b[1], b[0], a[1]]
+    check([chain([("filter", {f"{field}__contains": v})], terminal) for v in values])

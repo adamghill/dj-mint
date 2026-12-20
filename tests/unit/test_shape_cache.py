@@ -296,8 +296,14 @@ def test_transforming_lookup_cached_when_params_check_out(monkeypatch):
 def test_as_sql_only_param_still_verifies(monkeypatch):
     """A lookup whose as_sql adds params process_rhs() alone never disclosed
     still caches correctly: extract_params() compiles the leaf itself, so
-    the self-check sees the same (hidden) param as_sql emitted."""
+    the self-check sees the same (hidden) param as_sql emitted.
+
+    A project's lookup runs stock (test_lookup_trust.py), so this one is trusted by hand."""
     from django.db.models import Lookup
+
+    from dj_mint import shape
+
+    monkeypatch.setattr(shape, "sql_trust", lambda lookup_cls: shape.BY_SHAPE)
 
     class Marker(Lookup):
         lookup_name = "with_marker"
