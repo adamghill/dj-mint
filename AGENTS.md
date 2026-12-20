@@ -157,6 +157,7 @@ fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
 `execute.compile_fingerprint`; `ModelState` fields (`hydration._build_state_proto`);
 `QuerySet._fetch_all`'s chunked-fetch detection (`iterables._FETCH_ALL_CHUNKED`);
 `ModelIterable`/`ValuesIterable` `__iter__` bodies (mirrored, not wrapped).
+`psycopg_any.BaseTzLoader` on 5.2 and 6.0 (`tzloader.py`, ADR 0022: goes when 6.0 and 5.2 do).
 `_PyDict_NewPresized` is a private CPython API (the `abi3` feature uses plain `PyDict::new`).
 
 ## Conventions
@@ -267,6 +268,9 @@ reason nothing can see it; anything that can be seen is a bug.
   the dict as a side effect. dj-mint writes `__dict__` directly; the dict is created on first access
   (`ModelStateFieldsCacheDescriptor`), and pickling/copying produce the same result. Only `vars(obj._state)`
   sees it. Test helpers compare an absent `fields_cache` as `{}`.
+- **Django 5.2/6.0 on Postgres: malformed `timestamptz` text.** psycopg's C loader is laxer than its
+  Python one (`1:1:1`, `03:04:05 +00`), which raises. Postgres never writes such text, so no query can tell:
+  `test_tzloader.py` compares what it does write, from year 1 to 9999.
 
 ## Debugging a wrong result
 

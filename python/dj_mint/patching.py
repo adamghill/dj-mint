@@ -40,6 +40,7 @@ from .single import (
     mint_execute_sql,
     mint_exists,
 )
+from .tzloader import install_tzloader, uninstall_tzloader
 
 
 def install(lazy=True):
@@ -81,6 +82,8 @@ def install(lazy=True):
         install_lazy()
     else:
         uninstall_lazy()
+    # Postgres datetimes: no Python call per value
+    install_tzloader()
     # Writes are stock, and so is every queryset Django builds inside one (see mode.py).
     for owner, name in WRITE_ENTRY_POINTS:
         setattr(owner, name, stock_mode_wrapper(owner.__dict__[name]))
@@ -145,6 +148,7 @@ def uninstall():
     QuerySet.count = STOCK_COUNT
     QuerySet.exists = STOCK_EXISTS
     uninstall_lazy()
+    uninstall_tzloader()
     for owner, name in WRITE_ENTRY_POINTS:
         setattr(owner, name, unwrap(owner.__dict__[name]))
     for module, name in RELATED_MANAGER_FACTORIES:
