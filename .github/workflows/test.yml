@@ -132,9 +132,10 @@ jobs:
           uvx ruff check python tests
           uvx ruff format --check python tests
       - name: Set up typecheck env
+        # The dev group, as locally: psycopg is optional at runtime, but tzloader.py imports it
         run: |
           uv venv
-          uv pip install -e . "django>=6.0"
+          uv pip install -e . --group dev "django>=6.0"
       - name: Typecheck
         run: uvx ty check python
       - name: Lint Rust
