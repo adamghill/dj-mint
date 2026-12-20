@@ -25,6 +25,7 @@ import decimal
 import threading
 import uuid
 from contextlib import contextmanager
+from functools import cache
 
 import django
 from django.core.exceptions import EmptyResultSet, FieldError
@@ -127,6 +128,38 @@ _NOT_EXPRESSIONS = frozenset(
 )
 
 
+# How far a lookup class's SQL can be reused (sql_trust())
+BY_SHAPE = "shape"  # for every value with the same lookup_detail()
+BY_VALUE_TYPE = "value type"  # only for values of one type
+
+
+@cache
+def sql_trust(lookup_cls):
+    """BY_SHAPE, BY_VALUE_TYPE, or None if the class's SQL can't be reused for another value.
+
+    A lookup may write its SQL from its value, and comparing params when a shape is filled can't
+    see that: the next value is the one that gets the wrong SQL. So the methods have to be ones
+    that were read: Django's core lookups (lookup_detail() keys what their SQL depends on) and
+    contrib.postgres's, where DateTimeRangeContains casts a date but not a range. A class from
+    anywhere else is trusted only if it defines no methods of its own. That leaves out GeoDjango,
+    whose SQL depends on a geometry's SRID.
+    """
+    trust = BY_SHAPE
+    for cls in lookup_cls.__mro__:
+        module = cls.__module__
+        if cls is object or module.startswith("django.db.models."):
+            continue
+        if module.startswith("django.contrib.postgres."):
+            trust = BY_VALUE_TYPE
+        elif any(
+            hasattr(v, "__get__")
+            for name, v in vars(cls).items()
+            if name not in ("__dict__", "__weakref__")
+        ):
+            return None
+    return trust
+
+
 def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True, plain=frozenset()):
     """The value-dependent tail of a leaf signature - shared by leaf_sig()
     (real leafs) and lazy.py's _spec_detail (leaf specs), so both compute
@@ -138,6 +171,9 @@ def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True, plain
     (IS NULL vs IS NOT NULL) and for booleans (some versions write
     `WHERE "flag"` with no param at all).
     """
+    trust = sql_trust(lookup_cls)
+    if trust is None:
+        return BAD_DETAIL
     if (
         not prepped
         and rhs is not None
@@ -201,6 +237,8 @@ def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True, plain
         # '= %s' for null but '= JSON_EXTRACT(%s)' for other values) would
         # collide with non-None rhs under the same sig.
         detail = ("none",)
+    elif trust is BY_VALUE_TYPE:
+        detail = ("type", type(rhs))
     else:
         detail = None
     if issubclass(lookup_cls, IntegerFieldOverflow):

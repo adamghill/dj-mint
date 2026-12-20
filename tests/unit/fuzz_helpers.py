@@ -307,6 +307,11 @@ if is_postgres():
 
     LISTS = [["a"], ["a", "b"], ["b"], [], ["1"], ["a", "a"]]
     INTS = [[1], [1, 2], [2], [], [1.0], [True], [1, None]]
+    # A date gets a cast in `contains`' SQL that a range doesn't
+    TIMES = [dt.datetime(2026, 1, d, 12, tzinfo=dt.UTC) for d in (1, 2, 5)]
+    DATES = [dt.date(2026, 1, d) for d in (1, 2, 5)]
+    SPANS = [(TIMES[0], TIMES[1]), (TIMES[0], TIMES[2]), (TIMES[1], None)]
+    DAYS = [(DATES[0], DATES[1]), (DATES[0], DATES[2]), (DATES[1], None)]
     PGTHING = Target(
         PgThing,
         fields={
@@ -315,6 +320,8 @@ if is_postgres():
             "nums": INTS + [None],
             "grid": [[[1, 2], [3, 4]], [[1, 2]], None],
             "attrs": [{"k": "v"}, {"k": "v", "j": "w"}, {"k": None}, {}, None],
+            "span": [*SPANS, None],
+            "days": [*DAYS, None],
         },
         lookups={
             "name": TEXT_LOOKUPS,
@@ -330,6 +337,8 @@ if is_postgres():
                 "__keys",
                 "__isnull",
             ],
+            "span": ["", "__contains", "__overlap", "__isnull"],
+            "days": ["", "__contains", "__overlap", "__isnull"],
         },
         pools={
             "tags__contains": LISTS,
@@ -338,6 +347,10 @@ if is_postgres():
             "nums__contains": INTS,
             "nums__overlap": INTS,
             "attrs__contains": [{"k": "v"}, {"j": "w"}, {}, {"k": "x"}],
+            "span__contains": [*TIMES, *SPANS, *DATES],
+            "span__overlap": SPANS,
+            "days__contains": [*DATES, *DAYS, *TIMES],
+            "days__overlap": DAYS,
             "tags__len": [0, 1, 2],
             "nums__len": [0, 1, 2],
             "nums__0": [1, 2, 1.0, True, "1"],
@@ -425,6 +438,8 @@ def create_pg_rows():
         PgThing(name="p4", tags=["b"], nums=[2, None], grid=None, attrs={"k": None}),
         PgThing(name="p5", tags=["1", "a"], nums=[], grid=[[3, 4]], attrs={}),
     ]
+    for row, span, days in zip(rows, [*SPANS, None, SPANS[0]], [*DAYS, None, DAYS[0]], strict=True):
+        row.span, row.days = span, days
     PgThing.objects.bulk_create(rows)
     return lambda: PgThing.objects.all().delete()
 

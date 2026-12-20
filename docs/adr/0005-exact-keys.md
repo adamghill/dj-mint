@@ -24,6 +24,11 @@ narrow only costs a compile.
   `count()`/`exists()` keys dropped the join conditions, so one served the other's SQL (#17).
 - An alias in `alias_map` isn't a JOIN unless its refcount is > 0; masked annotations and
   `count()`'s dropped annotation hold refcounts, so they are keyed (#18).
+- A lookup's methods can write SQL from its value. `contains` on a date range casts a date but not
+  a range, so one got the other's SQL; a project's own lookup got wrong rows with no error. Only
+  lookups whose methods are Django core's or contrib.postgres's are cached now
+  (`shape.sql_trust()`), and contrib.postgres's also key the value's type. Custom lookups that
+  define a method, and GeoDjango's, run stock: slower than before, but never another value's SQL.
 
 ## Consequences
 Each key bug found is pinned as its own test and mutation-checked ([0015](0015-test-against-stock.md)).

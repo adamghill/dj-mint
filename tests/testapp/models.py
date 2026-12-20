@@ -170,7 +170,12 @@ class SlugPage(models.Model):
 from testapp.settings import is_postgres
 
 if is_postgres():
-    from django.contrib.postgres.fields import ArrayField, HStoreField
+    from django.contrib.postgres.fields import (
+        ArrayField,
+        DateRangeField,
+        DateTimeRangeField,
+        HStoreField,
+    )
 
     class PgThing(models.Model):
         name = models.CharField(max_length=20)
@@ -178,3 +183,5 @@ if is_postgres():
         nums = ArrayField(models.IntegerField(), null=True)
         grid = ArrayField(ArrayField(models.IntegerField()), null=True)
         attrs = HStoreField(null=True)
+        span = DateTimeRangeField(null=True)
+        days = DateRangeField(null=True)

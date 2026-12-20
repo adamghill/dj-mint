@@ -239,6 +239,12 @@ fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
   `get_aggregation()` drops the unused annotation but keeps its join referenced, so the aggregation
   query's own key (`single._single_shape`) keys the refcounts directly
   (`tests/unit/test_masked_annotation_keys.py`). Anything that holds a refcount must be in the key.
+- **A lookup can write its SQL from its value.** Filling a shape compares params, so the next value is the
+  one that gets the wrong SQL: `contains` on a date range casts a date but not a range, and a project's own
+  lookup can do anything (wrong rows, no error). `shape.sql_trust()` caches only lookups whose methods are
+  Django core's or contrib.postgres's (those also key the value's type); any other class that defines a
+  method runs stock, GeoDjango's included. Read a lookup's SQL methods before trusting its module
+  (`tests/unit/test_lookup_trust.py`, `test_postgres_types.py`).
 - **Related managers mirror stock's known-related step per Django version.** 6.1 skips a row whose FK
   column is deferred; 5.2/6.0 load it (a query per row). `iterables._SKIP_DEFERRED_KNOWN` reads which from
   stock's source. The fuzzer starts 20% of chains from a related manager (`fuzz_helpers.RELATED_ROOTS`).
