@@ -13,7 +13,7 @@ Before proposing a new approach, check `docs/adr/` for rejected and deferred ide
 path, sending every `count()` to stock and skipping SQLite's placeholder conversion have already
 been measured and turned down.
 
-Conventions: `../django-lib-conventions/docs/conventions.md`, plus dj-overdrive's layer (`../dj-overdrive/docs/conventions.md`), which is stricter.
+Conventions: `../django-lib-conventions/docs/conventions.md`, plus dj-bebop's layer (`../dj-bebop/docs/conventions.md`), which is stricter.
 
 ## Commands
 
