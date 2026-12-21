@@ -35,6 +35,7 @@ classifiers = [
 Homepage = "https://github.com/adamghill/dj-mint"
 Source = "https://github.com/adamghill/dj-mint"
 Issues = "https://github.com/adamghill/dj-mint/issues"
+Changelog = "https://github.com/adamghill/dj-mint/blob/main/CHANGELOG.md"
 
 # Development tools are a PEP 735 dependency group, not an extra: they never show up in the
 # published package's metadata, and `uv run` / `uv sync` install them by default.

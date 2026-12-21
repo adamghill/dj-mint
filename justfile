@@ -1,4 +1,5 @@
 import? '../django-lib-conventions/django-suite.justfile'
+import? '../django-lib-conventions/release.justfile'
 
 src := "python/dj_mint"
 
