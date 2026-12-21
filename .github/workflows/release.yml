@@ -1,8 +1,10 @@
 name: release
 
-# Push a tag vX.Y.Z whose version matches pyproject.toml. Builds abi3 wheels (one per platform,
-# for every Python >= 3.11) and an sdist, tests each native wheel, then publishes with PyPI
-# trusted publishing: configure the "pypi" environment and this workflow on PyPI.
+# Push a tag vX.Y.Z whose version matches pyproject.toml and that has a `## X.Y.Z` section in
+# CHANGELOG.md (`just release X.Y.Z` makes both); that section is the GitHub release's notes. Builds
+# abi3 wheels (one per platform, for every Python >= 3.11) and an sdist, tests each native wheel,
+# then publishes with PyPI trusted publishing: configure the "pypi" environment and this workflow on
+# PyPI.
 on:
   push:
     tags: ["v*"]
@@ -17,6 +19,10 @@ jobs:
         run: |
           version=$(uvx --from toml-cli toml get --toml-path pyproject.toml project.version)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != v$version"; exit 1; }
+      - name: Check CHANGELOG.md has notes for the tag
+        run: |
+          awk -v h="## ${GITHUB_REF_NAME#v}" '$0==h{f=1;next} /^## /{f=0} f' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md" || { echo "CHANGELOG.md has no notes for $GITHUB_REF_NAME"; exit 1; }
 
   wheels:
     needs: check-version
@@ -73,6 +79,10 @@ jobs:
       id-token: write
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -80,6 +90,8 @@ jobs:
       - run: ls -l dist
       - uses: pypa/gh-action-pypi-publish@release/v1
       - name: GitHub release
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+        run: |
+          awk -v h="## ${GITHUB_REF_NAME#v}" '$0==h{f=1;next} /^## /{f=0} f' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
         env:
           GH_TOKEN: ${{ github.token }}
