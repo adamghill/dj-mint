@@ -46,6 +46,7 @@ Postgres for the built-in models:
 
 Profile one variant:
   python django_orm_bench.py --profile wide/list_qs
+  just profile wide/mint_list                      # flamegraph with Rust, CPython and SQLite frames
 """
 
 import argparse
@@ -658,6 +659,39 @@ How to read the tables
   django columns run with it uninstalled. --verbose adds the per-layer diagnostic loops."""
 
 
+def flamegraph(name, fn, seconds=5):
+    """Sample `fn` in a loop with chronon; nothing is timed. On macOS native frames are included
+    without root. Linux can't do that from inside the process, so there it is Python frames only."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    import chronon
+
+    native = sys.platform == "darwin"
+    out = Path(".cache/profile") / name.replace("/", "-")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    recording, svg = f"{out}.bin", f"{out}.svg"
+
+    # run_batch() installs dj_mint for the mint_* variants; calling fn() directly profiles stock.
+    run_batch(fn, 5)  # imports and the shape cache, so they aren't in the profile
+    runs = max(int(seconds / (run_batch(fn, 20) / 20)), 1)
+    with chronon.profile_self(recording, interval_us=1000, native=native):
+        elapsed = run_batch(fn, runs)
+    subprocess.run(
+        [shutil.which("chronon"), "replay", recording, "-o", svg],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    print(f"{name}: {runs} runs in {elapsed:.1f}s")
+    if not native:
+        print(
+            "Python frames only: for Rust frames on Linux use `chronon run --native -- python ...`"
+        )
+    print(f"flamegraph: {svg}\nrecording:  {recording} (`chronon replay` converts it)")
+
+
 def _ms(v):
     """Median render: 3 decimals below 1ms so adjacent ratios reconcile -
     paired_ratio compares per-round samples, not the rounded medians."""
@@ -840,6 +874,10 @@ def main():
     )
     p.add_argument("--profile", help="workload/variant to cProfile, e.g. wide/list_qs")
     p.add_argument(
+        "--flamegraph",
+        help="workload/variant to sample with chronon instead of benchmarking (`just profile`)",
+    )
+    p.add_argument(
         "--verbose", action="store_true", help="show all diagnostic variants in one table"
     )
     p.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"))
@@ -900,6 +938,21 @@ def main():
             "wide+annotate": (Wide, None, None, lambda n: {"n": Count("author__name")}),
             "wide+annotate-sum": (Wide, None, None, lambda n: {"s": Sum("views")}),
         }
+
+    if args.flamegraph:
+        try:
+            wname, _, vname = args.flamegraph.rpartition("/")
+            if wname not in workloads:
+                p.error(f"unknown workload {wname!r}, choose from: {', '.join(workloads)}")
+            model, sr, fkw, akw = workloads[wname]
+            variants, _, _ = make_variants(model, row_counts[0], "default", sr, fkw, akw)
+            if vname not in variants:
+                p.error(f"unknown variant {vname!r}, choose from: {', '.join(variants)}")
+            flamegraph(args.flamegraph, variants[vname])
+        finally:
+            if built:
+                teardown(connection, *built)
+        return
 
     # Without --verbose only the variants the tables show are timed (plus raw_cursor for the
     # rough split of list(qs)); the diagnostic loops would only cost run time.

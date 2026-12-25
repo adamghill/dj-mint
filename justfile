@@ -64,6 +64,10 @@ bench-table *ARGS:
 bench-djox *ARGS:
     uv run --with djox python django_orm_bench.py --djox {{ ARGS }}
 
+# Flamegraph of one benchmark, Rust frames included on macOS. e.g. `just profile wide+filter/mint_list --rows 100`
+profile TARGET="wide/mint_list" *ARGS="":
+    env -u PYTHONDONTWRITEBYTECODE uv run --with chronon-profiler python django_orm_bench.py --flamegraph {{ TARGET }} {{ ARGS }}
+
 # Lint Python
 lint:
     .venv/bin/ruff check python tests ci
