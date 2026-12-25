@@ -1287,7 +1287,7 @@ def _spec_detail(struct, value, connection):
     flag _leaf_clause()'s negated-In sibling rule keys on (dedupe drops
     Nones, so the bare detail can't distinguish in=[1] from in=[1,None])."""
     try:
-        dkey = (struct, connection.alias, _param_vkey(value))
+        dkey = (struct, connection.alias, _param_vkey(value, struct[1]))
         detail = _DETAIL_MEMO.get(dkey, _MISS)
     except TypeError:
         dkey = None
@@ -1482,8 +1482,8 @@ _PARAMS_EMPTY = "params:emptyresultset"
 
 # (struct, db, value_key) -> params tuple | _PARAMS_EMPTY. Params derive
 # deterministically from (lookup, field, value, connection) for whitelisted
-# rhs_is_direct_value() leafs; value_key is a content snapshot (pk for model
-# instances, an itemwise tuple for sequences) so mutating a value can never
+# rhs_is_direct_value() leafs; value_key is a content snapshot (the related columns for
+# model instances, an itemwise tuple for sequences) so mutating a value can never
 # serve stale params.
 _PARAMS_MEMO = ShapeCache()
 
@@ -1497,17 +1497,27 @@ _REPR_EXACT = frozenset(
 )
 
 
-def _param_vkey(value):
+def _param_vkey(value, lhs=None):
     """Exact content key for a spec value: (type, representation) so values that merely
     compare equal (1 / 1.0 / True / Decimal("1.0")) never share params. Raises TypeError for
-    values it can't key exactly; the memo lookup treats that as "don't memoize"."""
+    values it can't key exactly; the memo lookup treats that as "don't memoize".
+
+    A model instance's params are the columns its relation points at, which `to_field` makes
+    something other than the pk: only `lhs`, the leaf's column, says which. Without it (an
+    instance inside an expression) an instance can't be keyed."""
     cls = type(value)
     if cls in _EQ_EXACT:
         return (cls, value)
     if cls in _REPR_EXACT:
         return (cls, repr(value))
     if isinstance(value, Model):
-        return (cls, value.pk)
+        if lhs is None:
+            raise TypeError(f"cannot key {cls.__name__} without its lookup's column")
+        try:
+            columns = django_related_lookups.get_normalized_value(value, lhs)
+        except (AttributeError, ValueError):  # not a relation, or unsaved: stock decides
+            raise TypeError(f"cannot key {cls.__name__} exactly") from None
+        return (cls, tuple([_param_vkey(v) for v in columns]))
     if cls in (list, tuple):
         if len(value) > 1:
             types = set(map(type, value))
@@ -1515,7 +1525,7 @@ def _param_vkey(value):
                 # One exact type throughout (an `in` list of ints or strs): the items themselves
                 # are an exact key, built at C speed. A 3-tuple, so it can't meet the itemwise form.
                 return (cls, next(iter(types)), tuple(value))
-        return (cls, tuple(_param_vkey(v) for v in value))
+        return (cls, tuple(_param_vkey(v, lhs) for v in value))
     raise TypeError(f"cannot key {cls.__name__} exactly")
 
 
@@ -1644,7 +1654,7 @@ def _lazy_params(leaf_specs, compiler, connection, db, ann_exprs=()):
                 tzname = timezone.get_current_timezone_name() if settings.USE_TZ else None
             tz = tzname
         try:
-            vkey = (struct, db, tz, _param_vkey(value))
+            vkey = (struct, db, tz, _param_vkey(value, struct[1]))
             ent = _PARAMS_MEMO.get(vkey, _MISS)
         except TypeError:
             vkey = None

@@ -118,7 +118,9 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
 - **Cache keys must contain everything that changes the SQL *or the params*, and value keys must
   be exact.** `==`/hash is not exact: `1 == 1.0 == True`, `Decimal("1") == Decimal("1.0")`,
   `0.0 == -0.0`, yet they prepare to different params. Key on `(type, repr)` - see
-  `lazy._param_vkey`. (This exact mistake shipped once and returned wrong rows.) Never put
+  `lazy._param_vkey`. (This exact mistake shipped once and returned wrong rows.) A model instance
+  is keyed by the columns its relation points at, not its pk: `to_field` makes them differ, and the
+  column can change while the pk doesn't (`tests/unit/test_to_field_params.py`). Never put
   `BAD_DETAIL` (or any sentinel for "can't key this") in a key: it is one object for every
   unkeyable value, so they all share a slot. Don't memoize instead (`lazy._check_annotations`).
 - **Classify values after `get_prep_value()`, never raw.** Django dedupes `IN` values and decides
