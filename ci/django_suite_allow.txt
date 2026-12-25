@@ -3,3 +3,6 @@
 # fast fetch path doesn't call; RowIter honors chunk_size via fetchmany.
 queries.test_iterator.QuerySetIteratorTests.test_default_iterator_chunk_size
 queries.test_iterator.QuerySetIteratorTests.test_iterator_chunk_size
+# A timing test for XML parsing, which fails on stock too when the machine is busy. It calls no
+# dj_mint code: checked with sys.setprofile on Django 5.2 and 6.0.
+serializers.test_deserialization.TestDeserializer.test_crafted_xml_performance
