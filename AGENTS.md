@@ -32,6 +32,8 @@ just bench-scaling [--quick]     # fit t = a + b*n: fixed us/query vs us/row, st
 just bench-instructions          # callgrind instruction counts (Linux + valgrind only; CI: instructions.yml)
 just bench-instructions-docker   # the same on a Mac: valgrind has no Apple Silicon support, so it runs in a
                                  #   python:3.13-bookworm container (ci/valgrind.Dockerfile); needs Docker
+just profile [WORKLOAD/VARIANT]  # flamegraph via chronon (needs Python 3.13+), e.g. wide/list_qs for stock;
+                                 #   writes .cache/profile/. Shows where time goes, not whether it got faster
 just matrix                      # uvx nox -s tests: python x django matrix locally (`-s tests-3.13` for one)
 HYPOTHESIS_PROFILE=thorough pytest tests/unit/test_fuzz.py   # long differential fuzz
 ruff check python tests && ruff format python tests
