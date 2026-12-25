@@ -1,6 +1,6 @@
 # 0022. Postgres datetimes: Django 6.1's `timestamptz` loader on 5.2 and 6.0
 
-Status: Prototype · 2026-12-20 · [#29](https://github.com/adamghill/dj-mint/pull/29)
+Status: Accepted · 2026-12-20 · [#29](https://github.com/adamghill/dj-mint/pull/29)
 
 ## Context
 On Django 5.2 and 6.0 with psycopg 3, `BaseTzLoader` inherits from psycopg's pure-Python

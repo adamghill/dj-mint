@@ -1,5 +1,6 @@
 <h1 align="center">dj-mint</h1>
 <p align="center"><em>Same fresh Django ORM, but now with mintier models.</em> 💚</p>
+<p align="center"><a href="https://pypi.org/project/dj-mint/"><img alt="PyPI" src="https://img.shields.io/pypi/v/dj-mint"></a></p>
 
 `dj-mint` speeds up Django ORM reads. Add it to `INSTALLED_APPS` and querysets return the same model instances, SQL and errors as before, with less Python work per query and per row.
 
@@ -148,7 +149,7 @@ Tests import the compiled extension, so a stale build gives confusing failures. 
 ## Caveats
 
 - Compiled SQL is cached per query shape (structure, not values) for supported query forms. Everything else compiles normally each time.
-- Status: prototype. The Django suite passes, but it hasn't run under production traffic.
+- Status: alpha. The Django suite passes, but it hasn't run under production traffic.
 
 ## License
 
