@@ -1,3 +1,14 @@
 # Changelog
 
 ## Unreleased
+
+First release: faster Django ORM reads, with the same results, SQL and errors as stock Django.
+
+- Add model instances built in Rust, including `select_related()`, `only()`, `defer()` and
+  annotations.
+- Add `values()` and `values_list()` rows built in Rust.
+- Add reuse of compiled SQL between querysets with the same structure, `count()`, `exists()` and
+  `aggregate()` included.
+- Add `dj_mint.serialize()` and `dj_mint.to_json()`, which turn a queryset into dicts or JSON
+  without building model instances.
+- Add support for Python 3.11 to 3.14, Django 5.2, 6.0 and 6.1, PostgreSQL (psycopg 3) and SQLite.
