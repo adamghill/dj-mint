@@ -17,8 +17,8 @@ jobs:
   instructions:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
@@ -33,7 +33,7 @@ jobs:
         run: >
           python tests/bench/instructions.py --json instructions.json
           --compare tests/bench/instructions.base.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()  # a failed comparison is when the new numbers are wanted
         with:
           name: instructions
