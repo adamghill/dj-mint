@@ -29,6 +29,9 @@ narrow only costs a compile.
   lookups whose methods are Django core's or contrib.postgres's are cached now
   (`shape.sql_trust()`), and contrib.postgres's also key the value's type. Custom lookups that
   define a method, and GeoDjango's, run stock: slower than before, but never another value's SQL.
+- A model instance was keyed by its pk, but a foreign key with `to_field` filters on another
+  column. Once that column changed, `filter(owner=instance)` kept using the old value. Instances are
+  now keyed by the columns the relation points at, and not memoized inside expressions.
 
 ## Consequences
 Each key bug found is pinned as its own test and mutation-checked ([0015](0015-test-against-stock.md)).
