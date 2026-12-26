@@ -160,7 +160,8 @@ fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
 `QuerySet._fetch_all`'s chunked-fetch detection (`iterables._FETCH_ALL_CHUNKED`);
 `ModelIterable`/`ValuesIterable` `__iter__` bodies (mirrored, not wrapped).
 `psycopg_any.BaseTzLoader` on 5.2 and 6.0 (`tzloader.py`, ADR 0022: goes when 6.0 and 5.2 do).
-`_PyDict_NewPresized` is a private CPython API (the `abi3` feature uses plain `PyDict::new`).
+`_PyDict_NewPresized` is a private CPython API, declared in `src/ffi.rs` because PyO3 dropped it: check
+that a new Python still exports it (the `abi3` feature and Windows builds use plain `PyDict::new`).
 
 ## Conventions
 

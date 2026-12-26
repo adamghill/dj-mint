@@ -10,21 +10,28 @@ use std::ptr;
 // Small safe wrappers around the raw CPython calls.
 // ---------------------------------------------------------------------------
 
+// PyO3 0.28 dropped its declaration of this private function; CPython 3.11-3.15 still export it.
+#[cfg(not(any(feature = "abi3", windows)))]
+extern "C" {
+    fn _PyDict_NewPresized(minused: ffi::Py_ssize_t) -> *mut ffi::PyObject;
+}
+
 /// PyDict::new presized to `n` entries: dicts filled all at once (values()
 /// rows, serialize dicts, JSON objects) skip the growth-resize pass.
 /// (_PyDict_NewPresized is private but stable since 3.5; there's no public
 /// presize API.)
-#[cfg(not(feature = "abi3"))]
+#[cfg(not(any(feature = "abi3", windows)))]
 pub(crate) fn dict_new(py: Python<'_>, n: usize) -> PyResult<Bound<'_, PyDict>> {
     unsafe {
-        Bound::from_owned_ptr_or_err(py, ffi::_PyDict_NewPresized(n as ffi::Py_ssize_t))?
+        Bound::from_owned_ptr_or_err(py, _PyDict_NewPresized(n as ffi::Py_ssize_t))?
             .cast_into::<PyDict>()
             .map_err(|e| e.into())
     }
 }
 
-/// The stable ABI has no presize API: a plain dict (it grows as it's filled).
-#[cfg(feature = "abi3")]
+/// The stable ABI has no presize API, and on Windows PyO3 links only the functions it declares
+/// itself (raw-dylib): a plain dict (it grows as it's filled).
+#[cfg(any(feature = "abi3", windows))]
 pub(crate) fn dict_new(py: Python<'_>, _n: usize) -> PyResult<Bound<'_, PyDict>> {
     Ok(PyDict::new(py))
 }
