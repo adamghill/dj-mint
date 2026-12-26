@@ -29,8 +29,10 @@ pub(crate) enum Setter {
     SetAttr(Py<PyString>),
 }
 
-impl FromPyObject<'_> for Setter {
-    fn extract_bound(ob: &Bound<'_, PyAny>) -> PyResult<Self> {
+impl FromPyObject<'_, '_> for Setter {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
         let (kind, payload): (i64, Bound<'_, PyAny>) = ob.extract()?;
         let name = |p: &Bound<'_, PyAny>| -> PyResult<Py<PyString>> {
             Ok(intern(p.cast::<PyString>()?).unbind())

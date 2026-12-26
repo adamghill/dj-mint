@@ -31,7 +31,9 @@ use crate::fetch::{fetch_convert, fetch_hydrate, fetch_serialize};
 use crate::iter::{convert_iter, hydrate_iter, serialize_iter, RowIter};
 use crate::spec::{parse_spec, ParsedModelSpec};
 
-#[pymodule]
+// Free-threaded Python isn't tested, so importing this turns the GIL on there. That was PyO3's
+// default until 0.28.
+#[pymodule(gil_used = true)]
 fn _djmint(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ParsedModelSpec>()?;
     m.add_class::<ParsedPlan>()?;

@@ -23,8 +23,10 @@ pub(crate) struct Fetch<'py> {
     pub(crate) col_count: Option<usize>,
 }
 
-impl<'py> FromPyObject<'py> for Fetch<'py> {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+impl<'py> FromPyObject<'_, 'py> for Fetch<'py> {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         let (cursor, chunk_size, sentinel, col_count) = ob.extract()?;
         Ok(Fetch {
             cursor,
