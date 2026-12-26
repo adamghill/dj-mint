@@ -62,7 +62,7 @@ the same wheels on every PR, so a platform that breaks shows up before a release
   `uv pip install "django==5.2.*" pytest pytest-django hypothesis maturin`, then `maturin develop`).
   Aggregate `get_source_expressions()` has a different layout on 5.2 (`shape.expr_sig`); anything
   6.1-only must be guarded by `django.VERSION` (and `getattr(qs, "_cloning_enabled", True)`).
-- Python 3.11-3.14 x Django 5.2 / 6.0 / 6.1 (`nox -s tests`). Build needs `cargo`.
+- Python 3.11-3.15 x Django 5.2 / 6.0 / 6.1 (`nox -s tests`). Build needs `cargo`.
 
 Runtime switches: `DJ_MINT = {"ENABLED": False}` in Django settings makes the app a no-op;
 `{"LAZY": False}` keeps hydration and the shape cache but drops the lazy layer. `dj_mint.stats()`

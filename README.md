@@ -115,7 +115,7 @@ Limits:
 
 ## Testing
 
-Supported: Python 3.11–3.14 with Django 5.2, 6.0 and 6.1. Tests compare every fast-path result against stock Django, including the SQL and the resulting model state.
+Supported: Python 3.11–3.15 with Django 5.2, 6.0 and 6.1. Tests compare every fast-path result against stock Django, including the SQL and the resulting model state.
 
 ```bash
 just test                       # unit tests, in-memory SQLite
