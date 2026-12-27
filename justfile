@@ -82,6 +82,10 @@ fmt:
     .venv/bin/ruff format python tests ci
     .venv/bin/ruff check --fix python tests ci
 
+# Functions with a cyclomatic complexity over MAX: a reason to look, not to split. Never fails
+complexity MAX="10":
+    .venv/bin/ruff check --select C901 --config "lint.mccabe.max-complexity={{ MAX }}" --output-format concise --exit-zero python
+
 # Check types
 type *ARGS="python":
     .venv/bin/ty check {{ ARGS }}
