@@ -17,6 +17,10 @@ sync:
 test *ARGS:
     uv run pytest tests/unit {{ ARGS }}
 
+# The lines and branches the tests miss: test them, delete them, or leave them on purpose
+coverage *ARGS:
+    .venv/bin/python -m pytest tests/unit --cov=dj_mint {{ ARGS }}
+
 # Run unit tests on Postgres (host via DJ_MINT_TEST_HOST, default /tmp socket)
 test-postgres DB="benchdb":
     DJ_MINT_TEST_DB=postgres:{{ DB }} uv run pytest tests/unit
