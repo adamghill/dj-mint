@@ -12,6 +12,8 @@ build/
 # tooling
 .nox/
 .pytest_cache/
+.coverage
+.coverage.*
 .ruff_cache/
 .benchmarks/
 bench.json

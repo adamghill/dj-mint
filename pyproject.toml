@@ -47,6 +47,7 @@ dev = [
     "ty",
     "nox",
     "pytest",
+    "pytest-cov",
     "pytest-benchmark",
     "hypothesis>=6.100",
     "pytest-django>=4.9",
@@ -64,6 +65,16 @@ features = ["pyo3/extension-module"]
 # tests/bench configures Django differently; run it separately: pytest tests/bench
 testpaths = ["tests/unit"]
 pythonpath = ["tests"]
+
+[tool.coverage.run]
+branch = true
+
+[tool.coverage.report]
+# No fail_under: coverage finds untested code, it isn't a target.
+show_missing = true
+skip_covered = true
+skip_empty = true
+sort = "cover"
 
 [tool.ruff]
 src = ["python", "tests", "tests/unit"]
