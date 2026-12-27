@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "dj-mint"
-version = "0.0.1"
+version = "0.1.0"
 description = "A Rust fast path for Django ORM reads. Same ORM, fewer nanoseconds."
 readme = "README.md"
 requires-python = ">=3.11"

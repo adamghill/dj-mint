@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.0
+
 First release: faster Django ORM reads, with the same results, SQL and errors as stock Django.
 
 - Add model instances built in Rust, including `select_related()`, `only()`, `defer()` and
