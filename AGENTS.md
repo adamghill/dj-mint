@@ -41,6 +41,8 @@ ruff check python tests && ruff format python tests
 cargo fmt --check && cargo clippy -- -D warnings
 just check                       # lint + ty + rust + tests (recipes no longer swallow failures)
 just test-django-suite queries lookup    # Django's own suite under dj_mint (clones into .cache/)
+just test-packages [--django 5.2] [mptt ...]   # third-party packages' own suites, stock vs dj_mint
+                                 #   (~4 min for all 14; packages.yml runs it weekly)
 ```
 
 Release: bump `version` in `pyproject.toml` (the only place it lives; `Cargo.toml` is not
@@ -81,6 +83,11 @@ Run `just test-django-suite` before merging a change to the lazy layer or the sh
 caught bugs (pickling, grouped `count()`) that the unit tests, the fuzzer and CI all passed.
 Anything dj_mint hangs on a `Query` must reduce to `None` when pickled or deep-copied
 (`execute.CompileCache`).
+
+Run `just test-packages` too: these packages bring their own `QuerySet`, `Query` and iterable classes,
+which Django's suite hardly does. 0.1.0 returned soft-deleted rows with django-safedelete, and only its
+suite showed it. A test that fails only with dj_mint is a bug; one that can't be goes in `ALLOWED` in
+`ci/test_packages.py`, with the reason.
 
 Never probe an unknown value with `hasattr()` before ruling out querysets: a missing attribute on a
 `LazyQuerySet` goes through `__getattr__` and realizes it (`lazy._is_iterator`).
