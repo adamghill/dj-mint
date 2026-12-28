@@ -102,9 +102,9 @@ def test_same_as_stock(name):
 def test_subquery_annotations_skip_the_lazy_record(make, monkeypatch):
     """No scratch-query check, no recorded op: the annotation goes to stock as given."""
     seen = []
-    original = lazy._check_annotations
+    original = lazy.record._check_annotations
     monkeypatch.setattr(
-        lazy,
+        lazy.record,
         "_check_annotations",
         lambda model, prior, items, select: (
             seen.extend(alias for alias, _ in items),
@@ -131,9 +131,9 @@ def test_subquery_filters_skip_resolution(make, skipped, monkeypatch):
     """A filter() holding a subquery anywhere (kwarg value or positional) goes to stock before
     any of its kwargs are resolved."""
     seen = []
-    original = lazy._resolve_specs
+    original = lazy.resolve._resolve_specs
     monkeypatch.setattr(
-        lazy, "_resolve_specs", lambda *a, **k: (seen.extend(a[1]), original(*a, **k))[1]
+        lazy.record, "_resolve_specs", lambda *a, **k: (seen.extend(a[1]), original(*a, **k))[1]
     )
     qs = make()
     assert not isinstance(qs, lazy.LazyQuerySet)

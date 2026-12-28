@@ -2,7 +2,7 @@
 
 Extract/Trunc transforms (made__year, made__date, made__hour, ...) and YearLookup bounds read the
 *current* timezone when they compile; a plain column lookup never does. The lazy layer keys its
-params memo by the timezone name only for leaves that can depend on it (`lazy._tz_free`), so a
+params memo by the timezone name only for leaves that can depend on it (`lazy.params._tz_free`), so a
 plain filter doesn't pay for asking. Each chain here runs warm under one timezone, then under
 another: every run must match stock under the same timezone.
 """

@@ -11,7 +11,7 @@ from django.db import transaction
 from django.db.models import Case, Count, IntegerField, Q, Value, When
 from django.db.models.query import QuerySet
 
-from dj_mint.lazy import _param_vkey
+from dj_mint.lazy.keys import _param_vkey
 from helpers import stock
 from testapp.models import Gadget
 

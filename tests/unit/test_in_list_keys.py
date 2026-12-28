@@ -1,5 +1,5 @@
-"""Long `in` lists are keyed and classified at C speed (lazy._param_vkey, shape.lookup_detail,
-lazy._resolve_spec) when every item has one exact type. These pin that the fast paths stay exact:
+"""Long `in` lists are keyed and classified at C speed (lazy.keys._param_vkey, shape.lookup_detail,
+lazy.resolve._resolve_spec) when every item has one exact type. These pin that the fast paths stay exact:
 values that compare equal but prepare differently must never share a memo slot or a shape."""
 
 import pytest
@@ -33,7 +33,7 @@ def _same_as_stock(make):
 
 def test_vkey_keeps_the_item_type():
     """[True, False] == [1, 0] and they hash alike; a key on the items alone conflates them."""
-    keys = {lazy._param_vkey(v) for v in ([True, False], [1, 0], (1, 0), [1.0, 0.0])}
+    keys = {lazy.keys._param_vkey(v) for v in ([True, False], [1, 0], (1, 0), [1.0, 0.0])}
     assert len(keys) == 4
 
 

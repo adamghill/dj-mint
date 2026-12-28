@@ -163,7 +163,7 @@ def sql_trust(lookup_cls):
 
 def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True, plain=frozenset()):
     """The value-dependent tail of a leaf signature - shared by leaf_sig()
-    (real leafs) and lazy.py's _spec_detail (leaf specs), so both compute
+    (real leafs) and lazy/build.py's _spec_detail (leaf specs), so both compute
     the same detail from (class, lhs output_field, rhs) without needing a
     constructed leaf. BAD_DETAIL when the rhs can't be fingerprinted.
 
@@ -196,7 +196,7 @@ def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True, plain
         try:
             if prepped or (plain and lookup_cls is In and set(map(type, rhs)) <= plain):
                 # `plain`: types whose get_prep_value() returns each item unchanged here
-                # (lazy._plain_value_types()), so the raw items are what In dedupes.
+                # (lazy.resolve._plain_value_types()), so the raw items are what In dedupes.
                 values = rhs
             else:
                 values = _prepped_in_values(lookup_cls, output_field, rhs)

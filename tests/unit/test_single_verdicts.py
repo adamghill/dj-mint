@@ -80,7 +80,7 @@ def test_aggregate_annotated_chains_are_served_from_the_cache(data, name):
 @pytest.mark.parametrize("name", ["F exists", "F count", "alias count"])
 def test_non_aggregate_verdict_is_decided_once(data, name):
     FORMS[name]()
-    with mock.patch.object(lazy, "query_shape", wraps=lazy.query_shape) as walk:
+    with mock.patch.object(lazy.evaluate, "query_shape", wraps=lazy.evaluate.query_shape) as walk:
         FORMS[name]()
         FORMS[name]()
     # Warm: the verdict is cached, so the lazy layer itself walks no real shape. (A shape the
