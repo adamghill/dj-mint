@@ -37,5 +37,11 @@ reported no speedup with it.
   break any query. An exact type check on a queryset should be rare, and `isinstance()` works.
 
 ## Deferred
-- Overriding `_clone()` to carry an attribute through the chain is common. Recording those needs
-  the attribute carried from op to op without calling `_clone()`.
+- Overriding `_clone()` and `__init__()` to carry an attribute through the chain. The two go together:
+  django-parler, django-polymorphic, django-simple-history, django-model-utils and wagtail all
+  override both. A prototype that calls the project's `_clone()` once per recorded op, with
+  `super()._clone()` returning a cheap lazy copy, matched stock on attributes, SQL and the number of
+  `_clone()` calls. `get()` went from 1.3x to 3.0x (SQLite). Still open: a `_clone()` or `__init__()`
+  that reads `.query` must continue on stock from that op.
+- It wouldn't help most of those packages. All but django-parler also override `filter()`,
+  `annotate()`, `select_related()` or similar, or set their own iterable class.
