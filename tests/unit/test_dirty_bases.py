@@ -10,6 +10,8 @@ lazy layer would record), the clean chain is warmed first, then the dirty chain 
 rows, instance state and SQL, or the same exception.
 """
 
+import re
+
 import pytest
 from django.db import connection, transaction
 from django.db.models import Count, F, FilteredRelation, Q, QuerySet, Value
@@ -100,6 +102,9 @@ BASES = {
 }
 
 
+_CURSOR_NAME = re.compile(r"_django_curs_\w+")  # Postgres: iterator()'s cursors are numbered
+
+
 def _run(make):
     """Build the queryset inside the capture: filter() itself raises on a slice or a union."""
     try:
@@ -107,7 +112,7 @@ def _run(make):
             rows = [instance_state(r) if hasattr(r, "_state") else r for r in make()]
     except Exception as e:
         return ("raised", type(e).__name__, str(e))
-    return rows, [q["sql"] for q in ctx.captured_queries]
+    return rows, [_CURSOR_NAME.sub("CURSOR", q["sql"]) for q in ctx.captured_queries]
 
 
 @pytest.mark.parametrize("name", list(BASES))
