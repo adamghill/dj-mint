@@ -12,7 +12,7 @@ reported no speedup with it.
 - For a project's class `Q`, record on a generated `(Q, LazyQuerySet)` subclass. `Q`'s methods run
   first and `super()` reaches the lazy layer where it would reach `QuerySet`.
 - Only if `Q` and its parents override nothing the lazy layer takes a shortcut past. New names are
-  fine. So are `_fetch_all()`, `as_manager()` and the write methods (`lazy._OVERRIDABLE`), because
+  fine. So are `_fetch_all()`, `as_manager()` and the write methods (`lazy.queryset._OVERRIDABLE`), because
   the lazy layer calls or leaves those where stock does. `_clone()`, `filter()`, `__init__()` and
   every other override send the class to stock, as before.
 - The verdict is kept on the class and rechecked by the size of the class dicts, so a method

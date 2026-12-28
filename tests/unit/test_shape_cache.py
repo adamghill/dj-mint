@@ -859,7 +859,7 @@ def test_lazy_annotate_call_time_raises():
     same exceptions (not defer them to eval)."""
     from django.core.exceptions import FieldError
 
-    from dj_mint.lazy import mint_annotate
+    from dj_mint.lazy.record import mint_annotate
 
     with pytest.raises(TypeError, match="non-expression"):
         mint_annotate(Author.objects.all(), x=1)

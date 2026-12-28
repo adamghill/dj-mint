@@ -17,7 +17,7 @@ from uuid import UUID
 import pytest
 
 from dj_mint.cache import set_admission
-from dj_mint.lazy import _param_vkey
+from dj_mint.lazy.keys import _param_vkey
 from fuzz_helpers import (
     SLICES,
     TARGETS,
@@ -304,7 +304,7 @@ def test_exact_expr_key_distinguishes_equal_literals():
 
     from django.db.models import F, Value
 
-    from dj_mint.lazy import _exact_expr_key
+    from dj_mint.lazy.keys import _exact_expr_key
 
     exprs = [Value(1), Value(1.0), Value(True), Value(D(1)), Value(D("1.0")), Value("1")]
     assert len({_exact_expr_key(e) for e in exprs}) == len(exprs)
@@ -452,7 +452,7 @@ def test_exact_expr_key_follows_live_lookup_state():
     from django.db.models import F, Sum
     from django.db.models.lookups import GreaterThan
 
-    from dj_mint.lazy import _exact_expr_key
+    from dj_mint.lazy.keys import _exact_expr_key
 
     a, b = GreaterThan(F("pages"), 1), GreaterThan(F("pages"), 1)
     b.rhs = 2

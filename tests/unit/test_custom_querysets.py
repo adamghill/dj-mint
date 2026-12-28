@@ -299,7 +299,9 @@ def test_fetch_all_override_runs_as_often_as_in_stock(make, second_sight):
         assert _fetch_calls(make) == expected
 
 
-@pytest.mark.parametrize("fallback", [lazy._UNSEEN, lazy._REALIZE], ids=["unseen", "realize"])
+@pytest.mark.parametrize(
+    "fallback", [lazy.build._UNSEEN, lazy.evaluate._REALIZE], ids=["unseen", "realize"]
+)
 def test_fetch_all_override_runs_once_when_the_lazy_layer_gives_up(fallback, monkeypatch):
     """The recorded chain is then fetched by the realized queryset, which is of the project's
     class too: its override must not run a second time inside the first."""
@@ -309,7 +311,7 @@ def test_fetch_all_override_runs_once_when_the_lazy_layer_gives_up(fallback, mon
 
     with stock():
         expected = _fetch_calls(read)
-    monkeypatch.setattr(lazy, "_lazy_rows", lambda lqs, db: fallback)
+    monkeypatch.setattr(lazy.queryset, "_lazy_rows", lambda lqs, db: fallback)
     assert _fetch_calls(read) == expected
 
 

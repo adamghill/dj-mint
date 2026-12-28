@@ -101,7 +101,7 @@ def set_limits(shapes=None, memos=None):
 
     shapes: compiled-SQL entries. They hold compiler *layouts* only - detach_compiler() strips
         every request value - so this is purely a memory/speed trade-off.
-    memos: the value-keyed memos in lazy.py (prepared params per exact filter value, built
+    memos: the value-keyed memos in lazy/ (prepared params per exact filter value, built
         annotation shapes per annotation expression). These map *content* to results, so each
         entry keeps the filter value / annotation literal it was computed for. They are bounded
         (oldest evicted first) but not value-free: lower this, or set 0 to disable the lazy

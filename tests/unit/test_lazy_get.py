@@ -153,9 +153,9 @@ def test_values_with_expressions_skips_the_lazy_annotate_path(monkeypatch):
     from django.db.models import F
 
     seen = []
-    original = lazy._lazy_annotate
+    original = lazy.record._lazy_annotate
     monkeypatch.setattr(
-        lazy, "_lazy_annotate", lambda *a, **k: (seen.append(1), original(*a, **k))[1]
+        lazy.record, "_lazy_annotate", lambda *a, **k: (seen.append(1), original(*a, **k))[1]
     )
     got = list(Book.objects.filter(pages__lt=5).values(t=F("title")))
     assert not seen

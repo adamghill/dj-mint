@@ -158,7 +158,7 @@ FORMS = {
         lambda: B.filter(pages__gt=1)[:3].count(),
         0.40,
     ),  # 0.23 sqlite / 0.31 pg
-    # Subqueries go straight to stock (lazy._has_subquery / _subquery_args). `in queryset` still
+    # Subqueries go straight to stock (lazy.record._has_subquery / _subquery_args). `in queryset` still
     # records the inner A.filter() and then realizes it: cheaper recording (step 7) moves that.
     "in queryset": (
         lambda: list(B.filter(pages__lt=3, author__in=A.filter(name="a1"))),
@@ -214,7 +214,7 @@ REGRESSIONS = {
     "save": (_save, 1.06),  # 1.02 sqlite / 1.02 pg
     "update": (_update, 1.08),  # 1.05 sqlite / 1.04 pg
     "delete": (_delete, 1.08),  # 1.05 sqlite / 1.04 pg
-    # read terminals that fall back: handed to the real queryset in one step (lazy._realized_call)
+    # read terminals that fall back: handed to the real queryset in one step (lazy.queryset._realized_call)
     "filter().aggregate()": (
         lambda: B.filter(pages__lt=500).aggregate(m=Max("pages")),
         1.07,

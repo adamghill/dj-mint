@@ -4,7 +4,7 @@ dj_mint - a Rust fast path for Django ORM reads.
 Django still builds the Query, compiles the SQL and runs it on its own connection; dj_mint
 replaces the per-row work (converters + Model.from_db, values()/values_list() emission) with a
 Rust function, and skips repeated Query construction/compilation for queries of the same
-*shape* (see compiler.py and lazy.py). Transactions, pooling, routers, the test runner and
+*shape* (see shape.py and lazy/). Transactions, pooling, routers, the test runner and
 every backend keep working because they are untouched.
 
 Safety: the fast path is only taken when it can produce output identical to stock Django;

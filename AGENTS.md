@@ -90,7 +90,7 @@ suite showed it. A test that fails only with dj_mint is a bug; one that can't be
 `ci/test_packages.py`, with the reason.
 
 Never probe an unknown value with `hasattr()` before ruling out querysets: a missing attribute on a
-`LazyQuerySet` goes through `__getattr__` and realizes it (`lazy._is_iterator`).
+`LazyQuerySet` goes through `__getattr__` and realizes it (`lazy.record._is_iterator`).
 
 ## Architecture (three layers, each independently disable-able in principle)
 
@@ -104,7 +104,7 @@ Never probe an unknown value with `hasattr()` before ruling out querysets: a mis
    its *second* use (`cache.SeenSet`): filling costs more than stock's own compile, so a shape used
    once (a new offset, a one-off report) runs the plain path, and the lazy layer's first sight
    compiles without even walking a shape (`shape.plain_compile()`).
-3. **Lazy querysets** (`lazy.py`, ~2.4k lines). `filter()/exclude()/order_by()/[a:b]/...` record ops
+3. **Lazy querysets** (`lazy/`; its docstring maps the modules). `filter()/exclude()/order_by()/[a:b]/...` record ops
    instead of building a `Query`; evaluation maps ops straight onto the shape cache. This
    *reimplements* parts of Django's `names_to_path`, `trim_joins` and `JoinPromoter`.
 
@@ -126,11 +126,11 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
 - **Cache keys must contain everything that changes the SQL *or the params*, and value keys must
   be exact.** `==`/hash is not exact: `1 == 1.0 == True`, `Decimal("1") == Decimal("1.0")`,
   `0.0 == -0.0`, yet they prepare to different params. Key on `(type, repr)` - see
-  `lazy._param_vkey`. (This exact mistake shipped once and returned wrong rows.) A model instance
+  `lazy.keys._param_vkey`. (This exact mistake shipped once and returned wrong rows.) A model instance
   is keyed by the columns its relation points at, not its pk: `to_field` makes them differ, and the
   column can change while the pk doesn't (`tests/unit/test_to_field_params.py`). Never put
   `BAD_DETAIL` (or any sentinel for "can't key this") in a key: it is one object for every
-  unkeyable value, so they all share a slot. Don't memoize instead (`lazy._check_annotations`).
+  unkeyable value, so they all share a slot. Don't memoize instead (`lazy.record._check_annotations`).
 - **Classify values after `get_prep_value()`, never raw.** Django dedupes `IN` values and decides
   `bool`-ness *after* prep: `[0, 0.0]` is 1 raw value but 2 placeholders on a CharField;
   `flag=1`/`flag=0` are `True`/`False` and render as `WHERE flag` / `WHERE NOT flag` on Postgres.
@@ -154,7 +154,7 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
   `col_count`, no where tree / params / literals. Storing the real compiler also creates a
   `Query <-> compiler` reference cycle that Django's `test_select_related_memory_leak` flags. Add
   a case to `tests/unit/test_retention.py` for any new cache.
-- The value-keyed memos in `lazy.py` (`ShapeCache(kind="memos")`) intentionally map *content* to
+- The value-keyed memos in `lazy/` (`ShapeCache(kind="memos")`) intentionally map *content* to
   results, so they do hold literals until evicted. They are bounded; `cache.set_limits(memos=0)`
   switches them off. Annotation memos are keyed by `_exact_expr_key` - never by the expression
   object (`Value(1) == Value(1.0) == Value(True)` under `Expression.__eq__`).
@@ -162,9 +162,9 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
   `del cache[k]` outside the lock.
 
 - **A project's QuerySet class records only if it overrides nothing the lazy layer skips.** Its
-  chains are a generated `(Q, LazyQuerySet)` subclass (`lazy._custom_lazy_class`, ADR 0023), so its
+  chains are a generated `(Q, LazyQuerySet)` subclass (`lazy.queryset._custom_lazy_class`, ADR 0023), so its
   methods run first. A new shortcut past a stock method must not skip one listed in
-  `lazy._OVERRIDABLE`. Build a lazy queryset with `type(self)(...)` or the class `_lazy_class_for()`
+  `lazy.queryset._OVERRIDABLE`. Build a lazy queryset with `type(self)(...)` or the class `_lazy_class_for()`
   returns, never `LazyQuerySet(...)`, and call `QuerySet._fetch_all(realized)`, not
   `realized._fetch_all()`: that would run the project's override twice.
 
@@ -174,7 +174,7 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
 
 ## Django internals this code depends on (re-audit on every Django release)
 
-`names_to_path`, `trim_joins`, `JoinPromoter` (reimplemented in `lazy.py`); the closures in
+`names_to_path`, `trim_joins`, `JoinPromoter` (reimplemented in `lazy/resolve.py` and `lazy/build.py`); the closures in
 `SQLCompiler.get_related_selections` (matched by *code object* in `specs._setter_codes`; a test
 fails if Django reshapes them); `Query` attributes in `shape.query_shape` /
 `execute.compile_fingerprint`; `ModelState` fields (`hydration._build_state_proto`);
@@ -191,7 +191,7 @@ that a new Python still exports it (the `abi3` feature and Windows builds use pl
 - Tests compare against stock, not hand-written expectations: use
   `helpers.assert_same_as_stock` / `with stock():` and `fuzz_helpers.differential`.
 - `conftest.py` clears `SHAPE_CACHE` before every test; tests asserting on compiles/hit counts
-  rely on it. Other memos in `lazy.py` are cleared on `setting_changed`.
+  rely on it. Other memos in `lazy/` are cleared on `setting_changed`.
 - `tests/unit` runs with **first-use admission** (`conftest` -> `cache.set_admission(second_sight=False)`):
   the pinned bug tests and fuzz sequences assume a shape's first run fills, and were mutation-checked
   that way (under production's second-sight admission the fuzz module catches half as many planted
@@ -229,7 +229,7 @@ that a new Python still exports it (the `abi3` feature and Windows builds use pl
   `test_filtered_relation_*` tests plus the seeded chains. Removing `shape.py`'s `_filtered_relations` guard
   alone is *not* detectable and is harmless: the execute path regenerates SQL from the live query, so FR
   conditions missing from a shape key can't leak (the guards are defence in depth). Only the lazy layer
-  reuses cached SQL text, and only `lazy.py`'s FilteredRelation check keeps FR out of it.
+  reuses cached SQL text, and only `lazy/record.py`'s FilteredRelation check keeps FR out of it.
 - **Frame gates can't see everything.** `tests/bench/test_forms.py` pins mint/stock Python frames for ~45
   query forms (including the ones that fall back) on SQLite and Postgres. Wasted work that costs time but
   few frames (e.g. nested `annotate` inside stock `values(**expr)`) needs a spy test instead
@@ -303,7 +303,7 @@ reason nothing can see it; anything that can be seen is a bug.
 
 1. Reproduce under `with stock():` vs mint; diff rows *and* `CaptureQueriesContext` SQL.
 2. Run `tests/unit/fuzz_helpers.differential([chain, ...])` with the values involved.
-3. Suspect, in order: a memo/key that isn't exact (`lazy._PARAMS_MEMO`, `_BUILD_MEMO`, `_LEAF_MEMO`),
+3. Suspect, in order: a memo/key that isn't exact (`lazy.params._PARAMS_MEMO`, `_BUILD_MEMO`, `_LEAF_MEMO`),
    a shape key missing an input (`shape.query_shape`), a stale plan (`conversion` generation).
 4. `FUZZ_TRACE=1 pytest tests/unit/test_fuzz.py` prints the traceback behind each "EXC" outcome.
 5. `SHAPE_CACHE.clear()` + `lazy._forget_lazy_shapes()` to rule caching in or out.

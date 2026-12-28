@@ -100,7 +100,7 @@ def test_production_default_is_second_sight():
     from dj_mint import cache
 
     assert cache.SeenSet().active
-    assert cache.SHAPE_SEEN.active and lazy._BUILD_SEEN.active  # this module's fixture
+    assert cache.SHAPE_SEEN.active and lazy.build._BUILD_SEEN.active  # this module's fixture
 
 
 def test_memos_off_still_serves_lazily():
@@ -172,7 +172,7 @@ def test_annotated_exists_left_to_django_stops_trying(monkeypatch):
         expected = run()
     for _ in range(4):
         assert run() == expected
-    assert list(lazy._ANN_SINGLE.values()) == [cache.LEFT_TO_DJANGO]
+    assert list(lazy.evaluate._ANN_SINGLE.values()) == [cache.LEFT_TO_DJANGO]
     walks = []
     real = single.query_shape
     monkeypatch.setattr(single, "query_shape", lambda *a: walks.append(1) or real(*a))
@@ -192,4 +192,4 @@ def test_annotated_count_mint_serves_keeps_being_served():
         expected = run()
     for _ in range(4):
         assert run() == expected
-    assert list(lazy._ANN_SINGLE.values()) == [True]
+    assert list(lazy.evaluate._ANN_SINGLE.values()) == [True]

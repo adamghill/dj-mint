@@ -7,7 +7,7 @@ A cache key that is too broad serves another query's SQL: wrong rows, silently. 
 narrow only costs a compile.
 
 ## Decision
-- **Values are keyed by `(type, repr)`** (`lazy._param_vkey`), never by `==`/hash:
+- **Values are keyed by `(type, repr)`** (`lazy.keys._param_vkey`), never by `==`/hash:
   `1 == 1.0 == True`, `Decimal("1") == Decimal("1.0")`, `0.0 == -0.0`, yet they prepare to
   different params. Expressions by `_exact_expr_key`, never by `Expression.__eq__`.
 - **Classify values after `get_prep_value()`**, never raw: Django dedupes `IN` values and decides

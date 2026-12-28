@@ -116,7 +116,7 @@ def _describe(code):
 
 
 def frames_by_module(fn):
-    """{"dj_mint/lazy.py": 41, "models/query.py": 12, ...}: where fn()'s Python frames live."""
+    """{"lazy/build.py": 41, "models/query.py": 12, ...}: where fn()'s Python frames live."""
     from collections import Counter
 
     mon = sys.monitoring
