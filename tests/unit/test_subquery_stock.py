@@ -131,9 +131,9 @@ def test_subquery_filters_skip_resolution(make, skipped, monkeypatch):
     """A filter() holding a subquery anywhere (kwarg value or positional) goes to stock before
     any of its kwargs are resolved."""
     seen = []
-    original = lazy.resolve._resolve_specs
+    original = lazy.resolve.resolve_specs
     monkeypatch.setattr(
-        lazy.record, "_resolve_specs", lambda *a, **k: (seen.extend(a[1]), original(*a, **k))[1]
+        lazy.record, "resolve_specs", lambda *a, **k: (seen.extend(a[1]), original(*a, **k))[1]
     )
     qs = make()
     assert not isinstance(qs, lazy.LazyQuerySet)

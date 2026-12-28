@@ -126,7 +126,7 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
 - **Cache keys must contain everything that changes the SQL *or the params*, and value keys must
   be exact.** `==`/hash is not exact: `1 == 1.0 == True`, `Decimal("1") == Decimal("1.0")`,
   `0.0 == -0.0`, yet they prepare to different params. Key on `(type, repr)` - see
-  `lazy.keys._param_vkey`. (This exact mistake shipped once and returned wrong rows.) A model instance
+  `lazy.keys.param_vkey`. (This exact mistake shipped once and returned wrong rows.) A model instance
   is keyed by the columns its relation points at, not its pk: `to_field` makes them differ, and the
   column can change while the pk doesn't (`tests/unit/test_to_field_params.py`). Never put
   `BAD_DETAIL` (or any sentinel for "can't key this") in a key: it is one object for every
@@ -156,7 +156,7 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
   a case to `tests/unit/test_retention.py` for any new cache.
 - The value-keyed memos in `lazy/` (`ShapeCache(kind="memos")`) intentionally map *content* to
   results, so they do hold literals until evicted. They are bounded; `cache.set_limits(memos=0)`
-  switches them off. Annotation memos are keyed by `_exact_expr_key` - never by the expression
+  switches them off. Annotation memos are keyed by `exact_expr_key` - never by the expression
   object (`Value(1) == Value(1.0) == Value(True)` under `Expression.__eq__`).
 - `ShapeCache` writers take `.lock` (eviction iterates the dict); reads stay lock-free. Never
   `del cache[k]` outside the lock.
@@ -164,11 +164,11 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
 - **A project's QuerySet class records only if it overrides nothing the lazy layer skips.** Its
   chains are a generated `(Q, LazyQuerySet)` subclass (`lazy.queryset._custom_lazy_class`, ADR 0023), so its
   methods run first. A new shortcut past a stock method must not skip one listed in
-  `lazy.queryset._OVERRIDABLE`. Build a lazy queryset with `type(self)(...)` or the class `_lazy_class_for()`
+  `lazy.queryset._OVERRIDABLE`. Build a lazy queryset with `type(self)(...)` or the class `lazy_class_for()`
   returns, never `LazyQuerySet(...)`, and call `QuerySet._fetch_all(realized)`, not
   `realized._fetch_all()`: that would run the project's override twice.
 
-- **Every cached SQL is keyed on a plain `Query`.** `query_shape()`, `_single_shape()`, `_lazy_class_for()`
+- **Every cached SQL is keyed on a plain `Query`.** `query_shape()`, `_single_shape()`, `lazy_class_for()`
   and `compile_fingerprint()` each check `type(query)`: a project's `Query` subclass can filter or
   compile differently and no key would show it. A new cache needs the same check.
 
@@ -212,7 +212,7 @@ that a new Python still exports it (the `abi3` feature and Windows builds use pl
 ## Things that bit before
 
 - **A lazy chain that never verifies is silent, not wrong.** `_lazy_fill` compares the lazy shape to
-  Django's `query_shape()`; a mismatch puts the chain in `_LAZY_LEFT` and stock serves it forever. Output
+  Django's `query_shape()`; a mismatch puts the chain in `LAZY_LEFT` and stock serves it forever. Output
   stays correct, so only a *realization spy* notices (`tests/unit/test_lazy_get.py::test_no_query_is_realized`).
   Example: `Query.chain()` resets `used_aliases` on every clone, so `_lazy_build` clears `used` at the start
   of every op - without that, `filter(..).order_by()[:n]` (and so every `get()`) fell back to stock.
@@ -234,7 +234,7 @@ that a new Python still exports it (the `abi3` feature and Windows builds use pl
   query forms (including the ones that fall back) on SQLite and Postgres. Wasted work that costs time but
   few frames (e.g. nested `annotate` inside stock `values(**expr)`) needs a spy test instead
   (`test_values_with_expressions_skips_the_lazy_annotate_path`).
-- **Cache-key helpers are on the hot path.** `_exact_expr_key` runs per evaluation; it caches its result on
+- **Cache-key helpers are on the hot path.** `exact_expr_key` runs per evaluation; it caches its result on
   the expression stamped with `id(obj)` (copies get new ids, so a `resolve_expression()` copy never
   inherits a stale key). Keep leaf-type tests first in that function: the walk, not the dict lookup, is the cost.
 - **Instruction counts are noisy at startup scale** (~1e9 instr of interpreter startup vs ~1e5 per query):
@@ -303,7 +303,7 @@ reason nothing can see it; anything that can be seen is a bug.
 
 1. Reproduce under `with stock():` vs mint; diff rows *and* `CaptureQueriesContext` SQL.
 2. Run `tests/unit/fuzz_helpers.differential([chain, ...])` with the values involved.
-3. Suspect, in order: a memo/key that isn't exact (`lazy.params._PARAMS_MEMO`, `_BUILD_MEMO`, `_LEAF_MEMO`),
+3. Suspect, in order: a memo/key that isn't exact (`lazy.params.PARAMS_MEMO`, `BUILD_MEMO`, `LEAF_MEMO`),
    a shape key missing an input (`shape.query_shape`), a stale plan (`conversion` generation).
 4. `FUZZ_TRACE=1 pytest tests/unit/test_fuzz.py` prints the traceback behind each "EXC" outcome.
 5. `SHAPE_CACHE.clear()` + `lazy._forget_lazy_shapes()` to rule caching in or out.

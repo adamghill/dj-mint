@@ -11,7 +11,7 @@ from django.db import transaction
 from django.db.models import Case, Count, IntegerField, Q, Value, When
 from django.db.models.query import QuerySet
 
-from dj_mint.lazy.keys import _param_vkey
+from dj_mint.lazy.keys import param_vkey
 from helpers import stock
 from testapp.models import Gadget
 
@@ -88,4 +88,4 @@ def test_two_instances_with_one_pk():
 
 def test_an_instance_needs_its_column():
     with pytest.raises(TypeError):
-        _param_vkey(Gadget(pk=1, slug="a"))
+        param_vkey(Gadget(pk=1, slug="a"))

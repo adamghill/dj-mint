@@ -24,12 +24,12 @@ either differs, Django serves that chain from then on. SQL always comes from Dja
 from django.core.signals import setting_changed
 from django.db.models.query import QuerySet
 
-from .build import _BUILD_MEMO, _BUILD_SEEN, _DETAIL_MEMO
-from .evaluate import _ANN_SINGLE, _LAZY_LEFT
-from .params import _ANN_PARAMS_MEMO, _PARAM_COMPILERS, _PARAMS_MEMO, _PREFIX_MEMO
+from .build import BUILD_MEMO, BUILD_SEEN, DETAIL_MEMO
+from .evaluate import ANN_SINGLE, LAZY_LEFT
+from .params import ANN_PARAMS_MEMO, PARAM_COMPILERS, PARAMS_MEMO, PREFIX_MEMO
 from .queryset import LazyQuerySet as LazyQuerySet
 from .record import (
-    _ANN_CHECK,
+    ANN_CHECK,
     mint_alias,
     mint_annotate,
     mint_defer,
@@ -46,39 +46,39 @@ from .record import (
     mint_values,
     mint_values_list,
 )
-from .resolve import _LEAF_MEMO, _VFIELD_MEMO
+from .resolve import LEAF_MEMO, VFIELD_MEMO
 from .stock import (
-    _STOCK_ALIAS,
-    _STOCK_ANNOTATE,
-    _STOCK_DEFER,
-    _STOCK_DISTINCT,
-    _STOCK_EXCLUDE,
-    _STOCK_FILTER,
-    _STOCK_GET,
-    _STOCK_GETITEM,
-    _STOCK_ONLY,
-    _STOCK_ORDER_BY,
-    _STOCK_PREFETCH,
-    _STOCK_REVERSE,
-    _STOCK_SELECT_RELATED,
-    _STOCK_VALUES,
-    _STOCK_VALUES_LIST,
+    STOCK_ALIAS,
+    STOCK_ANNOTATE,
+    STOCK_DEFER,
+    STOCK_DISTINCT,
+    STOCK_EXCLUDE,
+    STOCK_FILTER,
+    STOCK_GET,
+    STOCK_GETITEM,
+    STOCK_ONLY,
+    STOCK_ORDER_BY,
+    STOCK_PREFETCH,
+    STOCK_REVERSE,
+    STOCK_SELECT_RELATED,
+    STOCK_VALUES,
+    STOCK_VALUES_LIST,
 )
 
 
 def _forget_lazy_shapes(**_details):
-    _LAZY_LEFT.clear()
-    _PARAM_COMPILERS.clear()
-    _LEAF_MEMO.clear()
-    _BUILD_MEMO.clear()
-    _BUILD_SEEN.clear()
-    _ANN_SINGLE.clear()
-    _ANN_PARAMS_MEMO.clear()
-    _PARAMS_MEMO.clear()
-    _DETAIL_MEMO.clear()
-    _PREFIX_MEMO.clear()
-    _VFIELD_MEMO.clear()
-    _ANN_CHECK.clear()
+    LAZY_LEFT.clear()
+    PARAM_COMPILERS.clear()
+    LEAF_MEMO.clear()
+    BUILD_MEMO.clear()
+    BUILD_SEEN.clear()
+    ANN_SINGLE.clear()
+    ANN_PARAMS_MEMO.clear()
+    PARAMS_MEMO.clear()
+    DETAIL_MEMO.clear()
+    PREFIX_MEMO.clear()
+    VFIELD_MEMO.clear()
+    ANN_CHECK.clear()
 
 
 setting_changed.connect(_forget_lazy_shapes)
@@ -94,40 +94,40 @@ def _name_like(fn, stock, name):
 
 
 def install_lazy():
-    QuerySet.filter = _name_like(mint_filter, _STOCK_FILTER, "filter")
-    QuerySet.exclude = _name_like(mint_exclude, _STOCK_EXCLUDE, "exclude")
-    QuerySet.order_by = _name_like(mint_order_by, _STOCK_ORDER_BY, "order_by")
-    QuerySet.reverse = _name_like(mint_reverse, _STOCK_REVERSE, "reverse")
-    QuerySet.distinct = _name_like(mint_distinct, _STOCK_DISTINCT, "distinct")
-    QuerySet.only = _name_like(mint_only, _STOCK_ONLY, "only")
+    QuerySet.filter = _name_like(mint_filter, STOCK_FILTER, "filter")
+    QuerySet.exclude = _name_like(mint_exclude, STOCK_EXCLUDE, "exclude")
+    QuerySet.order_by = _name_like(mint_order_by, STOCK_ORDER_BY, "order_by")
+    QuerySet.reverse = _name_like(mint_reverse, STOCK_REVERSE, "reverse")
+    QuerySet.distinct = _name_like(mint_distinct, STOCK_DISTINCT, "distinct")
+    QuerySet.only = _name_like(mint_only, STOCK_ONLY, "only")
     QuerySet.prefetch_related = _name_like(
-        mint_prefetch_related, _STOCK_PREFETCH, "prefetch_related"
+        mint_prefetch_related, STOCK_PREFETCH, "prefetch_related"
     )
-    QuerySet.defer = _name_like(mint_defer, _STOCK_DEFER, "defer")
-    QuerySet.__getitem__ = _name_like(mint_getitem, _STOCK_GETITEM, "__getitem__")
+    QuerySet.defer = _name_like(mint_defer, STOCK_DEFER, "defer")
+    QuerySet.__getitem__ = _name_like(mint_getitem, STOCK_GETITEM, "__getitem__")
     QuerySet.select_related = _name_like(
-        mint_select_related, _STOCK_SELECT_RELATED, "select_related"
+        mint_select_related, STOCK_SELECT_RELATED, "select_related"
     )
-    QuerySet.values = _name_like(mint_values, _STOCK_VALUES, "values")
-    QuerySet.values_list = _name_like(mint_values_list, _STOCK_VALUES_LIST, "values_list")
-    QuerySet.annotate = _name_like(mint_annotate, _STOCK_ANNOTATE, "annotate")
-    QuerySet.alias = _name_like(mint_alias, _STOCK_ALIAS, "alias")
-    QuerySet.get = _name_like(mint_get, _STOCK_GET, "get")
+    QuerySet.values = _name_like(mint_values, STOCK_VALUES, "values")
+    QuerySet.values_list = _name_like(mint_values_list, STOCK_VALUES_LIST, "values_list")
+    QuerySet.annotate = _name_like(mint_annotate, STOCK_ANNOTATE, "annotate")
+    QuerySet.alias = _name_like(mint_alias, STOCK_ALIAS, "alias")
+    QuerySet.get = _name_like(mint_get, STOCK_GET, "get")
 
 
 def uninstall_lazy():
-    QuerySet.filter = _STOCK_FILTER
-    QuerySet.exclude = _STOCK_EXCLUDE
-    QuerySet.order_by = _STOCK_ORDER_BY
-    QuerySet.reverse = _STOCK_REVERSE
-    QuerySet.distinct = _STOCK_DISTINCT
-    QuerySet.only = _STOCK_ONLY
-    QuerySet.prefetch_related = _STOCK_PREFETCH
-    QuerySet.defer = _STOCK_DEFER
-    QuerySet.__getitem__ = _STOCK_GETITEM
-    QuerySet.select_related = _STOCK_SELECT_RELATED
-    QuerySet.values = _STOCK_VALUES
-    QuerySet.values_list = _STOCK_VALUES_LIST
-    QuerySet.annotate = _STOCK_ANNOTATE
-    QuerySet.alias = _STOCK_ALIAS
-    QuerySet.get = _STOCK_GET
+    QuerySet.filter = STOCK_FILTER
+    QuerySet.exclude = STOCK_EXCLUDE
+    QuerySet.order_by = STOCK_ORDER_BY
+    QuerySet.reverse = STOCK_REVERSE
+    QuerySet.distinct = STOCK_DISTINCT
+    QuerySet.only = STOCK_ONLY
+    QuerySet.prefetch_related = STOCK_PREFETCH
+    QuerySet.defer = STOCK_DEFER
+    QuerySet.__getitem__ = STOCK_GETITEM
+    QuerySet.select_related = STOCK_SELECT_RELATED
+    QuerySet.values = STOCK_VALUES
+    QuerySet.values_list = STOCK_VALUES_LIST
+    QuerySet.annotate = STOCK_ANNOTATE
+    QuerySet.alias = STOCK_ALIAS
+    QuerySet.get = STOCK_GET

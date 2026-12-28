@@ -61,7 +61,7 @@ CASES = {
 # Annotation memos are keyed by expression *content* (Value literals, aggregate filters), so these
 # keep the literal until evicted. Bounded and tunable (cache.set_limits(memos=...)) but not
 # value-free; strict xfail so fixing it later flips the test loudly.
-# ("annotate-value" used to be here too: its probe has no exact key, and lazy.record._ANN_CHECK kept it
+# ("annotate-value" used to be here too: its probe has no exact key, and lazy.record.ANN_CHECK kept it
 # under a key shared by every such expression. Those aren't memoized now.)
 CONTENT_KEYED = {"annotate-agg"}
 

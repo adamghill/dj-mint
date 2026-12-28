@@ -23,7 +23,7 @@ from django.db.models.sql.query import Query
 
 from ..cache import ShapeCache
 from ..shape import column_sig, plain_join_field
-from .keys import _MISS
+from .keys import MISS
 
 
 def _resolve_chain(model, parts):
@@ -92,7 +92,7 @@ def _resolve_chain(model, parts):
     return emitted, active, cur_targets, field
 
 
-def _join_cols(field):
+def join_cols(field):
     """Django Join.join_cols for a forward relation field: (lhs column on the
     parent table, rhs column on the joined table) pairs. None for field
     types outside the FK/O2O model (M2M fields join via their through
@@ -106,7 +106,7 @@ def _join_cols(field):
     return tuple((f.column, t.column) for f, t in zip(local, remote, strict=False))
 
 
-def _pure_accessors(owner):
+def pure_accessors(owner):
     """owner's get_lookup/get_transform are the RegisterLookupMixin registry
     readers, not custom overrides.
 
@@ -139,7 +139,7 @@ def _accessor_owner(lhs):
     to its output_field, transforms answer on themselves, and a plain
     Expression's accessors delegate to its output_field too (annotation-ref
     leafs). An expr overriding either accessor answers on itself - probing
-    it would fire custom behavior _pure_accessors() exists to avoid."""
+    it would fire custom behavior pure_accessors() exists to avoid."""
     if isinstance(lhs, Col):
         return lhs.output_field
     t = type(lhs)
@@ -204,9 +204,9 @@ def _leaf_tail(lhs_base, rest, value, emitted, active_n, related):
     """The transform/lookup tail of leaf resolution, shared by field leafs
     (_resolve_leaf) and annotation-ref leafs (_resolve_ann_spec): resolve
     the `__tail` into transforms + a lookup class on lhs_base, gate the
-    rhs, and produce the spec. lhs_base is what _spec_leaf() rebuilds from
+    rhs, and produce the spec. lhs_base is what spec_leaf() rebuilds from
     - a Col for field leafs, the resolved annotation expr for aggrefs."""
-    is_aggref = emitted[:1] == (_AGGREF_EMIT,)
+    is_aggref = emitted[:1] == (AGGREF_EMIT,)
     if is_aggref:
         try:
             # The expr lands in _items_sig() - it must hash for memoizing.
@@ -218,7 +218,7 @@ def _leaf_tail(lhs_base, rest, value, emitted, active_n, related):
     # Lookups/transforms resolve on the lhs expression itself (Col -> the
     # field's; transforms like JSON KeyTransform override their registry).
     for tname in rest[:-1]:
-        if not _pure_accessors(_accessor_owner(lhs)):
+        if not pure_accessors(_accessor_owner(lhs)):
             return None
         tcls = lhs.get_transform(tname)
         if tcls is None:
@@ -230,7 +230,7 @@ def _leaf_tail(lhs_base, rest, value, emitted, active_n, related):
         transforms.append(tcls)
     if rest:
         lookup_name = rest[-1]
-        if not _pure_accessors(_accessor_owner(lhs)):
+        if not pure_accessors(_accessor_owner(lhs)):
             return None
         try:
             lookup_cls = lhs.get_lookup(lookup_name)
@@ -248,14 +248,14 @@ def _leaf_tail(lhs_base, rest, value, emitted, active_n, related):
                 return None
             transforms.append(tcls)
             lookup_name = "exact"
-            if not _pure_accessors(_accessor_owner(lhs)):
+            if not pure_accessors(_accessor_owner(lhs)):
                 return None
             lookup_cls = lhs.get_lookup("exact")
             if not isinstance(lookup_cls, type):
                 return None
     else:
         lookup_name = "exact"
-        if not _pure_accessors(_accessor_owner(lhs)):
+        if not pure_accessors(_accessor_owner(lhs)):
             return None
         lookup_cls = lhs.get_lookup("exact")
         if not isinstance(lookup_cls, type):
@@ -297,7 +297,7 @@ def _leaf_tail(lhs_base, rest, value, emitted, active_n, related):
         # Value() rhs and other prep'd Nones leave rhs non-None too).
         if lookup_name not in ("exact", "iexact"):
             return None  # stock raises ValueError - let it
-        if not _pure_accessors(_accessor_owner(lhs)):
+        if not pure_accessors(_accessor_owner(lhs)):
             return None
         lookup_cls = lhs.get_lookup("isnull")
         if not isinstance(lookup_cls, type):
@@ -322,22 +322,22 @@ def _resolve_ann_spec(ann_exprs, name, value):
     if expr is None:
         return None
     emitted = (
-        _AGGREF_EMIT,
+        AGGREF_EMIT,
         expr.contains_aggregate,
         expr.contains_over_clause,
     )
     return _leaf_tail(expr, parts[1:], value, emitted, 0, None)
 
 
-_AGGREF_EMIT = "aggref"
+AGGREF_EMIT = "aggref"
 
 
-def _ann_exprs(ops):
+def chain_ann_exprs(ops):
     """{alias: resolved expr} the chain's annotate ops record, record order."""
     return {a: res for op in ops if op[0] == "annotate" for a, _raw, res in op[1]}
 
 
-def _spec_leaf(spec, col=None):
+def spec_leaf(spec, col=None):
     """The Lookup instance a leaf spec describes - re-instantiated per use
     (process_rhs() is not idempotent). col overrides the spec col's alias
     with the one join bookkeeping resolved (a reuse or T%d alias)."""
@@ -354,7 +354,7 @@ _UNRESOLVED = "unresolved"
 # The resolved spec structure is value-independent once the value's type is
 # fixed; per-value branches (In materialization, the None -> IsNull rewrite,
 # related-model/expression item scans) are re-applied on hit.
-_LEAF_MEMO = ShapeCache()
+LEAF_MEMO = ShapeCache()
 
 # Lookups whose constructor, for a direct value and no transforms, only runs the lhs field's
 # get_prep_value() on the rhs (or on each item, for the In family) - Lookup.__init__,
@@ -411,9 +411,9 @@ _FIELD_PREP = Field.get_prep_value
 _FK_PREP = ForeignKey.get_prep_value
 
 
-def _plain_value_types(struct):
+def plain_value_types(struct):
     """The value types for which building this spec's lookup can't raise, warn or call user
-    code - so a memo hit can skip _spec_leaf()'s replay of stock's filter()-time validation.
+    code - so a memo hit can skip spec_leaf()'s replay of stock's filter()-time validation.
     Empty when that can't be proven: transforms, a lookup or a field that isn't stock's own."""
     lookup_cls, col, transforms = struct[0], struct[1], struct[2]
     if transforms or lookup_cls not in _PLAIN_LOOKUPS or Field.get_prep_value is not _FIELD_PREP:
@@ -442,17 +442,17 @@ def _plain_value_types(struct):
 def _resolve_spec(model, name, value):
     """Memoized _resolve_leaf(): returns (struct, value) or None."""
     key = (model, name, type(value))
-    ent = _LEAF_MEMO.get(key, _MISS)
-    if ent is _MISS:
+    ent = LEAF_MEMO.get(key, MISS)
+    if ent is MISS:
         spec = _resolve_leaf(model, name, value)
         if spec is None:
-            _LEAF_MEMO.put(key, _UNRESOLVED)
+            LEAF_MEMO.put(key, _UNRESOLVED)
             return None
         struct, spec_value = spec
         # spec_value differs from value for In materialization (an iterable
         # consumed into a list) and the None -> IsNull rewrite (True).
         mode = 0 if spec_value is value else (2 if spec_value is True else 1)
-        _LEAF_MEMO.put(key, (struct, mode, struct[6], _plain_value_types(struct)))
+        LEAF_MEMO.put(key, (struct, mode, struct[6], plain_value_types(struct)))
         return spec
     if ent is _UNRESOLVED:
         return None
@@ -476,16 +476,16 @@ def _resolve_spec(model, name, value):
                     plain = ()
         if not plain or not issubclass(struct[0], In):
             # A list rhs is only plain for the In family (Exact with a list prepares it whole).
-            _spec_leaf((struct, value))
+            spec_leaf((struct, value))
         return (struct, value)
     if related is not None and isinstance(value, Model) and not isinstance(value, related):
         return None
     # Replay the lookup's __init__ validation (get_prep_lookup()): stock runs
     # it inside .filter() - unsaved related instances, uncoercible values and
     # friends must raise there, not defer to evaluation. Skipped only where it
-    # provably can't raise, warn or call anything (_plain_value_types()).
+    # provably can't raise, warn or call anything (plain_value_types()).
     if type(value) not in plain:
-        _spec_leaf((struct, value))
+        spec_leaf((struct, value))
     return (struct, value)
 
 
@@ -522,7 +522,7 @@ def _snapshot(spec, value):
     # Stock's In family always prepares a new list from a direct-value rhs
     # (FieldGetDbPrepValueIterableMixin, RelatedIn): no need to build the lookup to find out.
     if not (struct[0] in _PLAIN_LOOKUPS and issubclass(struct[0], In) and not struct[2]) and (
-        _spec_leaf(spec).rhs is value
+        spec_leaf(spec).rhs is value
     ):
         return spec
     items = value.values() if isinstance(value, dict) else value
@@ -533,7 +533,7 @@ def _snapshot(spec, value):
     return (struct, copy.copy(value))
 
 
-def _resolve_specs(model, kwargs, ann=None):
+def resolve_specs(model, kwargs, ann=None):
     """(specs, kwargs) - [(struct, value), ...] in Q's sorted-kwargs
     order, plus kwargs with any single-use iterables materialized for the
     replay path - or None to fall back to stock. ann = the chain's
@@ -562,7 +562,7 @@ def _resolve_specs(model, kwargs, ann=None):
     return specs, (norm if norm is not None else dict(kwargs))
 
 
-def _resolve_q(model, q, ann=None):
+def resolve_q(model, q, ann=None):
     """(connector, negated, items, n_children) spec tree for a Q object, or
     None. items hold leaf specs or nested trees; n_children is the real
     len(q.children) (empty subtrees count for JoinPromoter voting).
@@ -573,7 +573,7 @@ def _resolve_q(model, q, ann=None):
     items = []
     for child in q.children:
         if isinstance(child, Q):
-            sub = _resolve_q(model, child, ann)
+            sub = resolve_q(model, child, ann)
             if sub is None:
                 return None
             cconn, cneg, citems, _ = sub
@@ -601,16 +601,16 @@ def _resolve_q(model, q, ann=None):
     return (q.connector, q.negated, tuple(items), len(q.children))
 
 
-_VFIELD_MEMO = ShapeCache()
+VFIELD_MEMO = ShapeCache()
 
 
-def _resolve_values_fields(model, fields):
+def resolve_values_fields(model, fields):
     """The fields tuple as values()/values_list() would store it, or None
     when a name needs machinery outside the lazy whitelist - lookups,
     annotations, expressions and M2M all resolve through Query.set_values()
     internals we don't reproduce."""
-    ok = _VFIELD_MEMO.get((model, fields), _MISS)
-    if ok is _MISS:
+    ok = VFIELD_MEMO.get((model, fields), MISS)
+    if ok is MISS:
         ok = True
         for name in fields:
             if not isinstance(name, str) or LOOKUP_SEP in name:
@@ -626,25 +626,25 @@ def _resolve_values_fields(model, fields):
             if not getattr(field, "concrete", False) or getattr(field, "many_to_many", False):
                 ok = False
                 break
-        _VFIELD_MEMO.put((model, fields), ok)
+        VFIELD_MEMO.put((model, fields), ok)
     return fields if ok else None
 
 
-def _iter_specs(items):
+def iter_specs(items):
     """Leaf specs in DFS order across a spec tree's items."""
     for item in items:
         if isinstance(item[0], str):
-            yield from _iter_specs(item[2])
+            yield from iter_specs(item[2])
         else:
             yield item
 
 
-def _is_nullable(field):
+def is_nullable(field):
     """Query.is_nullable(): nullable column or M2M."""
     return bool(field.null or (field.is_relation and field.many_to_many))
 
 
-def _apply_limits(low, high, start, stop):
+def apply_limits(low, high, start, stop):
     """Query.set_limits()'s accumulate-and-clamp semantics."""
     if stop is not None:
         high = min(high, low + stop) if high is not None else low + stop
@@ -653,10 +653,10 @@ def _apply_limits(low, high, start, stop):
     return low, high
 
 
-def _ops_sliced(ops):
+def ops_sliced(ops):
     """is_sliced over the recorded slice ops."""
     low, high = 0, None
     for op in ops:
         if op[0] == "slice":
-            low, high = _apply_limits(low, high, op[1], op[2])
+            low, high = apply_limits(low, high, op[1], op[2])
     return low != 0 or high is not None

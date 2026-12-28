@@ -27,17 +27,17 @@ from ..single import (
     single_key,
     stock_execute,
 )
-from .build import _NO_SHAPE, _UNSEEN, _VALUES_KINDS, _lazy_built
-from .params import _annotation_params, _lazy_params, _single_params
+from .build import NO_SHAPE, UNSEEN, VALUES_KINDS, lazy_built
+from .params import annotation_params, lazy_params, single_params
 
-_REALIZE = object()
+REALIZE = object()
 
 
 # Lazy shapes proven divergent from the real query's shape (or whose lazy
 # params didn't match): never retried. Separate from SHAPE_CACHE so lazy
 # bookkeeping can't masquerade as cached SQL and the cache stays shareable.
 class _BoundedSet(set):
-    """A set that forgets everything when it fills up. For _LAZY_LEFT that is safe: a forgotten
+    """A set that forgets everything when it fills up. For LAZY_LEFT that is safe: a forgotten
     divergent shape is simply re-verified (and re-marked) on its next evaluation."""
 
     def add(self, item):
@@ -46,7 +46,7 @@ class _BoundedSet(set):
         super().add(item)
 
 
-_LAZY_LEFT = _BoundedSet()
+LAZY_LEFT = _BoundedSet()
 
 
 def _lazy_fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
@@ -74,13 +74,13 @@ def _fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
     qs = lqs._realize()
     real_shape = query_shape(qs.query, connection)
     if real_shape is None or real_shape != lazy_shape:
-        _LAZY_LEFT.add(key)
+        LAZY_LEFT.add(key)
         return None
     if qs._iterable_class is ModelIterable:
         planned = model_plan(MintModelIterable(qs))
         vkeys = None
     else:
-        kind = _VALUES_KINDS.get(qs._iterable_class)
+        kind = VALUES_KINDS.get(qs._iterable_class)
         if kind is None:
             return None
         it_cls, vkind = kind
@@ -100,11 +100,11 @@ def _fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
         keys, plan, compiler, compiled = planned
         spec = ("values", vkeys[0], keys)
     try:
-        params = _lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
+        params = lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
     except EmptyResultSet:
         params = UNEXTRACTABLE
     if params is UNEXTRACTABLE or not same_values(list(compiled[1]), params):
-        _LAZY_LEFT.add(key)
+        LAZY_LEFT.add(key)
         return None
     # Global entries get a detached compiler (no Query values); this call keeps the real one.
     # model_plan()/values_plan() compiled through shaped_compile(), which has usually just
@@ -137,40 +137,40 @@ def _fill(lqs, key, lazy_shape, leafs, connection, ann_exprs=()):
 
 
 def _lazy_entry(lqs, db):
-    """(shape, leaf_specs, entry, connection) from the lazy cache, or _REALIZE
+    """(shape, leaf_specs, entry, connection) from the lazy cache, or REALIZE
     to materialize. entry = (sql, spec, plan, compiler); sql is None when the
     shape can provably match nothing. `db` is resolved once by the caller -
     qs.db is a property that calls the router."""
     if (
         lqs._fetch_mode is not DEFAULT_FETCH_MODE
-        and _tracks_peers(lqs)
+        and tracks_peers(lqs)
         and any(op[0] in ("select_related", "sr_clear") for op in lqs._lazy_ops)
     ):
         # FETCH_PEERS keeps one peer list per select_related() relation: stock does that
         # (eligibility.ineligible_reason). Decide before building a shape the read can't use.
-        return _REALIZE
+        return REALIZE
     connection = connections[db]
-    built = _lazy_built(lqs, connection, db)
-    if built is _NO_SHAPE:
-        return _REALIZE
-    if built is _UNSEEN:
-        return _UNSEEN
+    built = lazy_built(lqs, connection, db)
+    if built is NO_SHAPE:
+        return REALIZE
+    if built is UNSEEN:
+        return UNSEEN
     shape, leafs, vkind, ann_exprs = built
     # _fetch_mode is qs-level state (not on the Query) that changes what the
     # cached spec hydrates (state.fetch_mode/peers tracking) - key on it.
     # vkind distinguishes values()/values_list()/flat, which share a shape.
     key = (lqs.model, db, "lazy", fetch_mode(lqs), vkind, shape)
-    if key in _LAZY_LEFT:
-        return _REALIZE
+    if key in LAZY_LEFT:
+        return REALIZE
     entry = SHAPE_CACHE.get(key)
     if entry is None:
         entry = _lazy_fill(lqs, key, shape, leafs, connection, ann_exprs)
         if entry is None:
-            return _REALIZE
+            return REALIZE
     return shape, leafs, ann_exprs, entry, connection
 
 
-def _tracks_peers(lqs):
+def tracks_peers(lqs):
     """A model read under FETCH_PEERS (values() ignores the mode). Identity with the default
     mode first, so the usual queryset makes no call."""
     mode = lqs._fetch_mode
@@ -182,17 +182,17 @@ def _tracks_peers(lqs):
     )
 
 
-def _lazy_rows(lqs, db):
-    """list(qs) via the lazy path, or _REALIZE / _UNSEEN. `db` is resolved once by the caller."""
+def lazy_rows(lqs, db):
+    """list(qs) via the lazy path, or REALIZE / UNSEEN. `db` is resolved once by the caller."""
     resolved = _lazy_entry(lqs, db)
-    if resolved is _REALIZE or resolved is _UNSEEN:
+    if resolved is REALIZE or resolved is UNSEEN:
         return resolved
     _shape, leafs, ann_exprs, entry, connection = resolved
     sql, spec, plan, compiler = entry
     if sql is None:
         return []
     try:
-        params = _lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
+        params = lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
     except EmptyResultSet:
         return []
     rows = execute_rows(
@@ -205,27 +205,27 @@ def _lazy_rows(lqs, db):
     if isinstance(spec, tuple) and spec[0] == "values":
         return fetch_convert(spec[1], spec[2], plan.native, plan.helpers, rows)
     objs = fetch_hydrate(spec, plan.native, plan.helpers, rows)
-    if lqs._fetch_mode is not DEFAULT_FETCH_MODE and _tracks_peers(lqs):
+    if lqs._fetch_mode is not DEFAULT_FETCH_MODE and tracks_peers(lqs):
         finish_rows(objs, [], None)
     return objs
 
 
-def _lazy_iter(lqs, db, chunk_size):
+def lazy_iter(lqs, db, chunk_size):
     """A generator for qs.iterator(), or None to materialize."""
     resolved = _lazy_entry(lqs, db)
-    if resolved is _REALIZE or resolved is _UNSEEN:
+    if resolved is REALIZE or resolved is UNSEEN:
         return None
     _shape, leafs, ann_exprs, entry, connection = resolved
     sql, spec, plan, compiler = entry
     if sql is None:
         return iter(())
     try:
-        params = _lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
+        params = lazy_params(leafs, compiler, connection, connection.alias, ann_exprs)
     except EmptyResultSet:
         return iter(())
     compiled = (sql, tuple(params))
     col_count = compiler.col_count if compiler.has_extra_select else None
-    peers = [] if lqs._fetch_mode is not DEFAULT_FETCH_MODE and _tracks_peers(lqs) else None
+    peers = [] if lqs._fetch_mode is not DEFAULT_FETCH_MODE and tracks_peers(lqs) else None
 
     def gen():
         if connection.features.can_use_chunked_reads:
@@ -283,7 +283,7 @@ def _realize_pinned(lqs, db, pins):
     return qs
 
 
-def _lazy_single(lqs, kind):
+def lazy_single(lqs, kind):
     db = lqs.db
     pins = []
     try:
@@ -295,7 +295,7 @@ def _lazy_single(lqs, kind):
 
 # (model, db, kind, "annotated", lazy shape) -> LEFT_TO_DJANGO | True: whether count()/exists()
 # over an annotated chain of this shape is one mint_count()/mint_exists() can serve.
-_ANN_SINGLE = ShapeCache(kind="shapes")
+ANN_SINGLE = ShapeCache(kind="shapes")
 
 
 def _has_aggregate_annotation(lqs):
@@ -313,16 +313,16 @@ def _single(lqs, kind, db, pins):
 
     Miss: replay ops, verify lazy_shape[:8] and the joins [13] against query_shape(), run the
     stock call under QS_CAPTURE and verify lazily-derived params match
-    Django's captured params. Mismatch → _LAZY_LEFT → materialize forever."""
+    Django's captured params. Mismatch → LAZY_LEFT → materialize forever."""
     connection = connections[db]
-    built = _lazy_built(lqs, connection, db)
+    built = lazy_built(lqs, connection, db)
     qs = None
-    if built is _UNSEEN:
+    if built is UNSEEN:
         # First sight: plain stock (the second sight builds this chain's shape and captures).
         qs = _realize_pinned(lqs, db, pins)
         with stock_execute():
             return STOCK_COUNT(qs) if kind == "count" else STOCK_EXISTS(qs)
-    if built is _NO_SHAPE:
+    if built is NO_SHAPE:
         qs = _realize_pinned(lqs, db, pins)
         if _has_aggregate_annotation(lqs):
             with stock_execute():
@@ -330,7 +330,7 @@ def _single(lqs, kind, db, pins):
         return qs.count() if kind == "count" else qs.exists()
     shape, leafs, _vkind, ann_exprs = built
     whole = False
-    if ann_exprs and not shape[-3] and not _annotation_params(lqs.model, db, connection, ann_exprs):
+    if ann_exprs and not shape[-3] and not annotation_params(lqs.model, db, connection, ann_exprs):
         # An annotated chain whose annotations put no params in the SQL (F, Sum("x"), Count, Lower...):
         # its count()/exists() SQL - GROUP BY, the wrapping subquery and all - is a function of the
         # whole lazy shape, and its params are the filters' alone, in where/having order
@@ -346,7 +346,7 @@ def _single(lqs, kind, db, pins):
         # query_shape() walk, a capture, mint_execute_sql()'s own shape walk) entirely.
         akey = (lqs.model, db, kind, "annotated", shape)
         qs = _realize_pinned(lqs, db, pins)
-        verdict = _ANN_SINGLE.get(akey)
+        verdict = ANN_SINGLE.get(akey)
         if verdict is LEFT_TO_DJANGO:
             # Not under stock_execute(): the query stock compiles may still be one
             # mint_execute_sql() serves from its own cache (an exists() whose annotation it drops).
@@ -365,11 +365,11 @@ def _single(lqs, kind, db, pins):
             # paying for their attempt on every call.
             real = query_shape(qs.query, connection)
             if real is None:
-                _ANN_SINGLE.put(akey, LEFT_TO_DJANGO)
+                ANN_SINGLE.put(akey, LEFT_TO_DJANGO)
             else:
                 entry = SHAPE_CACHE.get(single_key(qs.model, db, kind, real))
                 if entry is not None:
-                    _ANN_SINGLE.put(akey, LEFT_TO_DJANGO if entry is LEFT_TO_DJANGO else True)
+                    ANN_SINGLE.put(akey, LEFT_TO_DJANGO if entry is LEFT_TO_DJANGO else True)
         return result
     if shape[-3]:
         # DISTINCT changes count()'s and exists()'s SQL; their cache keys don't carry it.
@@ -403,7 +403,7 @@ def _single(lqs, kind, db, pins):
         prefix_exprs = (Value(1),)
         empty = False
         stock = STOCK_EXISTS
-    if key not in _LAZY_LEFT:
+    if key not in LAZY_LEFT:
         entry = SHAPE_CACHE.get(key)
         if entry is LEFT_TO_DJANGO:
             return stock(_realize_pinned(lqs, db, pins))
@@ -411,7 +411,7 @@ def _single(lqs, kind, db, pins):
             if entry[0] is None:
                 return empty
             try:
-                params = _single_params(prefix_exprs, leafs, lqs.model, db, connection)
+                params = single_params(prefix_exprs, leafs, lqs.model, db, connection)
             except EmptyResultSet:
                 return empty
             if params is UNEXTRACTABLE:
@@ -439,7 +439,7 @@ def _single(lqs, kind, db, pins):
                 QS_CAPTURE.current = None
             if "sql" in cap:
                 try:
-                    extracted = _single_params(prefix_exprs, leafs, lqs.model, db, connection)
+                    extracted = single_params(prefix_exprs, leafs, lqs.model, db, connection)
                 except EmptyResultSet:
                     extracted = None
                 if (
@@ -449,16 +449,16 @@ def _single(lqs, kind, db, pins):
                 ):
                     SHAPE_CACHE.put(key, (cap["sql"],))
                 else:
-                    _LAZY_LEFT.add(key)
+                    LAZY_LEFT.add(key)
             elif shape_matches_nothing(shape):
                 SHAPE_CACHE.put(key, (None,))
             else:
                 # mint_execute_sql never captured - it's unpatched or the
                 # inner query isn't SINGLE-shapeable; either way this key
                 # can never hit, so don't pay the verify again.
-                _LAZY_LEFT.add(key)
+                LAZY_LEFT.add(key)
             return result
-        _LAZY_LEFT.add(key)
+        LAZY_LEFT.add(key)
     qs = qs if qs is not None else _realize_pinned(lqs, db, pins)
     if whole and _has_aggregate_annotation(lqs):
         with stock_execute():

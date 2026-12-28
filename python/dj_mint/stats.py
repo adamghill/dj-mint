@@ -22,21 +22,21 @@ def stats():
     memos = sum(
         len(c)
         for c in (
-            lazy.resolve._LEAF_MEMO,
-            lazy.resolve._VFIELD_MEMO,
-            lazy.record._ANN_CHECK,
-            lazy.build._BUILD_MEMO,
-            lazy.build._BUILD_SEEN,
-            lazy.params._ANN_PARAMS_MEMO,
-            lazy.params._PARAMS_MEMO,
-            lazy.build._DETAIL_MEMO,
-            lazy.params._PREFIX_MEMO,
+            lazy.resolve.LEAF_MEMO,
+            lazy.resolve.VFIELD_MEMO,
+            lazy.record.ANN_CHECK,
+            lazy.build.BUILD_MEMO,
+            lazy.build.BUILD_SEEN,
+            lazy.params.ANN_PARAMS_MEMO,
+            lazy.params.PARAMS_MEMO,
+            lazy.build.DETAIL_MEMO,
+            lazy.params.PREFIX_MEMO,
         )
     )
     entries = list(SHAPE_CACHE.values())
     return {
         "shapes": len(entries),
         "shapes_fallback": sum(1 for e in entries if e is LEFT_TO_DJANGO),
-        "lazy_fallback": len(lazy.evaluate._LAZY_LEFT),
+        "lazy_fallback": len(lazy.evaluate.LAZY_LEFT),
         "memos": memos,
     }

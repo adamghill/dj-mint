@@ -21,33 +21,33 @@ from django.db.models.sql.where import WhereNode
 from ..iterables import DEFAULT_FETCH_MODE
 from ..mode import MODE
 from ..shape import plain_compile
-from .build import _UNSEEN
-from .evaluate import _REALIZE, _lazy_iter, _lazy_rows, _lazy_single, _tracks_peers
-from .resolve import _ops_sliced, _resolve_values_fields
+from .build import UNSEEN
+from .evaluate import REALIZE, lazy_iter, lazy_rows, lazy_single, tracks_peers
+from .resolve import ops_sliced, resolve_values_fields
 from .stock import (
-    _STOCK_ALIAS,
-    _STOCK_ANNOTATE,
-    _STOCK_DEFER,
-    _STOCK_DISTINCT,
-    _STOCK_EXCLUDE,
-    _STOCK_FILTER,
-    _STOCK_FIRST,
-    _STOCK_GETITEM,
-    _STOCK_LAST,
-    _STOCK_ONLY,
-    _STOCK_ORDER_BY,
-    _STOCK_PREFETCH,
-    _STOCK_REVERSE,
-    _STOCK_SELECT_RELATED,
-    _STOCK_VALUES,
-    _STOCK_VALUES_LIST,
+    STOCK_ALIAS,
+    STOCK_ANNOTATE,
+    STOCK_DEFER,
+    STOCK_DISTINCT,
+    STOCK_EXCLUDE,
+    STOCK_FILTER,
+    STOCK_FIRST,
+    STOCK_GETITEM,
+    STOCK_LAST,
+    STOCK_ONLY,
+    STOCK_ORDER_BY,
+    STOCK_PREFETCH,
+    STOCK_REVERSE,
+    STOCK_SELECT_RELATED,
+    STOCK_VALUES,
+    STOCK_VALUES_LIST,
 )
 
 _SET_DICT = object.__setattr__
 _FIRST_LAST_HONORS_NO_ORDERING = django.VERSION >= (6, 1)
 
 
-# _lazy_class_for()'s checks as one C-level attrgetter + tuple compare: the pristine values a
+# lazy_class_for()'s checks as one C-level attrgetter + tuple compare: the pristine values a
 # fresh QuerySet/Query carries. `==` against these is as strict as the truthiness tests it
 # replaces or stricter ({} for select_related, [] for select): a stricter miss only means stock.
 _QS_STATE = attrgetter(
@@ -111,7 +111,7 @@ _QUERY_PRISTINE = (
 )
 
 
-def _lazy_class_for(qs):
+def lazy_class_for(qs):
     """The LazyQuerySet class that can record on the plain queryset `qs`, or None for stock.
 
     The lazy cache key encodes only model + recorded ops - state already on
@@ -391,31 +391,31 @@ class LazyQuerySet(QuerySet):
             for op in self._lazy_ops:
                 kind = op[0]
                 if kind == "filter":
-                    qs = _STOCK_FILTER(qs, *op[1], **op[2])
+                    qs = STOCK_FILTER(qs, *op[1], **op[2])
                 elif kind == "exclude":
-                    qs = _STOCK_EXCLUDE(qs, *op[1], **op[2])
+                    qs = STOCK_EXCLUDE(qs, *op[1], **op[2])
                 elif kind == "order_by":
-                    qs = _STOCK_ORDER_BY(qs, *op[1])
+                    qs = STOCK_ORDER_BY(qs, *op[1])
                 elif kind == "slice":
-                    qs = _STOCK_GETITEM(qs, slice(op[1], op[2]))
+                    qs = STOCK_GETITEM(qs, slice(op[1], op[2]))
                 elif kind == "reverse":
-                    qs = _STOCK_REVERSE(qs)
+                    qs = STOCK_REVERSE(qs)
                 elif kind == "distinct":
-                    qs = _STOCK_DISTINCT(qs)
+                    qs = STOCK_DISTINCT(qs)
                 elif kind == "prefetch":
-                    qs = _STOCK_PREFETCH(qs, *op[1])
+                    qs = STOCK_PREFETCH(qs, *op[1])
                 elif kind == "only":
-                    qs = _STOCK_ONLY(qs, *op[1])
+                    qs = STOCK_ONLY(qs, *op[1])
                 elif kind == "defer":
-                    qs = _STOCK_DEFER(qs, *op[1])
+                    qs = STOCK_DEFER(qs, *op[1])
                 elif kind == "values":
-                    qs = _STOCK_VALUES(qs, *op[1])
+                    qs = STOCK_VALUES(qs, *op[1])
                 elif kind == "values_list":
-                    qs = _STOCK_VALUES_LIST(qs, *op[1], flat=op[2], named=op[3])
+                    qs = STOCK_VALUES_LIST(qs, *op[1], flat=op[2], named=op[3])
                 elif kind == "select_related":
-                    qs = _STOCK_SELECT_RELATED(qs, *op[1])
+                    qs = STOCK_SELECT_RELATED(qs, *op[1])
                 elif kind == "sr_clear":
-                    qs = _STOCK_SELECT_RELATED(qs, None)
+                    qs = STOCK_SELECT_RELATED(qs, None)
                 elif kind == "annotate":
                     # The record path already ran check_alias()/add_annotation
                     # validation (and emitted its warnings) on a scratch
@@ -424,14 +424,12 @@ class LazyQuerySet(QuerySet):
                         warnings.simplefilter("ignore")
                         for alias, raw, resolved in op[1]:
                             try:
-                                qs = (_STOCK_ANNOTATE if op[2] else _STOCK_ALIAS)(
-                                    qs, **{alias: raw}
-                                )
+                                qs = (STOCK_ANNOTATE if op[2] else STOCK_ALIAS)(qs, **{alias: raw})
                             except Exception:  # noqa: BLE001 - see below
                                 # Raw F() refs consumed call-time state
                                 # (register_lookup contexts, ...) - replay the
                                 # record-time resolved expr instead.
-                                qs = (_STOCK_ANNOTATE if op[2] else _STOCK_ALIAS)(
+                                qs = (STOCK_ANNOTATE if op[2] else STOCK_ALIAS)(
                                     qs, **{alias: resolved}
                                 )
             # State mutated on this lazy qs itself (e.g. related descriptors
@@ -500,11 +498,11 @@ class LazyQuerySet(QuerySet):
             # realized queryset is authoritative.
             db = None
             if self._realized is not None:
-                rows: Any = _REALIZE
+                rows: Any = REALIZE
             else:
                 db = self.db  # the one router call: qs.db is a property that asks it
-                rows = _lazy_rows(self, db)
-            if rows is _REALIZE or rows is _UNSEEN:
+                rows = lazy_rows(self, db)
+            if rows is REALIZE or rows is UNSEEN:
                 qs = self._realize()
                 # A chain the lazy path gave back already asked the router: pin its answer for
                 # the stock fetch, as _realize_pinned() does for count()/exists().
@@ -512,7 +510,7 @@ class LazyQuerySet(QuerySet):
                 if pinned:
                     qs._db = db
                 try:
-                    if rows is _UNSEEN:
+                    if rows is UNSEEN:
                         with plain_compile():
                             QuerySet._fetch_all(qs)
                     else:
@@ -542,7 +540,7 @@ class LazyQuerySet(QuerySet):
         use_chunked_fetch = not connections[db].settings_dict.get("DISABLE_SERVER_SIDE_CURSORS")
         if self._realized is None and use_chunked_fetch and not self._prefetch_related_lookups:
             # QuerySet._iterator()'s iterable fetches `chunk_size or 2000` rows at a time.
-            it = _lazy_iter(self, db, chunk_size or 2000)
+            it = lazy_iter(self, db, chunk_size or 2000)
             if it is not None:
                 return it
         # The rest of stock's iterator(): its own router call is the one just made above.
@@ -554,7 +552,7 @@ class LazyQuerySet(QuerySet):
         if self._result_cache is not None:
             return len(self._result_cache)
         if self._realized is None:
-            return _lazy_single(self, "count")
+            return lazy_single(self, "count")
         return self._realized.count()
 
     def exists(self):
@@ -563,24 +561,24 @@ class LazyQuerySet(QuerySet):
         if self._result_cache is not None:
             return bool(self._result_cache)
         if self._realized is None:
-            return _lazy_single(self, "exists")
+            return lazy_single(self, "exists")
         return self._realized.exists()
 
     def values(self, *fields, **expressions):
         if MODE.depth:
             self._realize()  # stock mode (writes): every path below then defers to stock
         if self._realized is not None:
-            return _STOCK_VALUES(self._realize(), *fields, **expressions)
+            return STOCK_VALUES(self._realize(), *fields, **expressions)
         if not self._cloning_enabled:
             target = self._realize()
-            return _STOCK_VALUES(target, *fields, **expressions)
+            return STOCK_VALUES(target, *fields, **expressions)
         if expressions:
             # values(**expr) annotates - out of lazy scope.
-            return _stock_values_expressions(self._realize(), fields, expressions)
-        if _resolve_values_fields(self.model, fields) is None:
-            return _STOCK_VALUES(self._realize(), *fields)
+            return stock_values_expressions(self._realize(), fields, expressions)
+        if resolve_values_fields(self.model, fields) is None:
+            return STOCK_VALUES(self._realize(), *fields)
         if self._prefetch_related_lookups:
-            return _STOCK_VALUES(self._realize(), *fields)
+            return STOCK_VALUES(self._realize(), *fields)
         lqs = type(self)(self._lazy_base, self._lazy_ops + (("values", fields),))
         lqs._fields = fields
         lqs._iterable_class = ValuesIterable
@@ -598,19 +596,19 @@ class LazyQuerySet(QuerySet):
                 )
             # flat with no fields warns at call time and defaults to the
             # first concrete field - let stock produce both.
-            return _STOCK_VALUES_LIST(self._realize(), flat=flat)
+            return STOCK_VALUES_LIST(self._realize(), flat=flat)
         if self._realized is not None:
-            return _STOCK_VALUES_LIST(self._realize(), *fields, flat=flat, named=named)
+            return STOCK_VALUES_LIST(self._realize(), *fields, flat=flat, named=named)
         if not self._cloning_enabled:
             target = self._realize()
-            return _STOCK_VALUES_LIST(target, *fields, flat=flat, named=named)
+            return STOCK_VALUES_LIST(target, *fields, flat=flat, named=named)
         if named or any(hasattr(f, "resolve_expression") for f in fields):
             # NamedValuesListIterable / expression fields: not mint iterables.
-            return _STOCK_VALUES_LIST(self._realize(), *fields, flat=flat, named=named)
-        if _resolve_values_fields(self.model, fields) is None:
-            return _STOCK_VALUES_LIST(self._realize(), *fields, flat=flat)
+            return STOCK_VALUES_LIST(self._realize(), *fields, flat=flat, named=named)
+        if resolve_values_fields(self.model, fields) is None:
+            return STOCK_VALUES_LIST(self._realize(), *fields, flat=flat)
         if self._prefetch_related_lookups:
-            return _STOCK_VALUES_LIST(self._realize(), *fields, flat=flat, named=named)
+            return STOCK_VALUES_LIST(self._realize(), *fields, flat=flat, named=named)
         lqs = type(self)(self._lazy_base, self._lazy_ops + (("values_list", fields, flat, named),))
         lqs._fields = fields
         lqs._iterable_class = FlatValuesListIterable if flat else ValuesListIterable
@@ -634,7 +632,7 @@ class LazyQuerySet(QuerySet):
             # call time - realize and let stock emit it.
             return self._realize().select_related(*fields)
         if self._realized is not None or (
-            self._fetch_mode is not DEFAULT_FETCH_MODE and _tracks_peers(self)
+            self._fetch_mode is not DEFAULT_FETCH_MODE and tracks_peers(self)
         ):
             # FETCH_PEERS + select_related() reads go stock: no point recording them.
             return self._realize().select_related(*fields)
@@ -671,7 +669,7 @@ class LazyQuerySet(QuerySet):
             self._realized is not None
             or not self._cloning_enabled
             or self._defer_next_filter
-            or _ops_sliced(self._lazy_ops)
+            or ops_sliced(self._lazy_ops)
         ):
             return None
         if self.ordered:
@@ -692,7 +690,7 @@ class LazyQuerySet(QuerySet):
             self._realize()  # stock mode (writes): every path below then defers to stock
         target = self._first_last_target()
         if target is None:
-            return _STOCK_FIRST(self)
+            return STOCK_FIRST(self)
         queryset = self if target[1] else self.order_by("pk")
         for obj in queryset[:1]:
             return obj
@@ -703,7 +701,7 @@ class LazyQuerySet(QuerySet):
             self._realize()  # stock mode (writes): every path below then defers to stock
         target = self._first_last_target()
         if target is None:
-            return _STOCK_LAST(self)
+            return STOCK_LAST(self)
         queryset = self.reverse() if target[1] else self.order_by("-pk")
         for obj in queryset[:1]:
             return obj
@@ -750,12 +748,12 @@ _LAZY_STATE = frozenset(LazyQuerySet().__dict__)
 # lands in our patched annotate: it records a lazy annotate op, keys the expressions, and then
 # stock's `.query` access realizes it straight away - all wasted, and the result is the same
 # stock queryset. This flag makes that one nested annotate go straight to stock.
-_NESTED = threading.local()
+NESTED = threading.local()
 
 
-def _stock_values_expressions(target, fields, expressions):
-    _NESTED.stock_annotate = True
+def stock_values_expressions(target, fields, expressions):
+    NESTED.stock_annotate = True
     try:
-        return _STOCK_VALUES(target, *fields, **expressions)
+        return STOCK_VALUES(target, *fields, **expressions)
     finally:
-        _NESTED.stock_annotate = False
+        NESTED.stock_annotate = False
