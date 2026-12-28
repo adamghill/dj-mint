@@ -94,7 +94,7 @@ just bench                          # pytest-benchmark pairs, for tracking regre
 
 ### With django-auto-prefetch and fetch modes
 
-[django-auto-prefetch](https://github.com/tolomea/django-auto-prefetch) and Django 6.1's `FETCH_PEERS` avoid N+1 queries. `dj-mint` doesn't change which queries run, it makes each one cheaper, so it adds to them and doesn't replace them. Reading a foreign key on 1,000 rows, each with a different related row (SQLite):
+[django-auto-prefetch](https://github.com/tolomea/django-auto-prefetch) and Django 6.1's `FETCH_PEERS` avoid N+1 queries. `dj-mint` solves a different problem: it doesn't change which queries run, it makes each one cheaper. You can use them together. Reading a foreign key on 1,000 rows, each with a different related row (SQLite):
 
 | | queries | stock Django | with `dj-mint` |
 |---|---|---|---|
