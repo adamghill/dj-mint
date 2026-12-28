@@ -161,6 +161,10 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
   returns, never `LazyQuerySet(...)`, and call `QuerySet._fetch_all(realized)`, not
   `realized._fetch_all()`: that would run the project's override twice.
 
+- **Every cached SQL is keyed on a plain `Query`.** `query_shape()`, `_single_shape()`, `_lazy_class_for()`
+  and `compile_fingerprint()` each check `type(query)`: a project's `Query` subclass can filter or
+  compile differently and no key would show it. A new cache needs the same check.
+
 ## Django internals this code depends on (re-audit on every Django release)
 
 `names_to_path`, `trim_joins`, `JoinPromoter` (reimplemented in `lazy.py`); the closures in

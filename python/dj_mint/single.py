@@ -16,6 +16,7 @@ from django.db import DatabaseError, connections
 from django.db.models import QuerySet
 from django.db.models.expressions import Value
 from django.db.models.sql.compiler import GET_ITERATOR_CHUNK_SIZE, MULTI, SINGLE, SQLCompiler
+from django.db.models.sql.query import Query
 
 from .cache import LEFT_TO_DJANGO, SHAPE_CACHE, SHAPE_SEEN
 from .mode import MODE
@@ -34,7 +35,8 @@ from .shape import (
 def _single_shape(query, connection):
     """Structural fingerprint of a cacheable execute_sql(SINGLE) query."""
     if (
-        query.model is None
+        type(query) is not Query  # a project's own can compile differently
+        or query.model is None
         or query.select_related
         or query.extra
         or query.extra_select

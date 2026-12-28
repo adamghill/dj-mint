@@ -12,8 +12,9 @@ rows, instance state and SQL, or the same exception.
 
 import pytest
 from django.db import connection, transaction
-from django.db.models import Count, F, FilteredRelation, Q, Value
+from django.db.models import Count, F, FilteredRelation, Q, QuerySet, Value
 from django.db.models.functions import Lower
+from django.db.models.sql import Query
 from django.test.utils import CaptureQueriesContext
 
 from fuzz_helpers import create_rows, instance_state
@@ -119,3 +120,79 @@ def test_dirty_base_does_not_share_the_clean_chain(name):
         expected = _run(lambda: probe(base))
     assert type(base).__name__ == "QuerySet"
     assert _run(lambda: probe(base)) == expected
+
+
+class FilteringQuery(Query):
+    """Adds a condition of its own to every filter()."""
+
+    def add_q(self, q_object, *args, **kwargs):
+        return super().add_q(q_object & Q(pk__gt=1), *args, **kwargs)
+
+
+class CompilingQuery(Query):
+    """Changes the SQL, not the state: what django-cte and django-tree-queries do."""
+
+    def get_compiler(self, *args, **kwargs):
+        compiler = super().get_compiler(*args, **kwargs)
+        as_sql = compiler.as_sql
+
+        def changed(*args, **kwargs):
+            sql, params = as_sql(*args, **kwargs)
+            return sql.replace(" < ", " >= "), params
+
+        compiler.as_sql = changed
+        return compiler
+
+
+class EmptyQuerySet(QuerySet):
+    pass
+
+
+class UnrecordedQuerySet(QuerySet):
+    """Overrides _clone(), so it isn't recorded: its SQL comes from the compiled-SQL cache."""
+
+    def _clone(self):
+        return super()._clone()
+
+
+@pytest.mark.parametrize(
+    "read", ["list", "iterator", "count", "exists", "aggregate", "get", "values"]
+)
+@pytest.mark.parametrize("how", ["passed", "assigned"])
+@pytest.mark.parametrize("query_class", [FilteringQuery, CompilingQuery])
+@pytest.mark.parametrize("queryset_class", [QuerySet, EmptyQuerySet])
+def test_custom_query_class_does_not_share_the_clean_chain(queryset_class, query_class, how, read):
+    reads = {
+        "list": lambda qs: qs.filter(pages__lt=500),
+        "iterator": lambda qs: qs.filter(pages__lt=500).iterator(),
+        "count": lambda qs: [qs.filter(pages__lt=500).count()],
+        "exists": lambda qs: [qs.filter(pages__lt=500).exists()],
+        "aggregate": lambda qs: [qs.filter(pages__lt=500).aggregate(n=Count("pk"))],
+        "get": lambda qs: [qs.get(pages__lt=500, pk=1)],
+        "values": lambda qs: qs.filter(pages__lt=500).values("pk"),
+    }
+
+    def custom():
+        if how == "passed":
+            return queryset_class(Book, query=query_class(Book))
+        qs = queryset_class(Book)
+        qs.query.__class__ = query_class
+        return qs
+
+    for _ in range(3):  # warm the clean chain, recorded and compiled from a real Query
+        clean = _run(lambda: reads[read](B.all()))
+        _run(lambda: reads[read](UnrecordedQuerySet(Book)))
+    with stock():
+        expected = _run(lambda: reads[read](custom()))
+    assert expected != clean
+    for _ in range(3):
+        assert _run(lambda: reads[read](custom())) == expected
+
+
+def test_query_class_assigned_between_two_reads():
+    qs = B.filter(pages__lt=500).order_by("pk")
+    clean = [b.pk for b in qs.iterator()]
+    qs.query.__class__ = CompilingQuery
+    with stock():
+        expected = [b.pk for b in B.filter(pages__gte=500).order_by("pk")]
+    assert [b.pk for b in qs.iterator()] == expected != clean
