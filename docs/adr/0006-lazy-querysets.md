@@ -16,7 +16,7 @@ Even with the shape cache ([0004](0004-shape-cache-sql-from-django.md)), each `f
   `query_shape()` and its params Django's. A mismatch puts the chain in `_LAZY_LEFT` and stock
   serves it from then on.
 - Bases with state the lazy key can't see (extra, subquery annotations, locks, ...) never go
-  lazy (`_base_is_clean`).
+  lazy (`_lazy_class_for`).
 - Anything else realizes a real `Query`; writes go to stock ([0008](0008-writes-are-stock.md)).
 
 ## Consequences

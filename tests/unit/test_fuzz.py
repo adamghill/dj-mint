@@ -25,6 +25,7 @@ from fuzz_helpers import (
     ZONES,
     create_rows,
     differential,
+    on_custom_queryset,
     random_chain,
     random_filter,
     random_filter_like,
@@ -63,6 +64,17 @@ def test_seeded_chains_second_sight(seed, target):
     set_admission(second_sight=True)
     rnd = random.Random(seed)
     bad = differential([random_chain(rnd, target) for _ in range(1500)])
+    assert not bad, f"{len(bad)} mismatches\n{report(bad)}"
+
+
+@pytest.mark.parametrize("target", sorted(TARGETS))
+@pytest.mark.parametrize(("seed", "second_sight"), [(7, False), (8, True)])
+def test_seeded_chains_on_a_custom_queryset(seed, second_sight, target):
+    """A project's QuerySet class shares its caches with Django's: mix chains on both."""
+    set_admission(second_sight=second_sight)
+    rnd = random.Random(seed)
+    chains = [random_chain(rnd, target) for _ in range(1500)]
+    bad = differential([on_custom_queryset(c) if i % 3 else c for i, c in enumerate(chains)])
     assert not bad, f"{len(bad)} mismatches\n{report(bad)}"
 
 

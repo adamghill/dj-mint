@@ -34,6 +34,7 @@ from django.db.models import (
     Max,
     OuterRef,
     Q,
+    QuerySet,
     Subquery,
     Sum,
     Value,
@@ -536,6 +537,22 @@ def build_q(spec):
     return ~q if negate else q
 
 
+class CustomQuerySet(QuerySet):
+    """A project's own QuerySet class, wrapping _fetch_all() as django-auto-prefetch does."""
+
+    def _fetch_all(self):
+        super()._fetch_all()
+
+
+def on_custom_queryset(chain):
+    """`chain`, starting from CustomQuerySet instead of `model.objects`."""
+    steps, *rest = chain
+    at = 1 if steps and steps[0][0] == "target" else 0
+    if steps[at:] and steps[at][0] == "related":  # a related manager brings its own queryset
+        return chain
+    return ([*steps[:at], ("custom", None), *steps[at:]], *rest)
+
+
 def build_queryset(chain):
     steps, sl, term = chain
     target, steps = _split_target(steps)
@@ -544,6 +561,8 @@ def build_queryset(chain):
     for kind, arg in steps:
         if kind == "related":
             qs = RELATED_ROOTS[_target_name(target)][arg]()
+        elif kind == "custom":
+            qs = CustomQuerySet(target.model)
         elif kind == "tz":
             tz = arg
         elif kind == "fetch_mode":

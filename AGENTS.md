@@ -153,6 +153,13 @@ preserved; `uninstall()` restores them. Fallbacks record `iterable.last_reason`.
 - `ShapeCache` writers take `.lock` (eviction iterates the dict); reads stay lock-free. Never
   `del cache[k]` outside the lock.
 
+- **A project's QuerySet class records only if it overrides nothing the lazy layer skips.** Its
+  chains are a generated `(Q, LazyQuerySet)` subclass (`lazy._custom_lazy_class`, ADR 0023), so its
+  methods run first. A new shortcut past a stock method must not skip one listed in
+  `lazy._OVERRIDABLE`. Build a lazy queryset with `type(self)(...)` or the class `_lazy_class_for()`
+  returns, never `LazyQuerySet(...)`, and call `QuerySet._fetch_all(realized)`, not
+  `realized._fetch_all()`: that would run the project's override twice.
+
 ## Django internals this code depends on (re-audit on every Django release)
 
 `names_to_path`, `trim_joins`, `JoinPromoter` (reimplemented in `lazy.py`); the closures in
@@ -273,6 +280,9 @@ reason nothing can see it; anything that can be seen is a bug.
   the dict as a side effect. dj-mint writes `__dict__` directly; the dict is created on first access
   (`ModelStateFieldsCacheDescriptor`), and pickling/copying produce the same result. Only `vars(obj._state)`
   sees it. Test helpers compare an absent `fields_cache` as `{}`.
+- **`type(qs)` of a recorded chain is a subclass** of `QuerySet`, or of the project's class, and that
+  class's `__subclasses__()` lists it. Code can see this one, but only by comparing types exactly:
+  `isinstance()`, `__class__` (on a project's class), the class name and pickles match stock.
 - **Django 5.2/6.0 on Postgres: malformed `timestamptz` text.** psycopg's C loader is laxer than its
   Python one (`1:1:1`, `03:04:05 +00`), which raises. Postgres never writes such text, so no query can tell:
   `test_tzloader.py` compares what it does write, from year 1 to 9999.

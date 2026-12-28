@@ -1,7 +1,7 @@
 """A filter() on a queryset that already carries state must not reuse a clean chain's SQL.
 
 The lazy cache key is model + recorded ops: state already on the base (an order, a values()
-selection, annotations, extra(), a lock, a sticky filter, ...) is not in it. `_base_is_clean()`
+selection, annotations, extra(), a lock, a sticky filter, ...) is not in it. `_lazy_class_for()`
 keeps such bases off the lazy path, so a filter() on them runs stock. If it let one through, the
 chain would share a key with the same ops on a pristine base and run that chain's cached SQL.
 
