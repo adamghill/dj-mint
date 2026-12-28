@@ -17,7 +17,7 @@ from uuid import UUID
 import pytest
 
 from dj_mint.cache import set_admission
-from dj_mint.lazy.keys import _param_vkey
+from dj_mint.lazy.keys import param_vkey
 from fuzz_helpers import (
     SLICES,
     TARGETS,
@@ -113,11 +113,11 @@ def test_equal_values_across_terminals(terminal):
 
 
 def test_param_vkey_distinguishes_equal_values():
-    keys = [_param_vkey(v) for v in (1, 1.0, True, Decimal("1"), Decimal("1.0"), "1", 0.0, -0.0)]
+    keys = [param_vkey(v) for v in (1, 1.0, True, Decimal("1"), Decimal("1.0"), "1", 0.0, -0.0)]
     assert len(set(keys)) == len(keys)
-    assert _param_vkey([1, 2]) != _param_vkey([1.0, 2.0])
+    assert param_vkey([1, 2]) != param_vkey([1.0, 2.0])
     with pytest.raises(TypeError):
-        _param_vkey({"a": 1})  # unkeyable -> the memo skips it
+        param_vkey({"a": 1})  # unkeyable -> the memo skips it
 
 
 def test_run_helper_reports_exceptions_by_type():
@@ -304,12 +304,12 @@ def test_exact_expr_key_distinguishes_equal_literals():
 
     from django.db.models import F, Value
 
-    from dj_mint.lazy.keys import _exact_expr_key
+    from dj_mint.lazy.keys import exact_expr_key
 
     exprs = [Value(1), Value(1.0), Value(True), Value(D(1)), Value(D("1.0")), Value("1")]
-    assert len({_exact_expr_key(e) for e in exprs}) == len(exprs)
-    assert _exact_expr_key(F("pages") + 1) == _exact_expr_key(F("pages") + 1)
-    assert _exact_expr_key(F("pages") + 1) != _exact_expr_key(F("pages") + 1.0)
+    assert len({exact_expr_key(e) for e in exprs}) == len(exprs)
+    assert exact_expr_key(F("pages") + 1) == exact_expr_key(F("pages") + 1)
+    assert exact_expr_key(F("pages") + 1) != exact_expr_key(F("pages") + 1.0)
 
 
 # --- annotations, subqueries, windows, FilteredRelation, JSON ---------------------------------
@@ -452,11 +452,11 @@ def test_exact_expr_key_follows_live_lookup_state():
     from django.db.models import F, Sum
     from django.db.models.lookups import GreaterThan
 
-    from dj_mint.lazy.keys import _exact_expr_key
+    from dj_mint.lazy.keys import exact_expr_key
 
     a, b = GreaterThan(F("pages"), 1), GreaterThan(F("pages"), 1)
     b.rhs = 2
-    assert _exact_expr_key(a) != _exact_expr_key(b)
+    assert exact_expr_key(a) != exact_expr_key(b)
     # ...while constructor-identity expressions key by their args, distinct when they differ
-    assert _exact_expr_key(Sum("pages")) == _exact_expr_key(Sum("pages"))
-    assert _exact_expr_key(Sum("pages")) != _exact_expr_key(Sum("pages", distinct=True))
+    assert exact_expr_key(Sum("pages")) == exact_expr_key(Sum("pages"))
+    assert exact_expr_key(Sum("pages")) != exact_expr_key(Sum("pages", distinct=True))

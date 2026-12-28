@@ -196,7 +196,7 @@ def lookup_detail(lookup_cls, output_field, rhs, connection, prepped=True, plain
         try:
             if prepped or (plain and lookup_cls is In and set(map(type, rhs)) <= plain):
                 # `plain`: types whose get_prep_value() returns each item unchanged here
-                # (lazy.resolve._plain_value_types()), so the raw items are what In dedupes.
+                # (lazy.resolve.plain_value_types()), so the raw items are what In dedupes.
                 values = rhs
             else:
                 values = _prepped_in_values(lookup_cls, output_field, rhs)

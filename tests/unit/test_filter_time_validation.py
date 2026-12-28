@@ -2,7 +2,7 @@
 
 Stock builds each lookup inside filter(), so a value its field can't prepare raises there (and a
 naive datetime warns there). The lazy layer replays that construction on every recorded leaf,
-except where it provably can't raise, warn or call user code (`lazy.resolve._plain_value_types`: an exact
+except where it provably can't raise, warn or call user code (`lazy.resolve.plain_value_types`: an exact
 int on a stock integer field, an exact str on a stock text field, through stock lookups with no
 transforms). Each case first primes the leaf memo with a good value of the same type, so the
 skip decision is the one a hit takes; a whitelist that is too broad shows up as a missing raise
@@ -96,4 +96,4 @@ def test_raises_and_warns_like_stock(manager, lookup, good, bad):
 def test_plain_value_types(manager, lookup, value, types):
     """Pins the whitelist itself: widening it needs a reason (and a case above)."""
     struct = lazy.resolve._resolve_leaf(manager.model, lookup, value)[0]
-    assert lazy.resolve._plain_value_types(struct) == types
+    assert lazy.resolve.plain_value_types(struct) == types

@@ -92,7 +92,7 @@ def test_masked_annotation_chains_stay_lazy():
     for masked, terminal in itertools.product(MASKED, TERMINALS):
         _run(masked, terminal)
         _run(masked, terminal)
-    assert not lazy.evaluate._LAZY_LEFT
+    assert not lazy.evaluate.LAZY_LEFT
 
 
 # count()/exists() run Django's aggregation query, which drops an unused annotation but keeps the join

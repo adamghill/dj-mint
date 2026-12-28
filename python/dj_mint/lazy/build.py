@@ -11,23 +11,23 @@ from ..iterables import (
     ValuesKind,
 )
 from ..shape import BAD_DETAIL, leaf_sig, lookup_detail, query_shape, select_exprs, sr_sig
-from .keys import _MISS, _expr_key, _param_vkey
+from .keys import MISS, expr_key, param_vkey
 from .resolve import (
-    _AGGREF_EMIT,
-    _apply_limits,
-    _is_nullable,
-    _iter_specs,
-    _join_cols,
-    _plain_value_types,
-    _pure_accessors,
-    _spec_leaf,
+    AGGREF_EMIT,
+    apply_limits,
+    is_nullable,
+    iter_specs,
+    join_cols,
+    plain_value_types,
+    pure_accessors,
+    spec_leaf,
 )
 
-_NO_SHAPE = object()
-# _lazy_built()/_lazy_entry(): the chain's first sight (cache.SeenSet). Realize it, and run it
+NO_SHAPE = object()
+# lazy_built()/_lazy_entry(): the chain's first sight (cache.SeenSet). Realize it, and run it
 # on the plain path: the second sight builds and fills, so nothing reads a shape walked now.
-_UNSEEN = object()
-_VALUES_KINDS = {
+UNSEEN = object()
+VALUES_KINDS = {
     ValuesIterable: (MintValuesIterable, ValuesKind.DICT),
     ValuesListIterable: (MintValuesListIterable, ValuesKind.TUPLE),
     FlatValuesListIterable: (MintFlatValuesListIterable, ValuesKind.FLAT),
@@ -88,7 +88,7 @@ def _leaf_clause(spec, cur_neg, ctx, base, connection):
             jt[alias] = [
                 parent,
                 _LOUTER
-                if (not direct or jt[parent][1] == _LOUTER or _is_nullable(jfield))
+                if (not direct or jt[parent][1] == _LOUTER or is_nullable(jfield))
                 else _INNER,
                 cols,
                 jfield,
@@ -105,7 +105,7 @@ def _leaf_clause(spec, cur_neg, ctx, base, connection):
     used.update(emitted_aliases[:active_n])
     used.add(resolved)
     try:
-        leaf = _spec_leaf(spec, col)
+        leaf = spec_leaf(spec, col)
     except Exception:  # noqa: BLE001 - lookup ctors are user code; see below
         # A memoized struct hit a value the lookup ctor rejects - the
         # resolution memo keys on value type, not content.
@@ -126,8 +126,8 @@ def _leaf_clause(spec, cur_neg, ctx, base, connection):
         # LOUTER join - gain a sibling IS NULL leaf so NOT(col != v) keeps
         # NULL rows unselected, matching Django's NULL handling.
         louter = resolved != base and jt.get(resolved, (None,))[1] == _LOUTER
-        if _is_nullable(col.output_field) or louter:
-            if not _pure_accessors(col.output_field):
+        if is_nullable(col.output_field) or louter:
+            if not pure_accessors(col.output_field):
                 return None
             isnull_cls = col.output_field.get_lookup("isnull")
             if (
@@ -198,7 +198,7 @@ def _walk_level(items, connector, negated, parent_negated, n_children, ctx, base
 
 
 def _lazy_build(lqs, connection):
-    """(shape, leaf_specs) for the recorded ops, or _NO_SHAPE.
+    """(shape, leaf_specs) for the recorded ops, or NO_SHAPE.
 
     shape is in query_shape()'s exact format so the miss path can verify
     equality against the realized query's shape."""
@@ -238,7 +238,7 @@ def _lazy_build(lqs, connection):
     for op in lqs._lazy_ops:
         kind = op[0]
         # Every queryset op clones through Query.chain(), which resets used_aliases (the
-        # filter_is_sticky escape hatch is excluded by _lazy_class_for). Aliases marked by an
+        # filter_is_sticky escape hatch is excluded by lazy_class_for). Aliases marked by an
         # earlier op are therefore invisible to the next one's join reuse, and to the final
         # shape: filter(a).order_by()[:3] ends with an *empty* set.
         used.clear()
@@ -251,7 +251,7 @@ def _lazy_build(lqs, connection):
                 items, "AND", kind == "exclude", False, len(items), ctx, base, connection
             )
             if walked is None:
-                return _NO_SHAPE
+                return NO_SHAPE
             sigs, op_leafs, _demoted, op_emitted = walked
             if kind == "exclude":
                 children.append(("AND", True, tuple(sigs)))
@@ -275,12 +275,12 @@ def _lazy_build(lqs, connection):
             distinct = True
         elif kind == "only" or kind == "defer":
             if deferred != (frozenset(), True):
-                return _NO_SHAPE  # a second deferral merges with the first: stock's job
+                return NO_SHAPE  # a second deferral merges with the first: stock's job
             pk = lqs.model._meta.pk.name
             names = frozenset(pk if n == "pk" else n for n in op[1])
             deferred = (names, False) if kind == "only" else (names, True)
         elif kind == "slice":
-            low, high = _apply_limits(low, high, op[1], op[2])
+            low, high = apply_limits(low, high, op[1], op[2])
         elif kind == "values" or kind == "values_list":
             fields = op[1]
             # set_values() rebinds everything: later ops replace earlier.
@@ -303,12 +303,12 @@ def _lazy_build(lqs, connection):
                 if field.is_relation and field.related_model is not None:
                     table = field.related_model._meta.db_table
                     if table not in join_info:
-                        cols = _join_cols(field)
+                        cols = join_cols(field)
                         if cols is None:
-                            return _NO_SHAPE
+                            return NO_SHAPE
                         join_info[table] = [
                             base,
-                            _LOUTER if _is_nullable(field) else _INNER,
+                            _LOUTER if is_nullable(field) else _INNER,
                             cols,
                             field,
                         ]
@@ -366,20 +366,20 @@ def _lazy_build_ann(lqs, connection):
 
     add_annotation()'s bookkeeping (LOUTER join promotion, alias refcounts,
     group_by, annotation masks) is deep enough that replaying the ops onto
-    the real queryset once - memoized through _BUILD_MEMO like every other
+    the real queryset once - memoized through BUILD_MEMO like every other
     build - is both cheaper and more faithful than mirroring it. The shape
     comes from the REAL query, so _lazy_fill()'s real_shape == lazy_shape
     check holds trivially; ann_exprs are the resolved select-clause
-    expressions in as_sql() emission order for _lazy_params()."""
+    expressions in as_sql() emission order for lazy_params()."""
     qs = lqs._realize()
     shape = query_shape(qs.query, connection)
     if shape is None:
-        return _NO_SHAPE
+        return NO_SHAPE
     # Select-clause exprs in get_select() emission order: annotations plus
-    # whatever values() put in query.select - _lazy_params() compiles them
+    # whatever values() put in query.select - lazy_params() compiles them
     # for the params that precede the where tree's.
     ann_exprs = tuple(select_exprs(qs.query))
-    kind = _VALUES_KINDS.get(qs._iterable_class)
+    kind = VALUES_KINDS.get(qs._iterable_class)
     return (
         shape,
         _ops_leafs_ann(lqs._lazy_ops),
@@ -388,20 +388,20 @@ def _lazy_build_ann(lqs, connection):
     )
 
 
-# (model, db, ops_sig) -> (shape, vkind) | _NO_SHAPE. _lazy_build() output is
+# (model, db, ops_sig) -> (shape, vkind) | NO_SHAPE. _lazy_build() output is
 # a pure function of the ops' structure; memoizing it skips the bookkeeping
 # walk on every same-structure chain.
-_BUILD_MEMO = ShapeCache()
+BUILD_MEMO = ShapeCache()
 # Build keys seen once and not yet built (second-sight admission, see cache.SHAPE_SEEN). A memo, not
 # a shape cache: ops signatures carry value details.
-_BUILD_SEEN = SeenSet()
+BUILD_SEEN = SeenSet()
 
 
 # (struct, db alias, exact value key) -> _spec_detail(). The detail is a pure function of the
 # lookup class, the lhs output field, the raw value (get_prep_value() classification) and the
-# backend's integer ranges; the value key is exact (_param_vkey), so values that merely compare
+# backend's integer ranges; the value key is exact (param_vkey), so values that merely compare
 # equal (1 / 1.0 / True) never share a detail.
-_DETAIL_MEMO = ShapeCache()
+DETAIL_MEMO = ShapeCache()
 
 
 def _spec_detail(struct, value, connection):
@@ -410,22 +410,22 @@ def _spec_detail(struct, value, connection):
     flag _leaf_clause()'s negated-In sibling rule keys on (dedupe drops
     Nones, so the bare detail can't distinguish in=[1] from in=[1,None])."""
     try:
-        dkey = (struct, connection.alias, _param_vkey(value, struct[1]))
-        detail = _DETAIL_MEMO.get(dkey, _MISS)
+        dkey = (struct, connection.alias, param_vkey(value, struct[1]))
+        detail = DETAIL_MEMO.get(dkey, MISS)
     except TypeError:
         dkey = None
-        detail = _MISS
-    if detail is not _MISS:
+        detail = MISS
+    if detail is not MISS:
         return detail
     if struct[0] is In and type(value) in (list, tuple) and len(value) > 8:
-        plain = _plain_value_types(struct)  # long `in` lists: skip a per-item prep
+        plain = plain_value_types(struct)  # long `in` lists: skip a per-item prep
     else:
         plain = frozenset()
     detail = lookup_detail(struct[0], struct[5], value, connection, prepped=False, plain=plain)
     if detail is not BAD_DETAIL and detail and detail[0] == "in" and any(v is None for v in value):
         detail = (*detail, True)
     if dkey is not None:
-        _DETAIL_MEMO.put(dkey, detail)
+        DETAIL_MEMO.put(dkey, detail)
     return detail
 
 
@@ -466,7 +466,7 @@ def _ops_sig(lqs, connection):
             sig = (
                 kind,
                 op[2],
-                tuple((a, _expr_key(raw), _expr_key(res)) for a, raw, res in op[1]),
+                tuple((a, expr_key(raw), expr_key(res)) for a, raw, res in op[1]),
             )
             if any(k is BAD_DETAIL or r is BAD_DETAIL for _a, k, r in sig[2]):
                 return BAD_DETAIL
@@ -483,7 +483,7 @@ def _ops_sig(lqs, connection):
 def _ops_leafs(ops):
     """Leaf specs in _lazy_build()'s collection order (per-op DFS)."""
     return tuple(
-        item for op in ops if op[0] == "filter" or op[0] == "exclude" for item in _iter_specs(op[3])
+        item for op in ops if op[0] == "filter" or op[0] == "exclude" for item in iter_specs(op[3])
     )
 
 
@@ -492,7 +492,7 @@ def _spec_flags(spec):
     specs carry the resolved annotation's flags in the emitted slot; field
     leafs are never aggregate/over (rhs is a direct value)."""
     emitted = spec[0][3]
-    if emitted and emitted[0] == _AGGREF_EMIT:
+    if emitted and emitted[0] == AGGREF_EMIT:
         return emitted[1], emitted[2]
     return False, False
 
@@ -519,7 +519,7 @@ def _specs_split(items, in_negated, connector):
     folded by the caller."""
     has_agg, has_over = _items_flags(items)
     if not has_agg and not has_over:
-        return list(_iter_specs(items)), [], []
+        return list(iter_specs(items)), [], []
     must_connected = (
         (in_negated and connector == "AND")
         or (not in_negated and connector == "OR")
@@ -527,7 +527,7 @@ def _specs_split(items, in_negated, connector):
     )
     if must_connected and has_agg and not has_over:
         # split_having_qualify()'s whole-node-to-HAVING shortcut.
-        return [], list(_iter_specs(items)), []
+        return [], list(iter_specs(items)), []
     w, h, q = [], [], []
     for item in items:
         if isinstance(item[0], str):
@@ -541,7 +541,7 @@ def _specs_split(items, in_negated, connector):
             (q if over else h if agg else w).append(item)
     if must_connected and q:
         # Disjunctive heterogeneous predicates -> the whole node qualifies.
-        return [], [], list(_iter_specs(items))
+        return [], [], list(iter_specs(items))
     return w, h, q
 
 
@@ -565,8 +565,8 @@ def _ops_leafs_ann(ops):
     return tuple(w + h + q)
 
 
-def _lazy_built(lqs, connection, db):
-    """(shape, leaf_specs, vkind) for the recorded ops, or _NO_SHAPE.
+def lazy_built(lqs, connection, db):
+    """(shape, leaf_specs, vkind) for the recorded ops, or NO_SHAPE.
 
     Memoized on (model, db, ops_sig): the ops_sig carries every input that
     changes the build (leaf structs + value details, op fields, Meta.ordering),
@@ -579,17 +579,17 @@ def _lazy_built(lqs, connection, db):
         built = lqs._lazy_built = _lazy_build(lqs, connection)
         return built
     bkey = (lqs.model, db, osig)
-    built = _BUILD_MEMO.get(bkey, _MISS)
-    if built is _MISS:
-        if _BUILD_SEEN.first_sight(bkey):
+    built = BUILD_MEMO.get(bkey, MISS)
+    if built is MISS:
+        if BUILD_SEEN.first_sight(bkey):
             # First sight of this chain: don't build its shape (or fill anything): realize it
             # (cache.SeenSet explains why). Not latched, so the next evaluation asks again.
-            return _UNSEEN
+            return UNSEEN
         built = lqs._lazy_built = _lazy_build(lqs, connection)
-        _BUILD_MEMO.put(bkey, built if built is _NO_SHAPE else (built[0], built[2], built[3]))
+        BUILD_MEMO.put(bkey, built if built is NO_SHAPE else (built[0], built[2], built[3]))
         return built
-    if built is _NO_SHAPE:
-        return _NO_SHAPE
+    if built is NO_SHAPE:
+        return NO_SHAPE
     shape, vkind, ann_exprs = built
     leafs = (
         _ops_leafs_ann(lqs._lazy_ops)

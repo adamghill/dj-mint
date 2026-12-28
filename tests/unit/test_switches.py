@@ -27,14 +27,14 @@ def test_enabled_false_installs_nothing(reinstalled):
     dj_mint.uninstall()
     _ready(ENABLED=False)
     assert ModelIterable.__iter__ is not dj_mint.MintModelIterable.__iter__
-    assert QuerySet.filter is lazy.stock._STOCK_FILTER
+    assert QuerySet.filter is lazy.stock.STOCK_FILTER
 
 
 def test_lazy_false_keeps_hydration_but_not_the_lazy_layer(reinstalled):
     dj_mint.uninstall()
     _ready(LAZY=False)
     assert ModelIterable.__iter__ is dj_mint.MintModelIterable.__iter__
-    assert QuerySet.filter is lazy.stock._STOCK_FILTER
+    assert QuerySet.filter is lazy.stock.STOCK_FILTER
     assert not isinstance(Book.objects.filter(pk=1), lazy.LazyQuerySet)
     with stock():
         expected = list(Book.objects.order_by("pk").values_list("title", flat=True))
@@ -44,7 +44,7 @@ def test_lazy_false_keeps_hydration_but_not_the_lazy_layer(reinstalled):
 def test_default_installs_everything(reinstalled):
     dj_mint.uninstall()
     _ready()
-    assert QuerySet.filter is not lazy.stock._STOCK_FILTER
+    assert QuerySet.filter is not lazy.stock.STOCK_FILTER
     assert ModelIterable.__iter__ is dj_mint.MintModelIterable.__iter__
 
 
