@@ -31,6 +31,10 @@ suite_settings := "djmint_sqlite"
 suite_runtests_args := ""
 suite_packages := ""
 
+# Third-party packages' own test suites, stock vs dj-mint. e.g. `just test-packages --django 5.2 mptt`
+test-packages *ARGS:
+    uv run python ci/test_packages.py {{ ARGS }}
+
 # Run the benchmark suite
 bench *ARGS:
     uv run pytest tests/bench --benchmark-only {{ ARGS }}

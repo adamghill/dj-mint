@@ -5,9 +5,9 @@
 - Speed up querysets of a project's own `QuerySet` class, django-auto-prefetch's included, as much
   as Django's own. A class that overrides a method such as `_clone()` or `filter()` still gets only
   the faster rows.
-- Fix wrong rows on a queryset with its own `Query` class, such as django-tree-queries or django-cte
-  use. It could run the SQL cached for the same filter on a plain queryset, with no error. Those
-  queries now run Django's own SQL every time.
+- Fix wrong rows on a queryset with its own `Query` class. With django-safedelete, soft-deleted rows
+  could be returned. Such a queryset could run the SQL cached for the same filter on a plain one, with
+  no error. It now runs Django's own SQL every time.
 - Fix `_fetch_mode` being `None` on a queryset built by calling a filtered queryset's own class.
 
 ## 0.1.0

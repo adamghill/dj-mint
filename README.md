@@ -148,6 +148,7 @@ just test-postgres              # same on Postgres (DJ_MINT_TEST_HOST if not a /
 just matrix                     # the CI matrix (every Python x Django) locally, via nox
 just test-django-suite          # Django's own test suite with dj-mint enabled
 just test-django-suite queries lookup   # only some Django test modules
+just test-packages              # test suites of 14 third-party packages, with and without dj-mint
 just check                      # lint, types, Rust lint and unit tests
 ```
 
@@ -156,6 +157,8 @@ just check                      # lint, types, Rust lint and unit tests
 Beyond the example-based tests there is a differential fuzzer: it builds random queryset chains, runs them with `dj-mint` and with stock Django, and compares the rows and the SQL. Run it longer with `HYPOTHESIS_PROFILE=thorough just test -k fuzz`.
 
 The Django suite recipe clones the matching Django source into `.cache/` once and runs it under `dj_mint`. If there are failures it runs stock Django too and compares the two sets, so environment problems on your machine can't hide a real regression. A few tests that mock internals `dj-mint` replaces (for example `compiler.cursor_iter`) are listed in `ci/django_suite_allow.txt`. Any other difference (a different row, a different query, a different error) is a bug.
+
+`just test-packages` does the same with packages that have their own queryset, manager or `Query` classes: django-auto-prefetch, django-cte, django-guardian, django-model-utils, django-modeltranslation, django-mptt, django-parler, django-polymorphic, django-safedelete, django-simple-history, django-taggit, django-tree-queries, django-treebeard and Wagtail. It runs on SQLite, every week in CI. One django-mptt test fails with `dj-mint` because it compares `type(qs)` (see [Caveats](#caveats)).
 
 ## Development
 
