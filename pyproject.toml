@@ -53,6 +53,7 @@ dev = [
     "pytest-django>=4.9",
     "tzdata",
     "psycopg[binary,pool]>=3.1",
+    "django-auto-prefetch>=1.14.0",
 ]
 
 [tool.maturin]

@@ -92,6 +92,30 @@ just bench                          # pytest-benchmark pairs, for tracking regre
 
 `tests/bench/test_forms.py` pins how much Python work `dj-mint` does compared with stock for about 45 query forms, including ones that fall back, so a change that makes any of them slower fails.
 
+### With django-auto-prefetch and fetch modes
+
+[django-auto-prefetch](https://github.com/tolomea/django-auto-prefetch) and Django 6.1's `FETCH_PEERS` avoid N+1 queries. `dj-mint` doesn't change which queries run, it makes each one cheaper, so it adds to them and doesn't replace them. Reading a foreign key on 1,000 rows, each with a different related row (SQLite):
+
+| | queries | stock Django | with `dj-mint` |
+|---|---|---|---|
+| default | 1,001 | 98 ms | 36 ms |
+| `django-auto-prefetch` | 2 | 14.7 ms | 10.5 ms |
+| `FETCH_PEERS` | 2 | 13.2 ms | 9.1 ms |
+| `prefetch_related()` | 2 | 12.8 ms | 8.8 ms |
+
+How much `dj-mint` speeds up each setup (stock time ÷ `dj-mint` time, SQLite / Postgres):
+
+| query | default | `django-auto-prefetch` | `FETCH_PEERS` |
+|---|---|---|---|
+| `get()` | 4.3× / 2.0× | 4.1× / 2.0× | 3.9× / 1.8× |
+| `list(qs)`, 10 rows | 4.2× / 2.4× | 3.6× / 2.2× | 3.9× / 2.2× |
+| foreign key read, 1,000 rows | 2.7× / 1.7× | 1.4× / 1.4× | 1.5× / 1.3× |
+| `select_related()`, 1,000 rows | 3.2× / 2.3× | 2.6× / 2.1× | 1.0× / 1.0× |
+
+`FETCH_PEERS` with `select_related()` runs as stock Django.
+
+`just bench-fetching` runs this comparison (`DJ_MINT_TEST_DB=postgres:NAME` for Postgres).
+
 ## Serialization
 
 `serialize()` is for read paths where the database is the source of truth. It does not validate. If you need validation, resolvers or computed fields, use `django-ninja`, DRF or `pydantic`.
