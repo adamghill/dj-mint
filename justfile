@@ -39,6 +39,10 @@ bench *ARGS:
 bench-scaling *ARGS:
     uv run python tests/bench/scaling.py {{ ARGS }}
 
+# dj-mint with django-auto-prefetch and Django 6.1's fetch modes; --quick for a smoke run
+bench-fetching *ARGS:
+    uv run python tests/bench/fetching.py {{ ARGS }}
+
 # Deterministic gates: Python call counts per query / per row (exact; no timing noise)
 bench-calls:
     uv run pytest tests/bench/test_calls.py tests/bench/test_scaling_tools.py --benchmark-disable

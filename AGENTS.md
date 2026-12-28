@@ -29,6 +29,7 @@ pytest tests/bench --benchmark-disable   # bench suite as a smoke test; separate
 just bench-calls                 # exact gates: Python call counts per query / per row (no timing noise)
 just bench-scaling [--quick]     # fit t = a + b*n: fixed us/query vs us/row, stock vs mint
                                  #   --json base.json / --compare base.json gate a quiet machine
+just bench-fetching [--quick]    # default / django-auto-prefetch / FETCH_PEERS models, each stock vs mint
 just bench-instructions          # callgrind instruction counts (Linux + valgrind only; CI: instructions.yml)
 just bench-instructions-docker   # the same on a Mac: valgrind has no Apple Silicon support, so it runs in a
                                  #   python:3.13-bookworm container (ci/valgrind.Dockerfile); needs Docker

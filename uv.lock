@@ -213,6 +213,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "django-auto-prefetch" },
     { name = "hypothesis" },
     { name = "maturin" },
     { name = "nox" },
@@ -231,6 +232,7 @@ requires-dist = [{ name = "django", specifier = ">=5.2" }]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "django-auto-prefetch", specifier = ">=1.14.0" },
     { name = "hypothesis", specifier = ">=6.100" },
     { name = "maturin", specifier = ">=1.5,<2" },
     { name = "nox" },
@@ -277,6 +279,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/24/ee/343918ea09635e6971a2ade48e3d5faf44a2fc26d5b2afc83aa818b66ecd/django-6.1.4.tar.gz", hash = "sha256:15426d60693e8d1cdeb73cbbb776a2222a6953cf9e16de32e303bd9581e3cbef", size = 11335413, upload-time = "2026-12-02T12:54:18.173Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/5e/fa/9d178231a76bcfbf70335e39dabdb7ab78ab31ed8b88592c2e984fc7f506/django-6.1.4-py3-none-any.whl", hash = "sha256:941282c664a01ab88c5d895c53ddcd30bb171df880a8f21cae526823ee6ce57b", size = 8440762, upload-time = "2026-12-02T12:54:11.868Z" },
+]
+
+[[package]]
+name = "django-auto-prefetch"
+version = "1.14.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "django", version = "5.2.20", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "django", version = "6.1.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c8/23/d024935758e0a97f4e7a51b874670490c972704ca3e7d321e4b048a70c78/django_auto_prefetch-1.14.0.tar.gz", hash = "sha256:7a8bef68ee3d2dc9a3f570d16aa3bd5102c82a2fced9efa40d5327cc3db3f856", size = 8768, upload-time = "2025-09-18T09:21:20.352Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f8/62/a9dbe9e1034038bc3fd5a8a6a8f037d21f784fb9d9a32be81cb27daaca5b/django_auto_prefetch-1.14.0-py3-none-any.whl", hash = "sha256:223031c9e83aca44a7bb3f76ca9e74f3d806e4a0d979c7e0d630c4adcd41251f", size = 7141, upload-time = "2025-09-18T09:21:18.994Z" },
 ]
 
 [[package]]

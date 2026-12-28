@@ -38,7 +38,8 @@ def bench(session):
     """pytest-benchmark suite: per-workload stock-vs-mint benchmarks plus the
     fast-path eligibility catalog. --benchmark-compare for history."""
     session.install(
-        "maturin", "django>=6.1", "pytest", "pytest-django", "pytest-benchmark", "psycopg[binary]"
+        "maturin", "django>=6.1", "pytest", "pytest-django", "pytest-benchmark", "psycopg[binary]",
+        "django-auto-prefetch",
     )
     session.install("-e", ".")
     session.run("pytest", "tests/bench", "-v", "--benchmark-group-by=param:impl", *session.posargs)

@@ -102,7 +102,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install
         run: |
-          pip install maturin "django>=6.1,<7.0" pytest pytest-django pytest-benchmark
+          pip install maturin "django>=6.1,<7.0" pytest pytest-django pytest-benchmark django-auto-prefetch
           pip install -e .
       - name: Deterministic gates (Python call counts; exact, no noise tolerance)
         run: pytest tests/bench/test_calls.py tests/bench/test_scaling_tools.py -v --benchmark-disable
@@ -110,12 +110,15 @@ jobs:
         run: pytest tests/bench -v --benchmark-json=bench.json
       - name: Fixed vs per-row cost (fit of t = a + b*n, stock vs mint)
         run: python tests/bench/scaling.py --json scaling.json
+      - name: With django-auto-prefetch and fetch modes
+        run: python tests/bench/fetching.py --json fetching.json
       - uses: actions/upload-artifact@v7
         with:
           name: bench-results
           path: |
             bench.json
             scaling.json
+            fetching.json
 
   lint:
     if: github.event_name == 'push' || !github.event.pull_request.draft
