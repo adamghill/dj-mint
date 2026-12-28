@@ -48,6 +48,7 @@ from django.db.models.fields.related import ForeignObject
 from django.db.models.fields.reverse_related import ForeignObjectRel
 from django.db.models.lookups import In, IntegerFieldOverflow, IsNull, Lookup, Transform
 from django.db.models.sql.datastructures import BaseTable, Join
+from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 from django.utils.datastructures import OrderedSet
 
@@ -360,9 +361,13 @@ def query_shape(query, connection):
     expr_sig() (Value/Col/Transform/Aggregate/Case/When/combined exprs
     over whitelisted aliases), group_by is sig'd too, and their
     select-clause params are re-derived like the where's.
+
+    A project's own Query class is refused: it can compile, or filter, differently
+    (django-cte, django-tree-queries), and nothing in the key would say so.
     """
     if (
-        query.extra
+        type(query) is not Query
+        or query.extra
         or query.extra_select
         or query.extra_select_mask
         or query.extra_tables

@@ -92,6 +92,7 @@ def compile_fingerprint(query):
     combined = getattr(query, "combined_queries", getattr(query, "combinator_queries", ()))
     external = getattr(query, "external_aliases", ())
     return (
+        type(query),  # reassigned in place by some libraries (django-tree-queries)
         # where/having: top-level children + connector/negated (combine()
         # rebinds children; nested-node mutation isn't reachable publicly)
         id(where),

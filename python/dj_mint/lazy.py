@@ -895,7 +895,8 @@ def _lazy_class_for(qs):
     q = qs.query
     where = q.where
     if not (
-        type(where) is WhereNode
+        type(q) is Query  # a project's own can filter or compile differently
+        and type(where) is WhereNode
         and not where.children
         and not where.negated
         and _QUERY_STATE(q) == _QUERY_PRISTINE
