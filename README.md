@@ -148,6 +148,8 @@ Tests import the compiled extension, so a stale build gives confusing failures. 
 
 ## Caveats
 
+- Your own `QuerySet` class gets the full speedup if it only adds methods, or overrides `_fetch_all()` or write methods such as `delete()`. If it overrides anything else of Django's (`_clone()`, `filter()`, `__init__()`), its queries keep the faster rows but build a `Query` each time.
+- `type(qs) is MyQuerySet` is `False` for a filtered queryset, even though `type(qs)` prints as `MyQuerySet`: dj-mint builds a subclass of it. `type(qs) is QuerySet` is `False` for Django's own too. Use `isinstance(qs, MyQuerySet)`, or `qs.__class__ is MyQuerySet` for an exact check.
 - Compiled SQL is cached per query shape (structure, not values) for supported query forms. Everything else compiles normally each time.
 - Status: alpha. The Django suite passes, but it hasn't run under production traffic.
 

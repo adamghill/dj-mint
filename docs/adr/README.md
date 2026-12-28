@@ -37,3 +37,4 @@ A mention of another ADR links to its file, e.g. [0009](0009-second-sight-admiss
 | 0020 | [Speedups rejected because they're observable, unsafe or worth nothing](0020-rejected-observable-speedups.md) | Rejected |
 | 0021 | [`serialize()` returns dicts without building instances](0021-serialize-without-instances.md) | Accepted |
 | 0022 | [Postgres datetimes: Django 6.1's `timestamptz` loader on 5.2 and 6.0](0022-backport-timestamptz-loader.md) | Accepted |
+| 0023 | [Custom QuerySet classes are recorded when they only add to Django's](0023-custom-queryset-classes.md) | Accepted |

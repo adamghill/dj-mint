@@ -13,12 +13,29 @@ silently starts falling back shows up as its ratio jumping towards 1.
 
 import pytest
 from django.db import transaction
-from django.db.models import Count, Exists, F, Max, OuterRef, Prefetch, Q, Subquery, Sum
+from django.db.models import Count, Exists, F, Max, OuterRef, Prefetch, Q, QuerySet, Subquery, Sum
 from test_calls import steady_state_counts, under
 
 from testapp.models import Author, Book
 
 B, A = Book.objects, Author.objects
+
+
+class CustomQuerySet(QuerySet):
+    """A project's own class, wrapping _fetch_all() as django-auto-prefetch does."""
+
+    def _fetch_all(self):
+        super()._fetch_all()
+
+    def short(self):
+        return self.filter(pages__lt=3)
+
+
+class CloneQuerySet(QuerySet):
+    """Overrides a method the lazy layer skips, so every chain runs stock."""
+
+    def _clone(self):
+        return super()._clone()
 
 
 def _for_update():
@@ -128,6 +145,10 @@ FORMS = {
         lambda: list(_related_author().books.filter(pages__lt=30)),
         0.75,
     ),  # 0.64 sqlite / 0.69 pg
+    # a project's own QuerySet class: as cheap as Django's when it only adds to it
+    "custom queryset filter": (lambda: list(CustomQuerySet(Book).short()), 0.50),
+    "custom queryset get": (lambda: CustomQuerySet(Book).get(pk=1), 0.50),
+    "custom queryset count": (lambda: CustomQuerySet(Book).short().count(), 0.44),
     # --- known fallbacks: correct, served by stock, and not allowed to get costlier ---
     "values(alias=F)": (
         lambda: list(B.filter(pages__lt=3).values(t=F("title"))),
@@ -153,6 +174,10 @@ FORMS = {
         lambda: list(A.filter(Exists(B.filter(author=OuterRef("pk"), pages=1)))),
         1.03,
     ),  # 1.00 sqlite / 1.00 pg
+    "custom queryset overriding _clone": (
+        lambda: list(CloneQuerySet(Book).filter(pages__lt=3).order_by("pk")),
+        1.0,
+    ),
     "select_for_update": (_for_update, 1.03),  # 0.93 sqlite / 0.97 pg
 }
 

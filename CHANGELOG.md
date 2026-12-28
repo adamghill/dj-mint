@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Speed up querysets of a project's own `QuerySet` class, django-auto-prefetch's included, as much
+  as Django's own. A class that overrides a method such as `_clone()` or `filter()` still gets only
+  the faster rows.
+- Fix `_fetch_mode` being `None` on a queryset built by calling a filtered queryset's own class.
+
 ## 0.1.0
 
 First release: faster Django ORM reads, with the same results, SQL and errors as stock Django.
