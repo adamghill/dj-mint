@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0
+
 - Speed up querysets of a project's own `QuerySet` class, django-auto-prefetch's included, as much
   as Django's own. A class that overrides a method such as `_clone()` or `filter()` still gets only
   the faster rows.
