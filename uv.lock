@@ -237,7 +237,7 @@ dev = [
     { name = "maturin", specifier = ">=1.5,<2" },
     { name = "nox" },
     { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.1" },
-    { name = "pytest" },
+    { name = "pytest", specifier = ">=9" },
     { name = "pytest-benchmark" },
     { name = "pytest-cov" },
     { name = "pytest-django", specifier = ">=4.9" },
