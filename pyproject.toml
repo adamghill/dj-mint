@@ -46,7 +46,7 @@ dev = [
     "ruff",
     "ty",
     "nox",
-    "pytest",
+    "pytest>=9",
     "pytest-cov",
     "pytest-benchmark",
     "hypothesis>=6.100",
@@ -62,7 +62,7 @@ module-name = "dj_mint._djmint"
 features = ["pyo3/extension-module"]
 # Release wheels add `--features abi3` (one wheel per platform for every Python >= 3.11).
 
-[tool.pytest.ini_options]
+[tool.pytest]
 # tests/bench configures Django differently; run it separately: pytest tests/bench
 testpaths = ["tests/unit"]
 pythonpath = ["tests"]
@@ -119,3 +119,6 @@ possibly-unresolved-reference = "ignore"
 
 [tool.ty.environment]
 python = ".venv"
+
+[tool.django-lib-conventions.skip]
+typeguard = "there are few type hints to check yet (see dj-bebop's docs/conventions.md)"
